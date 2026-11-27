@@ -94,10 +94,11 @@ trusted origins.
 - Keep **keys, admission codes, and tokens** out of logs. Keep admission codes
   and tokens out of URLs, analytics, and browser storage. Use secure, configured
   Issuer and protected origins. Do not derive them from untrusted input.
-- Configure **CORS** on the Issuer to allow the page's origin and the
-  `Content-Type` and `Freebird-Admission` request headers. If the protected
-  resource is cross-origin, configure it to allow `Authorization` and expose
-  `WWW-Authenticate`.
+- Set **`browser_origin`** in the Issuer's config file to the page's origin.
+  The Issuer then allows the `Content-Type` and `Freebird-Admission` request
+  headers from that origin only. This does not turn on the proof-of-work
+  puzzle. If the protected resource is cross-origin, configure it to allow
+  `Authorization` and expose `WWW-Authenticate`.
 
 The pinned peer's transitive `sjcl` dependency is affected by
 [GHSA-2w8x-224x-785m](https://github.com/advisories/GHSA-2w8x-224x-785m), which

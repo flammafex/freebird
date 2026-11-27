@@ -20,16 +20,18 @@ node --test
 npm audit
 ```
 
-Set the Issuer URL in `public/index.html` **before building** or edit the same
-tag in the generated `dist/index.html` when deploying.
+Leave the Issuer URL empty in `public/index.html`. The nginx file that
+`render-nginx` writes fills in the Issuer from the config file with
+`sub_filter`, which matches only the empty tag. Without that nginx file, set
+the tag in the generated `dist/index.html` when deploying:
 
 ```html
 <meta name="freebird-issuer" content="https://issuer.example">
 ```
 
 Set the value to the Issuer's HTTPS origin, with its non-default port if it has
-one. Omit the path, credentials, query, and fragment. An empty value disables
-the demo.
+one. Omit the path, credentials, query, and fragment. An empty value that
+nginx does not fill in disables the demo.
 
 Deploy **only the contents of `dist/`**, which include the third-party license
 notices in `dist/licenses/`. Keep source files and `node_modules/` out of the
@@ -131,30 +133,30 @@ SHA only. It does not support SCRYPT or ARGON2ID.
 
 ## nginx serves the demo on the Origin's HTTPS host
 
-Copy the contents of `dist/` to `/srv/freebird-demo/` on the Origin's HTTPS
-host so that the demo and protected resource share an origin. Keep the Origin
-proxy location for `/private-token/protected`. Substitute the Issuer's HTTPS
-origin in the meta tag and the example CSP.
+Copy the contents of `dist/` to `/var/www/freebird-demo/` on the Origin's
+HTTPS host so that the demo and protected resource share an origin. Then
+render the nginx file from the Issuer's config file, as the
+[browser demo guide](../../docs/demo.md) describes:
 
-```nginx
-location = /demo {
-    return 308 /demo/;
-}
-
-location ^~ /demo/ {
-    alias /srv/freebird-demo/;
-    index index.html;
-
-    add_header Content-Security-Policy "default-src 'none'; script-src 'self'; script-src-attr 'none'; style-src 'self'; style-src-attr 'none'; img-src 'self'; connect-src 'self' https://issuer.example; worker-src 'self'; base-uri 'none'; object-src 'none'; frame-ancestors 'none'; form-action 'none'" always;
-    add_header X-Content-Type-Options "nosniff" always;
-    add_header Referrer-Policy "no-referrer" always;
-    add_header Cache-Control "no-store" always;
-}
+```sh
+freebird-privacy-pass-service render-nginx /etc/freebird/freebird.conf \
+  > /etc/nginx/conf.d/freebird.conf
 ```
 
-Use nginx's standard `mime.types` so that nginx serves `.js` as JavaScript
-and `.css` as CSS. If location-level headers override server-level security
-headers, repeat the required headers in this location.
+The rendered file serves the page at the Origin's root and keeps the Origin
+proxy location for `/private-token/protected`. It sets the page's
+`freebird-issuer` meta tag with `sub_filter` and names the same Issuer origin
+in the page's Content Security Policy:
+
+```nginx
+add_header Content-Security-Policy "default-src 'none'; script-src 'self'; script-src-attr 'none'; style-src 'self'; style-src-attr 'none'; img-src 'self'; connect-src 'self' https://issuer.example.org; worker-src 'self'; base-uri 'none'; object-src 'none'; frame-ancestors 'none'; form-action 'none'" always;
+```
+
+To serve the page from another nginx setup, set the meta tag in
+`dist/index.html` and the CSP's `connect-src` to the Issuer's HTTPS origin,
+including any port. Use nginx's standard `mime.types` so that nginx serves
+`.js` as JavaScript and `.css` as CSS. If location-level headers override
+server-level security headers, repeat the required headers in that location.
 
 The build imports **`altcha/external`** and copies `altcha.css` and both
 self-contained workers as local files. The default bundle injects CSS and uses
@@ -167,12 +169,14 @@ styles, and handlers, and CSS asset URLs. The page does not require
 `'unsafe-inline'`, `'unsafe-eval'`, `'wasm-unsafe-eval'`, `blob:`, or `data:`
 in its CSP. The static checks do not test CSP in a browser.
 
-Configure Issuer CORS to allow the exact Origin for directory and proof of work
-`GET` requests and admission and issuance `POST` requests. Allow preflight
-requests for `Content-Type` and `Freebird-Admission`. The browser sends no
-credentials and receives `WWW-Authenticate` from a **same-origin** response.
-The challenge does not require a cross-origin header exposure setting.
-Keep admission codes and `Authorization` header values out of access logs.
+Set `pow = true` and `browser_origin` to the page's exact origin in the
+Issuer's config file. The browser origin allows cross-origin directory and
+proof-of-work `GET` requests, admission and issuance `POST` requests, and
+preflight requests for `Content-Type` and `Freebird-Admission`. It does not
+turn on the puzzle by itself. The browser sends no credentials and receives
+`WWW-Authenticate` from a **same-origin** response. The challenge does not
+require a cross-origin header exposure setting. Keep admission codes and
+`Authorization` header values out of access logs.
 
 ## Local checks passed and the dependency audit reported an advisory
 
@@ -196,9 +200,12 @@ build-time `devDependencies`, and their code ships in the browser bundle.
 
 ## A browser smoke test checks redemption and replay refusal
 
-The recorded results do not cover live Issuer and Origin checks or
-end-to-end and CSP checks in Chrome or Firefox. Configure the meta tag, CSP,
-and CORS to test the deployed demo. Click **Solve and enter** and check each
+`scripts/test-browser-demo.py` runs the page in headless Chrome against a real
+Issuer and Origin behind nginx TLS. It checks redemption, replay refusal, CSP
+violations, and requests outside the two hosts. The
+[evaluation stack](../../docs/evaluation.md) serves the same page locally.
+
+To check a deployed demo by hand, click **Solve and enter** and check each
 stage through `200` redemption. Click **Try replay** and check for `401`.
 Verify that the network panel lists only Origin and Issuer requests and
 that the browser reports no CSP violations.
