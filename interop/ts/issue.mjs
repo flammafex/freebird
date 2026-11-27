@@ -34,6 +34,22 @@ export function parseChallenge(header) {
 const hash = bytes => createHash('sha256').update(bytes).digest();
 const equal = (a, b) => assert.deepEqual(Buffer.from(a), Buffer.from(b));
 
+// RFC 9578 Section 4: the directory lists at most one scheduled key with `not-before`, then the current key.
+// Return the SPKI of each listed key that is usable at `now` (Unix seconds).
+export function usableKeys(keys, now = Date.now() / 1000) {
+  assert.ok(Array.isArray(keys) && keys.length >= 1 && keys.length <= 2);
+  const usable = [];
+  for (const key of keys) {
+    assert.equal(key['token-type'], 2);
+    const spki = decode(key['token-key']);
+    const notBefore = key['not-before'];
+    if (notBefore !== undefined) assert.ok(Number.isSafeInteger(notBefore) && notBefore >= 0);
+    if (notBefore === undefined || notBefore <= now) usable.push(spki);
+  }
+  assert.ok(usable.length > 0);
+  return usable;
+}
+
 // Use a numeric loopback address and `http.request` with `agent: false` to bypass proxy settings
 // from the environment.
 // Return redirect responses to the caller without following them.
@@ -90,14 +106,12 @@ export async function main(args) {
   assert.equal(advertised.protocol, 'https:');
   assert.ok(!advertised.username && !advertised.password && !advertised.search && !advertised.hash);
   assert.equal(advertised.pathname, '/private-token/issue');
-  const keys = directory['token-keys'];
-  assert.ok(Array.isArray(keys) && keys.length === 1 && keys[0]['token-type'] === 2);
-  const spki = decode(keys[0]['token-key']);
+  const usable = usableKeys(directory['token-keys']);
   const response = await request(origin, '/private-token/protected', 4096, { 'Cache-Control': 'no-store' });
   assert.equal(response.status, 401);
   console.log('challenge: 401');
-  const { bytes, spki: challengeKey } = parseChallenge(response.headers['www-authenticate']);
-  equal(spki, challengeKey);
+  const { bytes, spki } = parseChallenge(response.headers['www-authenticate']);
+  assert.ok(usable.some(key => key.equals(spki)));
   // Copy the bytes into a standalone buffer because the deserializer reads the backing
   // `ArrayBuffer` from offset zero.
   const challenge = TokenChallenge.deserialize(Uint8Array.from(bytes));

@@ -33,6 +33,7 @@ jobs:
         working-directory: interop/go
       - run: python3 scripts/test-interop.py
       - run: PYTHONDONTWRITEBYTECODE=1 python3 scripts/test-live-provision.py
+      - run: PYTHONDONTWRITEBYTECODE=1 python3 scripts/test-key-follow.py
       - run: PYTHONDONTWRITEBYTECODE=1 python3 scripts/test-app-admission.py
       - run: PYTHONDONTWRITEBYTECODE=1 python3 scripts/test-recovery.py
 
@@ -49,6 +50,10 @@ jobs:
           FREEBIRD_NGINX: /usr/sbin/nginx
       - name: Exercise guided setup, render-nginx, and config-driven services
         run: PYTHONDONTWRITEBYTECODE=1 python3 scripts/test-setup.py
+        env:
+          FREEBIRD_NGINX: /usr/sbin/nginx
+      - name: Exercise an Origin on a separate host over HTTPS
+        run: PYTHONDONTWRITEBYTECODE=1 python3 scripts/test-remote-origin.py
         env:
           FREEBIRD_NGINX: /usr/sbin/nginx
       - name: Protect an application route through nginx auth_request

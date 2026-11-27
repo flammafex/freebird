@@ -9,7 +9,7 @@ use reqwest::{header::HeaderMap, Client, Response, Url};
 use std::{
     io::Read,
     net::{IpAddr, SocketAddr},
-    time::Duration,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 struct Options {
@@ -120,6 +120,37 @@ fn challenge(value: &str) -> Result<(TokenChallenge, Vec<u8>)> {
     Ok((TokenChallenge::parse(&decoded)?, spki))
 }
 
+// RFC 9578 Section 4: the directory lists at most one scheduled key with `not-before`, then the current key.
+// Return the SPKI of each listed key that is usable at `now` (Unix seconds).
+fn usable_keys(keys: &serde_json::Value, now: u64) -> Result<Vec<Vec<u8>>> {
+    let keys = keys.as_array().context("directory keys")?;
+    ensure!((1..=2).contains(&keys.len()), "unsupported directory keys");
+    let mut usable = Vec::new();
+    for key in keys {
+        ensure!(key["token-type"] == 2, "unsupported directory keys");
+        let encoded = key["token-key"].as_str().context("directory key")?;
+        let spki = Base64Url::decode_vec(encoded)?;
+        ensure!(
+            Base64Url::encode_string(&spki) == encoded,
+            "directory key encoding"
+        );
+        PublicKey::from_spki(&spki)?;
+        let not_before = key
+            .get("not-before")
+            .map(|time| time.as_u64().context("directory not-before"))
+            .transpose()?;
+        if not_before.is_none_or(|time| time <= now) {
+            usable.push(spki);
+        }
+    }
+    ensure!(!usable.is_empty(), "no usable directory key");
+    Ok(usable)
+}
+
+fn unix_now() -> Result<u64> {
+    Ok(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs())
+}
+
 async fn body(mut response: Response, status: u16, cap: usize) -> Result<Vec<u8>> {
     ensure!(
         response.status().as_u16() == status,
@@ -200,20 +231,7 @@ async fn run() -> Result<()> {
             .context("directory URI")?,
     )?;
     validate_advertised(&advertised, &issuer, tls_mode)?;
-    let keys = directory["token-keys"]
-        .as_array()
-        .context("directory keys")?;
-    ensure!(
-        keys.len() == 1 && keys[0]["token-type"] == 2,
-        "unsupported directory keys"
-    );
-    let encoded = keys[0]["token-key"].as_str().context("directory key")?;
-    let spki = Base64Url::decode_vec(encoded)?;
-    ensure!(
-        Base64Url::encode_string(&spki) == encoded,
-        "directory key encoding"
-    );
-    let public = PublicKey::from_spki(&spki)?;
+    let usable = usable_keys(&directory["token-keys"], unix_now()?)?;
     let protected = origin.join("private-token/protected")?;
     let response = client
         .get(protected.clone())
@@ -223,9 +241,10 @@ async fn run() -> Result<()> {
     let (challenge, challenge_key) = challenge(single(response.headers(), "www-authenticate")?)?;
     body(response, 401, 4096).await?;
     ensure!(
-        challenge_key == spki,
-        "challenge key differs from directory"
+        usable.contains(&challenge_key),
+        "challenge key differs from usable directory key"
     );
+    let public = PublicKey::from_spki(&challenge_key)?;
     ensure!(
         challenge.issuer_name()
             == advertised
@@ -399,6 +418,100 @@ mod tests {
             "https://origin.test",
             "extra",
         ])
+        .is_err());
+    }
+
+    #[test]
+    fn directory_keys_follow_not_before() {
+        use freebird_crypto::privacy_pass::SecretKey;
+        let spki = || {
+            SecretKey::generate()
+                .unwrap()
+                .public_key()
+                .unwrap()
+                .to_spki()
+                .to_vec()
+        };
+        let (scheduled, current) = (spki(), spki());
+        let entry = |spki: &[u8], not_before: Option<serde_json::Value>| {
+            let mut entry = serde_json::json!({
+                "token-type": 2,
+                "token-key": Base64Url::encode_string(spki),
+            });
+            if let Some(time) = not_before {
+                entry["not-before"] = time;
+            }
+            entry
+        };
+        let usable = |entries: Vec<serde_json::Value>, now: u64| {
+            usable_keys(&serde_json::Value::Array(entries), now)
+        };
+        // A key without `not-before` is usable; a key scheduled for a later time is not.
+        assert_eq!(
+            usable(vec![entry(&current, None)], 1000).unwrap(),
+            vec![current.clone()]
+        );
+        assert_eq!(
+            usable(
+                vec![
+                    entry(&scheduled, Some(serde_json::json!(2000))),
+                    entry(&current, None)
+                ],
+                1000
+            )
+            .unwrap(),
+            vec![current.clone()]
+        );
+        // A scheduled key is usable once its `not-before` time has arrived.
+        for not_before in [1000, 500] {
+            assert_eq!(
+                usable(
+                    vec![
+                        entry(&scheduled, Some(serde_json::json!(not_before))),
+                        entry(&current, None)
+                    ],
+                    1000
+                )
+                .unwrap(),
+                vec![scheduled.clone(), current.clone()]
+            );
+        }
+        assert!(usable(vec![entry(&scheduled, Some(serde_json::json!(2000)))], 1000).is_err());
+        for invalid in [
+            serde_json::json!("1000"),
+            serde_json::json!(-1),
+            serde_json::json!(1.5),
+            serde_json::Value::Null,
+        ] {
+            assert!(
+                usable(
+                    vec![
+                        entry(&scheduled, Some(invalid.clone())),
+                        entry(&current, None)
+                    ],
+                    1000
+                )
+                .is_err(),
+                "{invalid}"
+            );
+        }
+        assert!(usable(vec![], 1000).is_err());
+        assert!(usable(
+            vec![
+                entry(&current, None),
+                entry(&scheduled, None),
+                entry(&current, None)
+            ],
+            1000
+        )
+        .is_err());
+        let mut other_type = entry(&current, None);
+        other_type["token-type"] = serde_json::json!(1);
+        assert!(usable(vec![other_type], 1000).is_err());
+        assert!(usable(
+            vec![serde_json::json!({"token-type": 2, "token-key": "AA"})],
+            1000
+        )
         .is_err());
     }
 

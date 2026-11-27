@@ -26,3 +26,12 @@ origin_listen = "127.0.0.1:8082"
 # Service accounts that own each state directory when `setup` runs as root.
 issuer_user = "freebird-issuer"
 origin_user = "freebird-origin"
+
+# The Origin reads the Issuer's directory every five minutes. It installs each announced
+# key before the key starts and retires the old key after its last tokens expire.
+# "" reads the directory from `issuer_listen` on this host.
+follow_issuer = true
+issuer_directory = ""
+# The Origin installs a key automatically only if its start time is at least this many
+# whole hours away when the Origin first sees it.
+key_notice_hours = 1

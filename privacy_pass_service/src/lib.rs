@@ -13,6 +13,7 @@ pub mod app_admission;
 pub mod browser;
 pub mod config;
 pub mod control;
+pub mod follow;
 pub mod issuer;
 pub mod key_store;
 pub mod origin;

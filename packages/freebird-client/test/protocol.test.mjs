@@ -158,6 +158,56 @@ test('challenge checks: type-2, exact directory host and advertised key membersh
   assert.throws(() => checkChallenge(challenge, Uint8Array.of(9), directory), /not in/);
 });
 
+// RFC 9578 Section 4: a scheduled key (with `not-before`) precedes the current key.
+const scheduledKey = 'AAECAw==';
+const currentKey = 'BAUG';
+const rotationDirectory = notBefore => ({
+  'issuer-request-uri': 'https://issuer.example:8443/private-token/issue',
+  'token-keys': [
+    { 'token-type': 2, 'token-key': scheduledKey, 'not-before': notBefore },
+    { 'token-type': 2, 'token-key': currentKey },
+  ],
+});
+
+test('rotation: a challenge naming the current key is accepted while the scheduled key is future', () => {
+  const directory = checkDirectory(rotationDirectory(2000), directoryURL, { now: 1000 });
+  assert.deepEqual(directory.tokenKeys, [decodePaddedBase64url(currentKey)]);
+  const challenge = { tokenType: 2, issuerName: directory.issuerHost };
+  assert.doesNotThrow(() => checkChallenge(challenge, decodePaddedBase64url(currentKey), directory));
+});
+
+test('rotation: a challenge naming the scheduled key is rejected before its not-before time', () => {
+  const directory = checkDirectory(rotationDirectory(2000), directoryURL, { now: 1999 });
+  const challenge = { tokenType: 2, issuerName: directory.issuerHost };
+  assert.throws(() => checkChallenge(challenge, decodePaddedBase64url(scheduledKey), directory), /not in/);
+});
+
+test('rotation: the scheduled key is accepted once its not-before time has arrived', () => {
+  for (const now of [2000, 2001]) {
+    const directory = checkDirectory(rotationDirectory(2000), directoryURL, { now });
+    assert.equal(directory.tokenKeys.length, 2);
+    const challenge = { tokenType: 2, issuerName: directory.issuerHost };
+    assert.doesNotThrow(() => checkChallenge(challenge, decodePaddedBase64url(scheduledKey), directory));
+  }
+});
+
+test('rotation: a directory whose only key is scheduled has no usable key', () => {
+  const json = rotationDirectory(2000);
+  json['token-keys'] = json['token-keys'].slice(0, 1);
+  assert.throws(() => checkDirectory(json, directoryURL, { now: 1000 }), FreebirdError);
+});
+
+test('rotation: rejects a malformed not-before (string, negative, fraction, null)', () => {
+  for (const notBefore of ['2000', -1, 1.5, null]) {
+    assert.throws(() => checkDirectory(rotationDirectory(notBefore), directoryURL, { now: 1000 }), error => {
+      assert.ok(error instanceof FreebirdError);
+      assert.equal(error.stage, 'directory');
+      assert.equal(error.reason, 'protocol');
+      return true;
+    });
+  }
+});
+
 test('admission codes: exactly 43 canonical base64url characters for 32 bytes', () => {
   const canonical = 'A'.repeat(42) + 'A';
   assert.equal(isAdmissionCode(canonical), true);

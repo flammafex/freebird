@@ -1,0 +1,726 @@
+//! The Origin follows its Issuer's directory (RFC 9578 Section 4), so that an operator rotates
+//! keys on the Issuer alone. Each announced key is installed before it starts, and each
+//! superseded key is retired once its last tokens have expired, without restarting the Origin.
+//!
+//! The directory is trusted as far as its transport: loopback HTTP on one host, or HTTPS to
+//! the Issuer's own name. Whoever can serve that directory can add a key that this Origin
+//! accepts, which is the same trust that Clients already place in it. To limit a brief
+//! takeover, a key is installed automatically only if its start time is a whole hour at least
+//! the configured notice away and later than every key here, and only when no other key is
+//! pending. Every change and every refusal is logged. A failed fetch or a malformed directory
+//! changes nothing.
+use crate::origin::{Origin, OriginKeyState, OriginStatus};
+use anyhow::{bail, ensure, Context, Result};
+use base64ct::{Base64Url, Encoding};
+use freebird_crypto::privacy_pass::PublicKey;
+use std::{
+    net::{IpAddr, SocketAddr},
+    sync::Arc,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+const HOUR: u64 = 3600;
+/// Tokens for a superseded key are accepted for 300 seconds after its successor starts. The
+/// Origin then waits 120 more seconds before it may retire the key.
+const RETIRE_AFTER: u64 = 300 + 120;
+/// The interval between directory checks. The first check runs at startup.
+pub const POLL: Duration = Duration::from_secs(300);
+/// After a failed check, retry after 15 s, then 30 s, 60 s, and so on up to `POLL`, so that an
+/// Origin that starts just before its Issuer catches up quickly.
+const FIRST_RETRY: Duration = Duration::from_secs(15);
+const TIMEOUT: Duration = Duration::from_secs(10);
+const BODY_LIMIT: usize = 64 * 1024;
+const MAX_ENTRIES: usize = 16;
+/// Each check makes at most this many changes, such as one retirement and then one installation.
+const MAX_STEPS: usize = 3;
+const MEDIA_TYPE: &str = "application/private-token-issuer-directory";
+
+/// One type-2 key from the Issuer's directory.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Announced {
+    pub key_id: [u8; 32],
+    pub spki: Vec<u8>,
+    /// The key's start time in Unix seconds. The Issuer's current key has none.
+    pub not_before: Option<u64>,
+}
+
+/// Parses a directory strictly. Entries of other token types are skipped; any malformed
+/// type-2 entry, repeated key, or `issuer-request-uri` for another Issuer rejects the document.
+pub fn parse_directory(body: &[u8], issuer_name: &str) -> Result<Vec<Announced>> {
+    let document: serde_json::Value =
+        serde_json::from_slice(body).context("directory is not JSON")?;
+    let uri = document
+        .get("issuer-request-uri")
+        .and_then(|value| value.as_str())
+        .context("directory has no issuer-request-uri")?;
+    match uri.strip_prefix("https://") {
+        Some(rest) => ensure!(
+            rest.split('/').next() == Some(issuer_name),
+            "directory names a different Issuer"
+        ),
+        None => ensure!(
+            uri.starts_with('/') && !uri.starts_with("//"),
+            "issuer-request-uri must be an https URL or a relative path"
+        ),
+    }
+    let entries = document
+        .get("token-keys")
+        .and_then(|value| value.as_array())
+        .context("directory has no token-keys")?;
+    ensure!(
+        !entries.is_empty() && entries.len() <= MAX_ENTRIES,
+        "directory has an unexpected number of token keys"
+    );
+    let mut announced: Vec<Announced> = Vec::new();
+    for entry in entries {
+        let entry = entry.as_object().context("token key is not an object")?;
+        match entry.get("token-type").and_then(|value| value.as_u64()) {
+            Some(2) => {}
+            Some(_) => continue,
+            None => bail!("token key has no numeric token-type"),
+        }
+        let encoded = entry
+            .get("token-key")
+            .and_then(|value| value.as_str())
+            .context("token key has no token-key")?;
+        let spki = Base64Url::decode_vec(encoded).context("token-key is not base64url")?;
+        ensure!(
+            Base64Url::encode_string(&spki) == encoded,
+            "token-key is not canonical padded base64url"
+        );
+        let key = PublicKey::from_spki(&spki).context("token-key is not a type-2 public key")?;
+        ensure!(
+            key.to_spki() == spki.as_slice(),
+            "token-key is not canonical SPKI"
+        );
+        let not_before = match entry.get("not-before") {
+            None => None,
+            Some(value) => Some(
+                value
+                    .as_u64()
+                    .context("not-before must be a non-negative whole number")?,
+            ),
+        };
+        let key_id = key.key_id();
+        ensure!(
+            announced.iter().all(|other| other.key_id != key_id),
+            "directory repeats a token key"
+        );
+        announced.push(Announced {
+            key_id,
+            spki,
+            not_before,
+        });
+    }
+    ensure!(!announced.is_empty(), "directory has no type-2 token key");
+    Ok(announced)
+}
+
+/// The one change that a check makes next.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Step {
+    /// Retire a superseded key whose last tokens have expired.
+    Retire([u8; 32]),
+    /// Install an announced key, or move an installed key that has not started, to start at `at`.
+    Install {
+        key_id: [u8; 32],
+        spki: Vec<u8>,
+        at: u64,
+    },
+    Idle,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Plan {
+    pub step: Step,
+    /// Conditions that need an operator, in plain language for the log.
+    pub notices: Vec<String>,
+}
+
+pub fn hex(id: &[u8; 32]) -> String {
+    id.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// Decides the next change from the directory and this Origin's committed schedule.
+/// `notice` is the minimum number of seconds between first sight of a key and its start.
+pub fn plan(announced: &[Announced], status: &OriginStatus, notice: u64) -> Plan {
+    let now = status.now;
+    let mut notices = Vec::new();
+    let idle = |notices| Plan {
+        step: Step::Idle,
+        notices,
+    };
+    // Retire first, because a new key can be installed only after the old one is retired.
+    for key in &status.keys {
+        if key.state == OriginKeyState::Verifying
+            && key
+                .issuance_end
+                .and_then(|end| end.checked_add(RETIRE_AFTER))
+                .is_some_and(|due| now >= due)
+        {
+            return Plan {
+                step: Step::Retire(key.key_id),
+                notices,
+            };
+        }
+    }
+    let known = |id: &[u8; 32]| status.keys.iter().find(|key| key.key_id == *id);
+    // Clients use the first key whose start time has passed, so this Origin must have it.
+    if let Some(current) = announced
+        .iter()
+        .find(|key| key.not_before.is_none_or(|at| at <= now))
+    {
+        match known(&current.key_id) {
+            Some(key) if key.state != OriginKeyState::Retired => {}
+            Some(_) => notices.push(format!(
+                "the Issuer's current key {} is retired at this Origin; tokens will fail",
+                hex(&current.key_id)
+            )),
+            None => notices.push(format!(
+                "the Issuer's current key {} is not installed at this Origin; tokens will fail until an operator installs it",
+                hex(&current.key_id)
+            )),
+        }
+    }
+    let Some(next) = announced
+        .iter()
+        .filter(|key| key.not_before.is_some_and(|at| at > now))
+        .min_by_key(|key| key.not_before)
+    else {
+        return idle(notices);
+    };
+    let at = next.not_before.unwrap_or_default();
+    let id = hex(&next.key_id);
+    if !at.is_multiple_of(HOUR) {
+        notices.push(format!(
+            "announced key {id} starts at {at}, which is not a whole hour; not installed"
+        ));
+        return idle(notices);
+    }
+    let soon = at < now.saturating_add(notice);
+    let install = |notices| Plan {
+        step: Step::Install {
+            key_id: next.key_id,
+            spki: next.spki.clone(),
+            at,
+        },
+        notices,
+    };
+    match known(&next.key_id) {
+        Some(key) if key.state == OriginKeyState::Retired => {
+            notices.push(format!(
+                "announced key {id} was retired at this Origin and cannot return"
+            ));
+            idle(notices)
+        }
+        Some(key) if key.state == OriginKeyState::Installed => {
+            if key.activation_hour.saturating_mul(HOUR) == at {
+                idle(notices)
+            } else if soon {
+                notices.push(format!(
+                    "the Issuer moved key {id} to start at {at}, less than the minimum notice away; it stays at {}",
+                    key.activation_hour.saturating_mul(HOUR)
+                ));
+                idle(notices)
+            } else {
+                install(notices)
+            }
+        }
+        Some(_) => {
+            notices.push(format!(
+                "announced key {id} already started at this Origin, but the Issuer starts it at {at}"
+            ));
+            idle(notices)
+        }
+        None if soon => {
+            notices.push(format!(
+                "announced key {id} starts at {at}, less than the minimum notice away; install it by hand if you expected it"
+            ));
+            idle(notices)
+        }
+        None if status
+            .keys
+            .iter()
+            .any(|key| key.state == OriginKeyState::Installed) =>
+        {
+            notices.push(format!(
+                "announced key {id} waits because another key is already pending at this Origin"
+            ));
+            idle(notices)
+        }
+        // The superseded key is retired once its tokens expire. Then the next check installs.
+        None if status
+            .keys
+            .iter()
+            .any(|key| key.state == OriginKeyState::Verifying) =>
+        {
+            idle(notices)
+        }
+        None => install(notices),
+    }
+}
+
+fn now_seconds() -> Result<u64> {
+    Ok(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs())
+}
+
+/// Fetches the Issuer's directory and applies the plan to a running Origin.
+pub struct Follower {
+    client: reqwest::Client,
+    url: String,
+    issuer_name: String,
+    notice: u64,
+    last_report: Vec<String>,
+}
+
+impl Follower {
+    /// `ca_pem` replaces the built-in Web PKI roots with one private certificate authority.
+    /// `address` connects to that IP instead of looking up the Issuer's host; TLS still checks
+    /// the certificate against the Issuer's name.
+    pub fn new(
+        url: &str,
+        issuer_name: &str,
+        notice: u64,
+        ca_pem: Option<&[u8]>,
+        address: Option<IpAddr>,
+    ) -> Result<Self> {
+        let mut builder = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
+            .timeout(TIMEOUT)
+            .https_only(url.starts_with("https://"));
+        if let Some(ip) = address {
+            let host = issuer_name.split(':').next().unwrap_or(issuer_name);
+            // The client takes the port from the URL and ignores this one.
+            builder = builder.resolve(host, SocketAddr::new(ip, 0));
+        }
+        if let Some(pem) = ca_pem {
+            builder = builder.tls_built_in_root_certs(false).add_root_certificate(
+                reqwest::Certificate::from_pem(pem).context("invalid CA certificate")?,
+            );
+        }
+        Ok(Self {
+            client: builder.build().context("cannot build directory client")?,
+            url: url.to_owned(),
+            issuer_name: issuer_name.to_owned(),
+            notice,
+            last_report: Vec::new(),
+        })
+    }
+
+    /// Fetches the directory body with the RFC media type and a size limit.
+    pub async fn fetch(&self) -> Result<Vec<u8>> {
+        let mut response = self
+            .client
+            .get(&self.url)
+            .header(reqwest::header::ACCEPT, MEDIA_TYPE)
+            .send()
+            .await
+            .context("cannot reach the Issuer directory")?;
+        ensure!(
+            response.status() == reqwest::StatusCode::OK,
+            "the Issuer directory returned HTTP {}",
+            response.status().as_u16()
+        );
+        let media = response
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .map(|value| {
+                value
+                    .split(';')
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .to_ascii_lowercase()
+            });
+        ensure!(
+            media.as_deref() == Some(MEDIA_TYPE),
+            "the Issuer directory has the wrong media type"
+        );
+        let mut body = Vec::new();
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .context("cannot read the Issuer directory")?
+        {
+            ensure!(
+                body.len() + chunk.len() <= BODY_LIMIT,
+                "the Issuer directory is too large"
+            );
+            body.extend_from_slice(&chunk);
+        }
+        Ok(body)
+    }
+
+    /// Runs one check: fetch, then plan and apply up to `MAX_STEPS` changes. Returns the
+    /// log lines for changes made and the notices that remain.
+    pub async fn check(&self, origin: &Arc<Origin>) -> Result<(Vec<String>, Vec<String>)> {
+        let body = self.fetch().await?;
+        let announced = parse_directory(&body, &self.issuer_name)?;
+        let mut changes = Vec::new();
+        for _ in 0..MAX_STEPS {
+            let live = origin.clone();
+            let status = tokio::task::spawn_blocking(move || live.status_live(now_seconds()?))
+                .await
+                .context("key status task failed")??;
+            let plan = plan(&announced, &status, self.notice);
+            let live = origin.clone();
+            match plan.step {
+                Step::Idle => return Ok((changes, plan.notices)),
+                Step::Retire(key_id) => {
+                    tokio::task::spawn_blocking(move || live.retire_key_live(key_id))
+                        .await
+                        .context("retirement task failed")?
+                        .with_context(|| format!("retiring key {} failed", hex(&key_id)))?;
+                    changes.push(format!("retired superseded key {}", hex(&key_id)));
+                }
+                Step::Install { key_id, spki, at } => {
+                    tokio::task::spawn_blocking(move || live.install_key_live(&spki, key_id, at))
+                        .await
+                        .context("installation task failed")?
+                        .with_context(|| format!("installing key {} failed", hex(&key_id)))?;
+                    changes.push(format!(
+                        "installed key {} announced by the Issuer to start at {at}",
+                        hex(&key_id)
+                    ));
+                }
+            }
+        }
+        Ok((changes, Vec::new()))
+    }
+
+    /// Checks at startup and then every `POLL`, sooner after a failure. Changes are always
+    /// logged; a notice or an error is logged when it differs from the previous check, to keep
+    /// the journal readable.
+    pub async fn run(mut self, origin: Arc<Origin>) {
+        let mut retry = FIRST_RETRY;
+        loop {
+            let (report, delay) = match self.check(&origin).await {
+                Ok((changes, notices)) => {
+                    for change in changes {
+                        eprintln!("key follower: {change}");
+                    }
+                    retry = FIRST_RETRY;
+                    (notices, POLL)
+                }
+                Err(error) => {
+                    let delay = retry;
+                    retry = (retry * 2).min(POLL);
+                    (vec![format!("directory check failed: {error:#}")], delay)
+                }
+            };
+            if report != self.last_report {
+                for line in &report {
+                    eprintln!("key follower: {line}");
+                }
+                self.last_report = report;
+            }
+            tokio::time::sleep(delay).await;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::origin::OriginKeyRecord;
+    use freebird_crypto::privacy_pass::SecretKey;
+
+    const S: u64 = 500_000 * HOUR;
+
+    fn key() -> PublicKey {
+        SecretKey::generate().unwrap().public_key().unwrap()
+    }
+
+    fn entry(key: &PublicKey, not_before: Option<u64>) -> serde_json::Value {
+        let mut entry = serde_json::json!({
+            "token-type": 2,
+            "token-key": Base64Url::encode_string(key.to_spki()),
+        });
+        if let Some(at) = not_before {
+            entry["not-before"] = at.into();
+        }
+        entry
+    }
+
+    fn directory(entries: Vec<serde_json::Value>) -> Vec<u8> {
+        serde_json::json!({
+            "issuer-request-uri": "https://issuer.test/private-token/issue",
+            "token-keys": entries,
+        })
+        .to_string()
+        .into_bytes()
+    }
+
+    fn announced(key: &PublicKey, not_before: Option<u64>) -> Announced {
+        Announced {
+            key_id: key.key_id(),
+            spki: key.to_spki().to_vec(),
+            not_before,
+        }
+    }
+
+    fn record(
+        key: &PublicKey,
+        hour: u64,
+        state: OriginKeyState,
+        end: Option<u64>,
+    ) -> OriginKeyRecord {
+        OriginKeyRecord {
+            key_id: key.key_id(),
+            spki: key.to_spki().to_vec(),
+            activation_hour: hour,
+            state,
+            issuance_end: end,
+            acceptance_deadline: end.map(|e| e + 300),
+        }
+    }
+
+    fn status(now: u64, keys: Vec<OriginKeyRecord>) -> OriginStatus {
+        OriginStatus {
+            now,
+            high_water: 0,
+            keys,
+        }
+    }
+
+    #[test]
+    fn parses_rfc_directories_and_refuses_malformed_ones() {
+        let (current, next) = (key(), key());
+        let body = directory(vec![entry(&next, Some(S)), entry(&current, None)]);
+        assert_eq!(
+            parse_directory(&body, "issuer.test").unwrap(),
+            vec![announced(&next, Some(S)), announced(&current, None)]
+        );
+        // Other token types are skipped, and a relative request URI is allowed.
+        let mixed = serde_json::json!({
+            "issuer-request-uri": "/private-token/issue",
+            "token-keys": [{"token-type": 1, "token-key": "AAAA"}, entry(&current, None)],
+        });
+        assert_eq!(
+            parse_directory(mixed.to_string().as_bytes(), "issuer.test").unwrap(),
+            vec![announced(&current, None)]
+        );
+        let encoded = Base64Url::encode_string(current.to_spki());
+        let mut long = current.to_spki().to_vec();
+        long.push(0);
+        for bad in [
+            b"not json".to_vec(),
+            directory(vec![]),
+            directory(vec![entry(&current, None), entry(&current, Some(S))]),
+            directory(vec![serde_json::json!({"token-type": 2})]),
+            directory(vec![
+                serde_json::json!({"token-type": "2", "token-key": encoded}),
+            ]),
+            directory(vec![
+                serde_json::json!({"token-type": 2, "token-key": format!("{encoded}==")}),
+            ]),
+            directory(vec![
+                serde_json::json!({"token-type": 2, "token-key": Base64Url::encode_string(&long)}),
+            ]),
+            directory(vec![
+                serde_json::json!({"token-type": 2, "token-key": encoded, "not-before": -1}),
+            ]),
+            directory(vec![
+                serde_json::json!({"token-type": 2, "token-key": encoded, "not-before": 1.5}),
+            ]),
+            directory(vec![
+                serde_json::json!({"token-type": 2, "token-key": encoded, "not-before": "1"}),
+            ]),
+            directory(vec![
+                serde_json::json!({"token-type": 1, "token-key": "AAAA"}),
+            ]),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert!(
+                parse_directory(&bad.1, "issuer.test").is_err(),
+                "case {}",
+                bad.0
+            );
+        }
+        assert!(parse_directory(&body, "other.test").is_err());
+        let sneaky = serde_json::json!({
+            "issuer-request-uri": "//other.test/private-token/issue",
+            "token-keys": [entry(&current, None)],
+        });
+        assert!(parse_directory(sneaky.to_string().as_bytes(), "issuer.test").is_err());
+    }
+
+    #[test]
+    fn installs_announced_keys_with_enough_notice_after_the_old_key_retires() {
+        use OriginKeyState::*;
+        let (old, current, next) = (key(), key(), key());
+        let now = S - 2 * HOUR;
+        let directory = [announced(&next, Some(S)), announced(&current, None)];
+        let only_current = vec![record(&current, 0, Advertising, None)];
+        let install = Step::Install {
+            key_id: next.key_id(),
+            spki: next.to_spki().to_vec(),
+            at: S,
+        };
+        // A key with enough notice is installed when nothing else is pending.
+        assert_eq!(
+            plan(&directory, &status(now, only_current.clone()), HOUR).step,
+            install
+        );
+        // Exactly the minimum notice is enough; less is refused with a notice.
+        assert_eq!(
+            plan(&directory, &status(S - HOUR, only_current.clone()), HOUR).step,
+            install
+        );
+        let late = plan(
+            &directory,
+            &status(S - HOUR + 1, only_current.clone()),
+            HOUR,
+        );
+        assert_eq!(late.step, Step::Idle);
+        assert!(late.notices[0].contains("less than the minimum notice"));
+        // Installed at the announced time: nothing to do.
+        let installed = vec![
+            record(&current, 0, Advertising, Some(S)),
+            record(&next, S / HOUR, Installed, None),
+        ];
+        assert_eq!(
+            plan(&directory, &status(now, installed), HOUR),
+            Plan {
+                step: Step::Idle,
+                notices: vec![]
+            }
+        );
+        // The Issuer moved the pending key later: follow it. Sooner than the notice: refuse.
+        let moved = vec![
+            record(&current, 0, Advertising, Some(S - HOUR)),
+            record(&next, S / HOUR - 1, Installed, None),
+        ];
+        assert_eq!(
+            plan(&directory, &status(now, moved.clone()), HOUR).step,
+            install
+        );
+        assert_eq!(
+            plan(&directory, &status(S - 30 * 60, moved), HOUR).step,
+            Step::Idle
+        );
+        // Another pending key blocks installation.
+        let other = key();
+        let pending = vec![
+            record(&current, 0, Advertising, Some(S - HOUR)),
+            record(&other, S / HOUR - 1, Installed, None),
+        ];
+        let blocked = plan(&directory, &status(now, pending), HOUR);
+        assert_eq!(blocked.step, Step::Idle);
+        assert!(blocked.notices[0].contains("another key is already pending"));
+        // A superseded key is retired 420 seconds after its successor starts, then the next
+        // check installs the announced key.
+        let rotated = now - HOUR;
+        let superseded = vec![
+            record(&old, 0, Verifying, Some(rotated)),
+            record(&current, rotated / HOUR, Advertising, None),
+        ];
+        assert_eq!(
+            plan(&directory, &status(rotated + 419, superseded.clone()), HOUR).step,
+            Step::Idle
+        );
+        assert_eq!(
+            plan(&directory, &status(rotated + 420, superseded), HOUR).step,
+            Step::Retire(old.key_id())
+        );
+    }
+
+    #[test]
+    fn refuses_retired_misaligned_and_unknown_current_keys() {
+        use OriginKeyState::*;
+        let (current, next) = (key(), key());
+        let now = S - 2 * HOUR;
+        let retired = vec![
+            record(&next, 1, Retired, Some(2 * HOUR)),
+            record(&current, 2, Advertising, None),
+        ];
+        let result = plan(
+            &[announced(&next, Some(S)), announced(&current, None)],
+            &status(now, retired),
+            HOUR,
+        );
+        assert_eq!(result.step, Step::Idle);
+        assert!(result.notices[0].contains("cannot return"));
+        let fresh = vec![record(&current, 0, Advertising, None)];
+        let misaligned = plan(
+            &[announced(&next, Some(S + 1)), announced(&current, None)],
+            &status(now, fresh.clone()),
+            HOUR,
+        );
+        assert_eq!(misaligned.step, Step::Idle);
+        assert!(misaligned.notices[0].contains("not a whole hour"));
+        let unknown = plan(&[announced(&next, None)], &status(now, fresh), HOUR);
+        assert_eq!(unknown.step, Step::Idle);
+        assert!(unknown.notices[0].contains("not installed at this Origin"));
+    }
+
+    /// Serves `body` with `media` as the directory on a loopback port and returns its URL.
+    async fn serve(body: Vec<u8>, media: &'static str) -> String {
+        use axum::{routing::get, Router};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!(
+            "http://{}{}",
+            listener.local_addr().unwrap(),
+            crate::config::DIRECTORY_PATH
+        );
+        let router = Router::new().route(
+            crate::config::DIRECTORY_PATH,
+            get(move || {
+                let body = body.clone();
+                async move { ([(axum::http::header::CONTENT_TYPE, media)], body) }
+            }),
+        );
+        tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        url
+    }
+
+    #[tokio::test]
+    async fn check_installs_a_live_key_and_ignores_bad_responses() {
+        let _spawn_guard = crate::SPAWN_LOCK.read().await;
+        let dir = tempfile::tempdir().unwrap();
+        let (db, secret) = (dir.path().join("origin.sqlite"), dir.path().join("context"));
+        let (current, next) = (key(), key());
+        Origin::initialize(&db, &secret, current.to_spki(), current.key_id()).unwrap();
+        let origin = Arc::new(Origin::open(&db, &secret, "issuer.test", "origin.test").unwrap());
+        let now = now_seconds().unwrap();
+        let at = (now / HOUR + 3) * HOUR;
+        let body = directory(vec![entry(&next, Some(at)), entry(&current, None)]);
+        let schedule = |origin: &Origin| {
+            origin
+                .status_live(now)
+                .unwrap()
+                .keys
+                .iter()
+                .map(|k| (k.key_id, k.activation_hour))
+                .collect::<Vec<_>>()
+        };
+        let before = schedule(&origin);
+
+        for (body, media) in [
+            (body.clone(), "application/json"),
+            (b"{}".to_vec(), MEDIA_TYPE),
+            (vec![b' '; BODY_LIMIT + 1], MEDIA_TYPE),
+        ] {
+            let url = serve(body, media).await;
+            let follower = Follower::new(&url, "issuer.test", HOUR, None, None).unwrap();
+            assert!(follower.check(&origin).await.is_err());
+            assert_eq!(schedule(&origin), before);
+        }
+
+        let url = serve(body, MEDIA_TYPE).await;
+        let follower = Follower::new(&url, "issuer.test", HOUR, None, None).unwrap();
+        let (changes, notices) = follower.check(&origin).await.unwrap();
+        assert_eq!(changes.len(), 1, "{changes:?}");
+        assert!(notices.is_empty(), "{notices:?}");
+        assert_eq!(
+            schedule(&origin),
+            vec![(current.key_id(), 0), (next.key_id(), at / HOUR)]
+        );
+        // A second check finds nothing to do.
+        assert_eq!(follower.check(&origin).await.unwrap(), (vec![], vec![]));
+    }
+}

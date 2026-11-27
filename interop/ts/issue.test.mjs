@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { TokenChallenge, publicVerif } from '@cloudflare/privacypass-ts';
-import { decode, loopbackBase, parseChallenge } from './issue.mjs';
+import { decode, loopbackBase, parseChallenge, usableKeys } from './issue.mjs';
 
 test('library challenge and response byte roundtrips without an issuer', () => {
   const challenge = new TokenChallenge(2, 'issuer.test', new Uint8Array(32), ['origin.test']);
@@ -28,5 +28,21 @@ test('only explicitly numeric loopback HTTP bases accepted', () => {
     'http://0x7f000001', 'http://127.0.0.1@evil.test', 'http://127.0.0.1/path',
     'http://128.0.0.1', 'http://127.999.0.1', 'http://127.0.0.1?x']) {
     assert.throws(() => loopbackBase(bad));
+  }
+});
+
+test('directory keys: one current key, or a scheduled key with not-before followed by the current key', () => {
+  const scheduled = { 'token-type': 2, 'token-key': 'AAECAw==', 'not-before': 2000 };
+  const current = { 'token-type': 2, 'token-key': 'BAUG' };
+  assert.deepEqual(usableKeys([current], 1000), [Buffer.from([4, 5, 6])]);
+  assert.deepEqual(usableKeys([scheduled, current], 1000), [Buffer.from([4, 5, 6])]);
+  assert.deepEqual(usableKeys([{ ...scheduled, 'not-before': 1000 }, current], 1000),
+    [Buffer.from([0, 1, 2, 3]), Buffer.from([4, 5, 6])]);
+  assert.throws(() => usableKeys([scheduled], 1000));
+  assert.throws(() => usableKeys([], 1000));
+  assert.throws(() => usableKeys([current, current, current], 1000));
+  assert.throws(() => usableKeys([{ ...current, 'token-type': 1 }], 1000));
+  for (const notBefore of ['1000', -1, 1.5, null]) {
+    assert.throws(() => usableKeys([{ ...scheduled, 'not-before': notBefore }, current], 1000));
   }
 });

@@ -164,14 +164,24 @@ fn invite(admission: &AdmissionStore, now: u64) -> String {
     admission.provision(now as i64).unwrap()
 }
 
-/// Checks that the directory at `now` advertises exactly one type 2 key and returns it.
+/// Returns the key that an RFC 9578 Section 4 Client would use at `now`: the first type 2
+/// entry without `not-before` or with `not-before` in the past. Also checks that the directory
+/// lists at most one scheduled key before the selected key, which always omits `not-before`.
 fn advertised(issuer: &Issuer, now: u64) -> PublicKey {
     let document: serde_json::Value =
         serde_json::from_str(&issuer.directory_at(now).unwrap()).unwrap();
     let keys = document["token-keys"].as_array().unwrap();
-    assert_eq!(keys.len(), 1);
-    assert_eq!(keys[0]["token-type"], 2);
-    let spki = Base64Url::decode_vec(keys[0]["token-key"].as_str().unwrap()).unwrap();
+    assert!((1..=2).contains(&keys.len()));
+    assert!(keys.iter().all(|key| key["token-type"] == 2));
+    assert!(keys.last().unwrap().get("not-before").is_none());
+    let usable = keys
+        .iter()
+        .find(|key| {
+            key.get("not-before")
+                .is_none_or(|t| t.as_u64().unwrap() <= now)
+        })
+        .unwrap();
+    let spki = Base64Url::decode_vec(usable["token-key"].as_str().unwrap()).unwrap();
     PublicKey::from_spki(&spki).unwrap()
 }
 
@@ -939,7 +949,7 @@ fn cli_runbook_rotates_origin_first_and_status_columns_agree() {
     );
     assert_eq!(issuer_status(&issuer), issuer1);
 
-    // Before activation, the running issuer advertises only the initial public key.
+    // Before activation, the running issuer lists the scheduled key first, then the initial key.
     let issuer_addr = free_address();
     let issuer_name = issuer_addr.to_string();
     let issue_url = format!("https://{issuer_name}/private-token/issue");
@@ -959,7 +969,10 @@ fn cli_runbook_rotates_origin_first_and_status_columns_agree() {
     let directory = respond(issuer_addr, "/.well-known/private-token-issuer-directory").unwrap();
     assert_eq!(
         directory_keys(&directory),
-        vec![fs::read(&genesis_der).unwrap()]
+        vec![
+            fs::read(&next_der).unwrap(),
+            fs::read(&genesis_der).unwrap()
+        ]
     );
     run_refused_with(
         &["activate-issuer-key", p(&issuer), n, &far_s],

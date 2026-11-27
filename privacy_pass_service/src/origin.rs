@@ -58,14 +58,20 @@ const SCHEMA_V2: &str = "CREATE TABLE metadata (
         PRIMARY KEY(key_id,digest,nonce));";
 
 pub struct Origin {
-    db: Mutex<Connection>,
+    db: Mutex<Store>,
     workers: Arc<tokio::sync::Semaphore>,
     _ownership: File,
     secret: [u8; 32],
-    /// Opening the store loads its non-retired keys in ascending order by activation hour.
-    keys: Vec<LiveKey>,
     issuer: String,
     name: String,
+}
+
+/// Keeps the connection and the parsed key schedule under one lock, so a request sees the
+/// schedule that matches the committed rows, and a live key change updates both together.
+struct Store {
+    conn: Connection,
+    /// The non-retired keys in ascending order by activation hour, parsed from committed rows.
+    keys: Vec<LiveKey>,
 }
 
 struct LiveKey {
@@ -638,6 +644,197 @@ fn ensure_replay_digest(
     Ok(())
 }
 
+/// Parses the non-retired keys for the in-memory schedule, in the stored activation order.
+fn live_keys(stored: &[StoredKey]) -> Result<Vec<LiveKey>> {
+    stored
+        .iter()
+        .filter(|k| !k.retired)
+        .map(|k| -> Result<LiveKey> {
+            Ok(LiveKey {
+                key_id: k.key_id,
+                key: PublicKey::from_spki(&k.spki)?,
+                hour: k.hour,
+            })
+        })
+        .collect()
+}
+
+fn advertising(keys: &[LiveKey], hour: u64) -> Option<&LiveKey> {
+    keys.iter()
+        .filter(|k| k.hour <= hour)
+        .max_by_key(|k| k.hour)
+}
+
+/// Checks an installation request before any store is opened, so that invalid input never
+/// takes a lock or changes state.
+fn install_checks(spki: &[u8], key_id: [u8; 32], at: u64, now: u64) -> Result<u64> {
+    checked_key(spki, key_id)?;
+    ensure!(at.is_multiple_of(HOUR), "activation must be hour-aligned");
+    ensure!(at > now, "activation must be in the future");
+    let at_hour = at / HOUR;
+    ensure!(hour_fits(at_hour), "activation out of range");
+    Ok(at_hour)
+}
+
+/// Applies the installation rules inside an open transaction without committing, and returns
+/// the stored keys after the change. The offline command and the live Origin share these rules.
+fn install_in(
+    tx: &Connection,
+    spki: &[u8],
+    expected_key_id: [u8; 32],
+    at: u64,
+    now: u64,
+) -> Result<Vec<StoredKey>> {
+    let at_hour = install_checks(spki, expected_key_id, at, now)?;
+    let now_sql = i64::try_from(now)?;
+    require_plain_schema(tx)?;
+    let (_, high, _) = read_metadata(tx)?;
+    ensure!(now >= high, "clock regression");
+    let keys = read_keys(tx)?;
+    let replay_before = replay_digest(tx, None)?;
+    let hour = now / HOUR;
+    match keys.iter().find(|k| k.key_id == expected_key_id) {
+        Some(existing) if existing.retired => {
+            bail!("retired origin key cannot be reinstalled")
+        }
+        Some(existing) if existing.hour <= hour => bail!("origin key already active"),
+        Some(existing) => {
+            // Move only this key's activation time, and keep it after every
+            // other key's activation.
+            ensure!(
+                keys.iter()
+                    .all(|k| k.key_id == expected_key_id || k.hour < at_hour),
+                "activation must follow existing origin keys"
+            );
+            if existing.hour != at_hour {
+                let changed = tx.execute(
+                    "UPDATE origin_keys SET activation_hour=?1 WHERE key_id=?2",
+                    params![i64::try_from(at_hour)?, expected_key_id.as_slice()],
+                )?;
+                ensure!(changed == 1, "installation did not update exactly one key");
+            }
+        }
+        None => {
+            let live: Vec<u64> = keys.iter().filter(|k| !k.retired).map(|k| k.hour).collect();
+            ensure!(
+                live.iter().all(|h| *h <= hour),
+                "another origin key is installed"
+            );
+            ensure!(
+                live.iter().filter(|h| **h <= hour).count() == 1,
+                "superseded origin key must be retired first"
+            );
+            ensure!(
+                keys.iter().all(|k| k.hour < at_hour),
+                "activation must follow existing origin keys"
+            );
+            let inserted = tx.execute(
+                "INSERT INTO origin_keys VALUES(?1,?2,?3,0)",
+                params![expected_key_id.as_slice(), spki, i64::try_from(at_hour)?],
+            )?;
+            ensure!(inserted == 1, "installation did not insert exactly one key");
+        }
+    }
+    advance_high_water(tx, now_sql, high)?;
+    let after = read_keys(tx)?;
+    let target = after
+        .iter()
+        .find(|k| k.key_id == expected_key_id)
+        .context("installed key missing")?;
+    ensure!(
+        target.spki == spki && target.hour == at_hour && !target.retired,
+        "installation did not persist target"
+    );
+    ensure!(
+        after
+            .iter()
+            .filter(|k| k.key_id != expected_key_id)
+            .eq(keys.iter().filter(|k| k.key_id != expected_key_id)),
+        "installation changed another key"
+    );
+    ensure!(
+        read_metadata(tx)?.1 == now,
+        "installation did not advance high-water mark"
+    );
+    ensure_replay_digest(tx, None, &replay_before)?;
+    Ok(after)
+}
+
+/// Applies the retirement rules inside an open transaction without committing, and returns
+/// the stored keys after the change. The offline command and the live Origin share these rules.
+fn retire_in(tx: &Connection, key_id: [u8; 32], now: u64) -> Result<Vec<StoredKey>> {
+    let now_sql = i64::try_from(now)?;
+    require_plain_schema(tx)?;
+    let (_, high, _) = read_metadata(tx)?;
+    ensure!(now >= high, "clock regression");
+    // Validate replay rows before deleting them so that a deadline beyond the
+    // successor's grace period still blocks retirement.
+    let keys = read_keys(tx)?;
+    let target = keys
+        .iter()
+        .find(|k| k.key_id == key_id)
+        .context("unknown origin key")?;
+    ensure!(!target.retired, "origin key already retired");
+    let successor = keys
+        .iter()
+        .find(|k| !k.retired && k.hour > target.hour && k.hour <= now / HOUR)
+        .context("origin key has no active successor")?;
+    let retire_at = successor
+        .hour
+        .checked_mul(HOUR)
+        .and_then(|s| s.checked_add(GRACE))
+        .and_then(|s| s.checked_add(RETIRE_MARGIN))
+        .context("retirement deadline overflow")?;
+    ensure!(
+        now >= retire_at,
+        "origin key retirement safety margin has not elapsed"
+    );
+    let other_rows = replay_digest(tx, Some(key_id))?;
+
+    tx.execute("DELETE FROM spent WHERE key_id=?1", [key_id.as_slice()])?;
+    tx.execute(
+        "DELETE FROM challenges WHERE key_id=?1",
+        [key_id.as_slice()],
+    )?;
+    let changed = tx.execute(
+        "UPDATE origin_keys SET retired=1 WHERE key_id=?1",
+        [key_id.as_slice()],
+    )?;
+    ensure!(changed == 1, "retirement did not update exactly one key");
+    advance_high_water(tx, now_sql, high)?;
+
+    let after = read_keys(tx)?;
+    let retired = after
+        .iter()
+        .find(|k| k.key_id == key_id)
+        .context("retired key missing")?;
+    ensure!(
+        retired.retired && retired.spki == target.spki && retired.hour == target.hour,
+        "retirement did not persist retired target"
+    );
+    ensure!(
+        after
+            .iter()
+            .filter(|k| k.key_id != key_id)
+            .eq(keys.iter().filter(|k| k.key_id != key_id)),
+        "retirement changed another key"
+    );
+    ensure!(
+        key_row_counts(tx, key_id)? == (0, 0),
+        "retirement left target replay rows"
+    );
+    ensure!(
+        read_metadata(tx)?.1 == now,
+        "retirement did not advance high-water mark"
+    );
+    ensure_replay_digest(tx, Some(key_id), &other_rows)?;
+    Ok(after)
+}
+
+fn system_now() -> Result<u64> {
+    Ok(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs())
+}
+
 /// Use the activation schedule and `hour` to report each key's state without changing the store.
 fn derive(keys: &[StoredKey], hour: u64) -> Vec<OriginKeyRecord> {
     let advertising = keys
@@ -724,7 +921,8 @@ impl Origin {
     }
 
     /// Open an existing store and pin the issuer and origin names on the first successful open.
-    /// The key schedule is loaded at startup, so use `install_key` while the Origin is offline.
+    /// The key schedule is loaded at startup. While the Origin serves, change it only with
+    /// `install_key_live` and `retire_key_live`, which update the store and the schedule together.
     pub fn open(
         db_path: impl AsRef<Path>,
         context_secret_path: impl AsRef<Path>,
@@ -759,23 +957,12 @@ impl Origin {
         }
         let stored = read_keys(&tx)?;
         tx.commit()?;
-        let keys = stored
-            .iter()
-            .filter(|k| !k.retired)
-            .map(|k| -> Result<LiveKey> {
-                Ok(LiveKey {
-                    key_id: k.key_id,
-                    key: PublicKey::from_spki(&k.spki)?,
-                    hour: k.hour,
-                })
-            })
-            .collect::<Result<Vec<_>>>()?;
+        let keys = live_keys(&stored)?;
         Ok(Self {
-            db: Mutex::new(db),
+            db: Mutex::new(Store { conn: db, keys }),
             workers: Arc::new(tokio::sync::Semaphore::new(ORIGIN_CAPACITY)),
             _ownership: owner,
             secret,
-            keys,
             issuer: issuer_name.into(),
             name: origin_name.into(),
         })
@@ -811,87 +998,13 @@ impl Origin {
         now: u64,
     ) -> Result<()> {
         let db_path = db_path.as_ref();
-        checked_key(spki, expected_key_id)?;
-        ensure!(at.is_multiple_of(HOUR), "activation must be hour-aligned");
-        ensure!(at > now, "activation must be in the future");
-        let at_hour = at / HOUR;
-        ensure!(hour_fits(at_hour), "activation out of range");
-        let now_sql = i64::try_from(now)?;
+        install_checks(spki, expected_key_id, at, now)?;
         let _owner = ownership(db_path, false)?;
         require_v2(db_path)?;
         let mut db = connect(db_path, false)?;
         integrity(&db)?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        require_plain_schema(&tx)?;
-        let (_, high, _) = read_metadata(&tx)?;
-        ensure!(now >= high, "clock regression");
-        let keys = read_keys(&tx)?;
-        let replay_before = replay_digest(&tx, None)?;
-        let hour = now / HOUR;
-        match keys.iter().find(|k| k.key_id == expected_key_id) {
-            Some(existing) if existing.retired => {
-                bail!("retired origin key cannot be reinstalled")
-            }
-            Some(existing) if existing.hour <= hour => bail!("origin key already active"),
-            Some(existing) => {
-                // Move only this key's activation time, and keep it after every
-                // other key's activation.
-                ensure!(
-                    keys.iter()
-                        .all(|k| k.key_id == expected_key_id || k.hour < at_hour),
-                    "activation must follow existing origin keys"
-                );
-                if existing.hour != at_hour {
-                    let changed = tx.execute(
-                        "UPDATE origin_keys SET activation_hour=?1 WHERE key_id=?2",
-                        params![i64::try_from(at_hour)?, expected_key_id.as_slice()],
-                    )?;
-                    ensure!(changed == 1, "installation did not update exactly one key");
-                }
-            }
-            None => {
-                let live: Vec<u64> = keys.iter().filter(|k| !k.retired).map(|k| k.hour).collect();
-                ensure!(
-                    live.iter().all(|h| *h <= hour),
-                    "another origin key is installed"
-                );
-                ensure!(
-                    live.iter().filter(|h| **h <= hour).count() == 1,
-                    "superseded origin key must be retired first"
-                );
-                ensure!(
-                    keys.iter().all(|k| k.hour < at_hour),
-                    "activation must follow existing origin keys"
-                );
-                let inserted = tx.execute(
-                    "INSERT INTO origin_keys VALUES(?1,?2,?3,0)",
-                    params![expected_key_id.as_slice(), spki, i64::try_from(at_hour)?],
-                )?;
-                ensure!(inserted == 1, "installation did not insert exactly one key");
-            }
-        }
-        advance_high_water(&tx, now_sql, high)?;
-        let after = read_keys(&tx)?;
-        let target = after
-            .iter()
-            .find(|k| k.key_id == expected_key_id)
-            .context("installed key missing")?;
-        ensure!(
-            target.spki == spki && target.hour == at_hour && !target.retired,
-            "installation did not persist target"
-        );
-        ensure!(
-            after
-                .iter()
-                .filter(|k| k.key_id != expected_key_id)
-                .eq(keys.iter().filter(|k| k.key_id != expected_key_id)),
-            "installation changed another key"
-        );
-        ensure!(
-            read_metadata(&tx)?.1 == now,
-            "installation did not advance high-water mark"
-        );
-        ensure_replay_digest(&tx, None, &replay_before)?;
+        install_in(&tx, spki, expected_key_id, at, now)?;
         tx.commit()?;
         Ok(())
     }
@@ -902,85 +1015,100 @@ impl Origin {
     /// the high-water mark.
     pub fn retire_key(db_path: impl AsRef<Path>, key_id: [u8; 32], now: u64) -> Result<()> {
         let db_path = db_path.as_ref();
-        let now_sql = i64::try_from(now)?;
         let _owner = ownership(db_path, false)?;
         require_v2(db_path)?;
         let mut db = connect(db_path, false)?;
         integrity(&db)?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        require_plain_schema(&tx)?;
-        let (_, high, _) = read_metadata(&tx)?;
-        ensure!(now >= high, "clock regression");
-        // Validate replay rows before deleting them so that a deadline beyond the
-        // successor's grace period still blocks retirement.
-        let keys = read_keys(&tx)?;
-        let target = keys
-            .iter()
-            .find(|k| k.key_id == key_id)
-            .context("unknown origin key")?;
-        ensure!(!target.retired, "origin key already retired");
-        let successor = keys
-            .iter()
-            .find(|k| !k.retired && k.hour > target.hour && k.hour <= now / HOUR)
-            .context("origin key has no active successor")?;
-        let retire_at = successor
-            .hour
-            .checked_mul(HOUR)
-            .and_then(|s| s.checked_add(GRACE))
-            .and_then(|s| s.checked_add(RETIRE_MARGIN))
-            .context("retirement deadline overflow")?;
-        ensure!(
-            now >= retire_at,
-            "origin key retirement safety margin has not elapsed"
-        );
-        let other_rows = replay_digest(&tx, Some(key_id))?;
-
-        tx.execute("DELETE FROM spent WHERE key_id=?1", [key_id.as_slice()])?;
-        tx.execute(
-            "DELETE FROM challenges WHERE key_id=?1",
-            [key_id.as_slice()],
-        )?;
-        let changed = tx.execute(
-            "UPDATE origin_keys SET retired=1 WHERE key_id=?1",
-            [key_id.as_slice()],
-        )?;
-        ensure!(changed == 1, "retirement did not update exactly one key");
-        advance_high_water(&tx, now_sql, high)?;
-
-        let after = read_keys(&tx)?;
-        let retired = after
-            .iter()
-            .find(|k| k.key_id == key_id)
-            .context("retired key missing")?;
-        ensure!(
-            retired.retired && retired.spki == target.spki && retired.hour == target.hour,
-            "retirement did not persist retired target"
-        );
-        ensure!(
-            after
-                .iter()
-                .filter(|k| k.key_id != key_id)
-                .eq(keys.iter().filter(|k| k.key_id != key_id)),
-            "retirement changed another key"
-        );
-        ensure!(
-            key_row_counts(&tx, key_id)? == (0, 0),
-            "retirement left target replay rows"
-        );
-        ensure!(
-            read_metadata(&tx)?.1 == now,
-            "retirement did not advance high-water mark"
-        );
-        ensure_replay_digest(&tx, Some(key_id), &other_rows)?;
+        retire_in(&tx, key_id, now)?;
         tx.commit()?;
         Ok(())
     }
 
-    fn advertising(&self, hour: u64) -> Option<&LiveKey> {
-        self.keys
-            .iter()
-            .filter(|k| k.hour <= hour)
-            .max_by_key(|k| k.hour)
+    /// Installs or reschedules a key while this Origin serves, under the rules of `install_key`.
+    /// Reads the clock after taking the store lock, so no request can commit a later time first.
+    pub fn install_key_live(&self, spki: &[u8], key_id: [u8; 32], at: u64) -> Result<()> {
+        self.change_keys(system_now, |tx, now| install_in(tx, spki, key_id, at, now))
+    }
+
+    /// Retires a superseded key while this Origin serves, under the rules of `retire_key`.
+    pub fn retire_key_live(&self, key_id: [u8; 32]) -> Result<()> {
+        self.change_keys(system_now, |tx, now| retire_in(tx, key_id, now))
+    }
+
+    /// Like `install_key_live` with a supplied clock reading, for tests and drills.
+    pub fn install_key_live_at(
+        &self,
+        spki: &[u8],
+        key_id: [u8; 32],
+        at: u64,
+        now: u64,
+    ) -> Result<()> {
+        self.change_keys(|| Ok(now), |tx, now| install_in(tx, spki, key_id, at, now))
+    }
+
+    /// Like `retire_key_live` with a supplied clock reading, for tests and drills.
+    pub fn retire_key_live_at(&self, key_id: [u8; 32], now: u64) -> Result<()> {
+        self.change_keys(|| Ok(now), |tx, now| retire_in(tx, key_id, now))
+    }
+
+    /// Reports the key schedule of this running Origin from its committed rows.
+    pub fn status_live(&self, now: u64) -> Result<OriginStatus> {
+        let mut store = self
+            .db
+            .lock()
+            .map_err(|_| anyhow::anyhow!("store poisoned"))?;
+        let tx = store.conn.transaction()?;
+        let (_, high, _) = read_metadata(&tx)?;
+        let keys = read_keys(&tx)?;
+        tx.commit()?;
+        Ok(OriginStatus {
+            now,
+            high_water: high,
+            keys: derive(&keys, now / HOUR),
+        })
+    }
+
+    /// Runs one key change in a transaction under the store lock. It checks the store as a
+    /// request does, parses the resulting schedule before committing, and replaces the
+    /// in-memory schedule only after the commit succeeds. Any refusal leaves both unchanged.
+    fn change_keys(
+        &self,
+        clock: impl FnOnce() -> Result<u64>,
+        change: impl FnOnce(&Connection, u64) -> Result<Vec<StoredKey>>,
+    ) -> Result<()> {
+        let mut store = self
+            .db
+            .lock()
+            .map_err(|_| anyhow::anyhow!("store poisoned"))?;
+        let Store { conn, keys } = &mut *store;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let now = clock()?;
+        require_plain_schema(&tx)?;
+        integrity(&tx)?;
+        self.check_metadata(&tx)?;
+        validate_replay(&tx)?;
+        let after = change(&tx, now)?;
+        let schedule = live_keys(&after)?;
+        tx.commit()?;
+        *keys = schedule;
+        Ok(())
+    }
+
+    /// Requires the store's context secret and pinned names to match this process.
+    fn check_metadata(&self, tx: &Connection) -> Result<()> {
+        let (hash, _, pinned) = read_metadata(tx)?;
+        ensure!(
+            hash == Sha256::digest(self.secret)[..]
+                && pinned.as_deref()
+                    == Some(
+                        TokenChallenge::new(&self.issuer, &[], &self.name)?
+                            .serialize()
+                            .as_slice()
+                    ),
+            "invalid Origin metadata"
+        );
+        Ok(())
     }
 
     #[cfg(test)]
@@ -1062,9 +1190,7 @@ impl Origin {
     }
 
     fn request_now(&self, token: Option<&Token>, scope: Option<&[u8]>) -> Result<Option<String>> {
-        self.request_scoped_with_clock(token, scope, || {
-            Ok(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs())
-        })
+        self.request_scoped_with_clock(token, scope, system_now)
     }
 
     /// Read the clock after locking the connection and starting the transaction
@@ -1097,25 +1223,17 @@ impl Origin {
         after_prune: impl FnOnce(&Connection) -> Result<()>,
     ) -> Result<Option<String>> {
         ensure!(scope.is_none_or(valid_scope), "invalid scope");
-        let mut db = self
+        let mut store = self
             .db
             .lock()
             .map_err(|_| anyhow::anyhow!("store poisoned"))?;
-        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let Store { conn, keys } = &mut *store;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let now = clock()?;
         let now_sql = i64::try_from(now)?;
         require_plain_schema(&tx)?;
-        let (hash, high, pinned) = read_metadata(&tx)?;
-        ensure!(
-            hash == Sha256::digest(self.secret)[..]
-                && pinned.as_deref()
-                    == Some(
-                        TokenChallenge::new(&self.issuer, &[], &self.name)?
-                            .serialize()
-                            .as_slice()
-                    ),
-            "invalid Origin metadata"
-        );
+        self.check_metadata(&tx)?;
+        let (_, high, _) = read_metadata(&tx)?;
         validate_replay(&tx)?;
         ensure!(now >= high, "clock regression");
         advance_high_water(&tx, now_sql, high)?;
@@ -1123,7 +1241,7 @@ impl Origin {
         after_prune(&tx)?;
         let mut accepted = false;
         if let Some(token) = token {
-            if let Some(live) = self.keys.iter().find(|k| k.key_id == token.token_key_id) {
+            if let Some(live) = keys.iter().find(|k| k.key_id == token.token_key_id) {
                 let deadline: Option<i64> = tx
                     .query_row(
                         "SELECT deadline FROM challenges WHERE key_id=?1 AND digest=?2",
@@ -1155,9 +1273,7 @@ impl Origin {
         let challenge = if accepted {
             None
         } else {
-            let advertising = self
-                .advertising(now / HOUR)
-                .context("no advertising origin key")?;
+            let advertising = advertising(keys, now / HOUR).context("no advertising origin key")?;
             let (challenge, deadline) = self.challenge_scoped(now, scope)?;
             tx.execute(
                 "INSERT OR IGNORE INTO challenges VALUES(?1,?2,?3)",
@@ -1637,6 +1753,7 @@ mod tests {
             .db
             .lock()
             .unwrap()
+            .conn
             .execute_batch("PRAGMA query_only=ON")?;
         assert!(origin.request_at(None, deadline + 1).is_err());
         assert!(parse_authorization_header("PrivateToken token=\"bad\"").is_err());
@@ -1700,6 +1817,7 @@ mod tests {
             .db
             .lock()
             .unwrap()
+            .conn
             .execute_batch("PRAGMA query_only=ON")?;
         assert_eq!(
             protected(State(origin), HeaderMap::new()).await.status(),
@@ -2159,6 +2277,181 @@ mod tests {
         Ok(())
     }
 
+    /// Returns the in-memory schedule of a running Origin as (key ID, activation hour) pairs.
+    fn schedule(origin: &Origin) -> Vec<([u8; 32], u64)> {
+        let store = origin.db.lock().unwrap();
+        store.keys.iter().map(|k| (k.key_id, k.hour)).collect()
+    }
+
+    /// Returns the `token-key` that the running Origin advertises in a fresh challenge at `now`.
+    fn advertised_key(origin: &Origin, now: u64) -> Result<Vec<u8>> {
+        let header = origin
+            .request_at(None, now)?
+            .context("expected a challenge")?;
+        let start = header.find("token-key=\"").context("token-key")? + "token-key=\"".len();
+        let end = start + header[start..].find('"').context("token-key end")?;
+        Ok(<base64ct::Base64Url as base64ct::Encoding>::decode_vec(
+            &header[start..end],
+        )?)
+    }
+
+    #[test]
+    fn live_rotation_installs_advertises_retires_and_repeats_without_restart() -> Result<()> {
+        let _spawn_guard = crate::SPAWN_LOCK.blocking_read();
+        let dir = tempfile::tempdir()?;
+        let (k1, p1) = signer()?;
+        let (k2, p2) = signer()?;
+        let (_, p3) = signer()?;
+        let (db, secret) = fresh(dir.path(), &p1, None)?;
+        let origin = Origin::open(&db, &secret, "issuer", "origin")?;
+        let t0 = S - HOUR;
+
+        // Install the successor while serving. The schedule changes in memory and in the store.
+        origin.install_key_live_at(p2.to_spki(), p2.key_id(), S, t0)?;
+        assert_eq!(schedule(&origin), vec![(p1.key_id(), 0), (p2.key_id(), H)]);
+        assert_eq!(
+            states(&origin.status_live(t0)?),
+            vec![OriginKeyState::Advertising, OriginKeyState::Installed]
+        );
+        // Rescheduling the same key to a later future hour is allowed before it activates.
+        origin.install_key_live_at(p2.to_spki(), p2.key_id(), S + HOUR, t0)?;
+        origin.install_key_live_at(p2.to_spki(), p2.key_id(), S, t0)?;
+        assert_eq!(schedule(&origin), vec![(p1.key_id(), 0), (p2.key_id(), H)]);
+
+        // The old key is advertised until `S`, and the new key from `S`, with no reopen.
+        assert_eq!(advertised_key(&origin, S - 1)?, p1.to_spki());
+        let old_digest = origin.challenge(S - 1)?.0.digest();
+        let old_token = token(&k1, &p1, old_digest, 1)?;
+        assert_eq!(advertised_key(&origin, S)?, p2.to_spki());
+        let next_digest = origin.challenge(S)?.0.digest();
+        let next_token = token(&k2, &p2, next_digest, 2)?;
+        assert!(origin.request_at(Some(&next_token), S)?.is_none());
+        assert!(
+            origin.request_at(Some(&next_token), S)?.is_some(),
+            "replay accepted"
+        );
+        // A token for the old key still redeems within its grace period.
+        assert!(origin.request_at(Some(&old_token), S + 1)?.is_none());
+
+        // Retirement waits for the safety margin, then drops the key from memory too.
+        let error = origin.retire_key_live_at(p1.key_id(), S + 419).unwrap_err();
+        assert!(error.to_string().contains("safety margin"), "{error:#}");
+        assert_eq!(schedule(&origin).len(), 2);
+        origin.retire_key_live_at(p1.key_id(), S + 420)?;
+        assert_eq!(schedule(&origin), vec![(p2.key_id(), H)]);
+        let stale = token(&k1, &p1, old_digest, 3)?;
+        assert!(origin.request_at(Some(&stale), S + 421)?.is_some());
+
+        // With the old key retired, the next rotation can be installed while serving.
+        origin.install_key_live_at(p3.to_spki(), p3.key_id(), S + 2 * HOUR, S + 421)?;
+        let live = origin.status_live(S + 421)?;
+        drop(origin);
+        // A restart loads exactly the schedule that the live changes committed.
+        assert_eq!(Origin::status(&db, S + 421)?, live);
+        let reopened = Origin::open(&db, &secret, "issuer", "origin")?;
+        assert_eq!(
+            schedule(&reopened),
+            vec![(p2.key_id(), H), (p3.key_id(), H + 2)]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn live_refusals_leave_store_and_schedule_unchanged() -> Result<()> {
+        let _spawn_guard = crate::SPAWN_LOCK.blocking_read();
+        let dir = tempfile::tempdir()?;
+        let (_, p1) = signer()?;
+        let (_, p2) = signer()?;
+        let (_, p3) = signer()?;
+        let (db, secret) = fresh(dir.path(), &p1, Some(&p2))?;
+        let origin = Origin::open(&db, &secret, "issuer", "origin")?;
+        let t0 = S - HOUR;
+        origin.request_at(None, t0)?;
+        // Take the snapshot before the attempt so that the comparison covers the attempt itself.
+        let check = |attempt: &dyn Fn() -> Result<()>, expected: &str| -> Result<()> {
+            let before = (store_snapshot(&db)?, schedule(&origin));
+            let error = attempt().unwrap_err();
+            assert!(
+                error.to_string().contains(expected),
+                "{expected}: {error:#}"
+            );
+            assert_eq!((store_snapshot(&db)?, schedule(&origin)), before);
+            Ok(())
+        };
+        let mut noncanonical = p3.to_spki().to_vec();
+        noncanonical.push(0);
+        let noncanonical_id: [u8; 32] = Sha256::digest(&noncanonical).into();
+        type Attempt<'a> = Box<dyn Fn() -> Result<()> + 'a>;
+        let attempts: Vec<(Attempt, &str)> = vec![
+            (
+                Box::new(|| origin.install_key_live_at(p3.to_spki(), p2.key_id(), S + HOUR, t0)),
+                "",
+            ),
+            (
+                Box::new(|| {
+                    origin.install_key_live_at(&noncanonical, noncanonical_id, S + HOUR, t0)
+                }),
+                "",
+            ),
+            (
+                Box::new(|| origin.install_key_live_at(p3.to_spki(), p3.key_id(), S + 1, t0)),
+                "hour-aligned",
+            ),
+            (
+                Box::new(|| origin.install_key_live_at(p2.to_spki(), p2.key_id(), t0, t0)),
+                "in the future",
+            ),
+            (
+                Box::new(|| origin.install_key_live_at(p3.to_spki(), p3.key_id(), S + HOUR, t0)),
+                "another origin key is installed",
+            ),
+            (
+                Box::new(|| origin.install_key_live_at(p1.to_spki(), p1.key_id(), S + HOUR, t0)),
+                "already active",
+            ),
+            (
+                Box::new(|| origin.install_key_live_at(p2.to_spki(), p2.key_id(), S, t0 - 1)),
+                "clock regression",
+            ),
+            (
+                Box::new(|| origin.retire_key_live_at([0; 32], S + 420)),
+                "unknown origin key",
+            ),
+            (
+                Box::new(|| origin.retire_key_live_at(p1.key_id(), t0)),
+                "no active successor",
+            ),
+        ];
+        for (attempt, expected) in &attempts {
+            check(attempt.as_ref(), expected)?;
+        }
+        // After `S`, the superseded key blocks a new installation until it is retired.
+        origin.request_at(None, S + 420)?;
+        check(
+            &|| origin.install_key_live_at(p3.to_spki(), p3.key_id(), S + 2 * HOUR, S + 420),
+            "superseded origin key must be retired first",
+        )?;
+        origin.retire_key_live_at(p1.key_id(), S + 420)?;
+        check(
+            &|| origin.install_key_live_at(p1.to_spki(), p1.key_id(), S + 2 * HOUR, S + 420),
+            "retired origin key cannot be reinstalled",
+        )?;
+        check(
+            &|| origin.retire_key_live_at(p1.key_id(), S + 421),
+            "already retired",
+        )?;
+        // An unexpected schema object refuses the change before any write.
+        raw(&db)?.execute_batch(
+            "CREATE TRIGGER ignore_install BEFORE INSERT ON origin_keys
+             BEGIN SELECT RAISE(IGNORE); END;",
+        )?;
+        check(
+            &|| origin.install_key_live_at(p3.to_spki(), p3.key_id(), S + 2 * HOUR, S + 420),
+            "unexpected schema objects",
+        )?;
+        Ok(())
+    }
+
     fn assert_retire_refused(
         db: &Path,
         secret: &Path,
@@ -2236,8 +2529,11 @@ mod tests {
         assert_eq!(spent_rows(&db)?, next_rows);
 
         let origin = Origin::open(&db, &secret, "issuer", "origin")?;
-        assert_eq!(origin.keys.len(), 1);
-        assert_eq!(origin.keys[0].key_id, p2.key_id());
+        {
+            let store = origin.db.lock().unwrap();
+            assert_eq!(store.keys.len(), 1);
+            assert_eq!(store.keys[0].key_id, p2.key_id());
+        }
         assert!(origin.request_at(Some(&old_unspent), now)?.is_some());
         assert!(origin.request_at(Some(&next_spent), now)?.is_some());
         assert!(origin.request_at(Some(&next_unspent), now)?.is_none());
@@ -2386,7 +2682,7 @@ mod tests {
             let origin = Origin::open(&db, &secret, "issuer", "origin")?;
             origin.request_at(None, S)?;
             let before = store_snapshot(&db)?;
-            origin.db.lock().unwrap().execute_batch(object)?;
+            origin.db.lock().unwrap().conn.execute_batch(object)?;
             let error = origin.request_at(None, S + 1).unwrap_err();
             assert!(
                 error.to_string().contains("unexpected schema objects"),

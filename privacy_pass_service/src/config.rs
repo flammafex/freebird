@@ -8,7 +8,7 @@ use crate::browser::BrowserOrigin;
 use anyhow::{bail, ensure, Context, Result};
 use std::{
     collections::HashSet,
-    net::SocketAddr,
+    net::{IpAddr, SocketAddr},
     path::{Path, PathBuf},
 };
 
@@ -18,13 +18,34 @@ pub const DEFAULT_ISSUER_LISTEN: &str = "127.0.0.1:8081";
 pub const DEFAULT_ORIGIN_LISTEN: &str = "127.0.0.1:8082";
 pub const DEFAULT_ISSUER_USER: &str = "freebird-issuer";
 pub const DEFAULT_ORIGIN_USER: &str = "freebird-origin";
+pub const DEFAULT_KEY_NOTICE_HOURS: u64 = 1;
+/// The well-known path of the Issuer directory (RFC 9578 Section 4).
+pub const DIRECTORY_PATH: &str = "/.well-known/private-token-issuer-directory";
 
 /// The nginx template that `render_nginx` fills in. It stays readable as a hand-edited example.
 const TEMPLATE: &str = include_str!("../../deploy/nginx/freebird.conf");
 
+/// Which roles this host runs. An Origin-only host follows an Issuer that runs elsewhere.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Roles {
+    Both,
+    Origin,
+}
+
+/// Settings that configure the local Issuer. An Origin-only file refuses them.
+const ISSUER_ONLY: [&str; 6] = [
+    "browser_origin",
+    "pow",
+    "app_admission",
+    "issuer_state",
+    "issuer_listen",
+    "issuer_user",
+];
+
 /// The values an operator writes. `Config::parse` validates them; `file_text` writes them back.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Settings {
+    pub roles: Roles,
     pub issuer_name: String,
     pub origin_name: String,
     /// An empty string disables browser CORS.
@@ -37,12 +58,22 @@ pub struct Settings {
     pub origin_listen: String,
     pub issuer_user: String,
     pub origin_user: String,
+    pub follow_issuer: bool,
+    /// An empty string reads the directory from `issuer_listen` on this host, or from
+    /// `https://<issuer_name>` on an Origin-only host.
+    pub issuer_directory: String,
+    pub key_notice_hours: u64,
+    /// A PEM file with the only certificate authority trusted for a remote Issuer, or "".
+    pub issuer_ca: String,
+    /// An IP address to connect to instead of looking up the Issuer's host, or "".
+    pub issuer_address: String,
 }
 
 impl Settings {
     /// Returns the defaults for every optional key with the two required names.
     pub fn new(issuer_name: &str, origin_name: &str) -> Self {
         Self {
+            roles: Roles::Both,
             issuer_name: issuer_name.to_owned(),
             origin_name: origin_name.to_owned(),
             browser_origin: String::new(),
@@ -54,12 +85,28 @@ impl Settings {
             origin_listen: DEFAULT_ORIGIN_LISTEN.to_owned(),
             issuer_user: DEFAULT_ISSUER_USER.to_owned(),
             origin_user: DEFAULT_ORIGIN_USER.to_owned(),
+            follow_issuer: true,
+            issuer_directory: String::new(),
+            key_notice_hours: DEFAULT_KEY_NOTICE_HOURS,
+            issuer_ca: String::new(),
+            issuer_address: String::new(),
+        }
+    }
+
+    /// Returns the defaults for an Origin-only host that follows a remote Issuer.
+    pub fn origin_only(issuer_name: &str, origin_name: &str) -> Self {
+        Self {
+            roles: Roles::Origin,
+            ..Self::new(issuer_name, origin_name)
         }
     }
 
     /// Writes the settings as a commented configuration file that `Config::parse` accepts.
     /// Callers must validate the result with `Config::parse` before saving it.
     pub fn file_text(&self) -> String {
+        if self.roles == Roles::Origin {
+            return self.origin_file_text();
+        }
         format!(
             r#"# Freebird configuration. Both services, `setup`, and `render-nginx` read this file.
 # It holds public names, paths, and switches only. Never put invitations or keys here.
@@ -89,6 +136,15 @@ origin_listen = "{origin_listen}"
 # Service accounts that own each state directory when `setup` runs as root.
 issuer_user = "{issuer_user}"
 origin_user = "{origin_user}"
+
+# The Origin reads the Issuer's directory every five minutes. It installs each announced
+# key before the key starts and retires the old key after its last tokens expire.
+# "" reads the directory from `issuer_listen` on this host.
+follow_issuer = {follow_issuer}
+issuer_directory = "{issuer_directory}"
+# The Origin installs a key automatically only if its start time is at least this many
+# whole hours away when the Origin first sees it.
+key_notice_hours = {key_notice_hours}
 "#,
             issuer_name = self.issuer_name,
             origin_name = self.origin_name,
@@ -101,6 +157,56 @@ origin_user = "{origin_user}"
             origin_listen = self.origin_listen,
             issuer_user = self.issuer_user,
             origin_user = self.origin_user,
+            follow_issuer = self.follow_issuer,
+            issuer_directory = self.issuer_directory,
+            key_notice_hours = self.key_notice_hours,
+        )
+    }
+
+    fn origin_file_text(&self) -> String {
+        format!(
+            r#"# Freebird configuration for an Origin whose Issuer runs elsewhere. `setup`,
+# `serve-origin`, and `render-nginx` read this file. It holds public names, paths, and
+# switches only. Never put invitations or keys here.
+roles = "origin"
+
+# Public DNS names, each optionally with :port. The Issuer is reached at its name over HTTPS.
+# The Origin pins both names in its state, so they cannot change after setup.
+issuer_name = "{issuer_name}"
+origin_name = "{origin_name}"
+
+# This Origin's state directory, loopback listener, and service account.
+# Relative paths are resolved against the directory that contains this file.
+origin_state = "{origin_state}"
+origin_listen = "{origin_listen}"
+origin_user = "{origin_user}"
+
+# The Origin reads the Issuer's directory every five minutes. It installs each announced
+# key before the key starts and retires the old key after its last tokens expire.
+# "" reads https://<issuer_name>/.well-known/private-token-issuer-directory.
+follow_issuer = {follow_issuer}
+issuer_directory = "{issuer_directory}"
+# The Origin installs a key automatically only if its start time is at least this many
+# whole hours away when the Origin first sees it.
+key_notice_hours = {key_notice_hours}
+
+# A PEM file with the only certificate authority trusted for the Issuer's HTTPS certificate,
+# or "" for the built-in Web PKI roots.
+issuer_ca = "{issuer_ca}"
+# An IP address to connect to instead of looking up the Issuer's host, or "" to use DNS.
+# TLS still checks the certificate against issuer_name.
+issuer_address = "{issuer_address}"
+"#,
+            issuer_name = self.issuer_name,
+            origin_name = self.origin_name,
+            origin_state = self.origin_state,
+            origin_listen = self.origin_listen,
+            origin_user = self.origin_user,
+            follow_issuer = self.follow_issuer,
+            issuer_directory = self.issuer_directory,
+            key_notice_hours = self.key_notice_hours,
+            issuer_ca = self.issuer_ca,
+            issuer_address = self.issuer_address,
         )
     }
 }
@@ -108,6 +214,7 @@ origin_user = "{origin_user}"
 /// A validated configuration with state paths resolved against the file's directory.
 #[derive(Clone)]
 pub struct Config {
+    pub roles: Roles,
     pub issuer_name: String,
     pub origin_name: String,
     pub browser_origin: Option<BrowserOrigin>,
@@ -119,11 +226,19 @@ pub struct Config {
     pub origin_listen: SocketAddr,
     pub issuer_user: String,
     pub origin_user: String,
+    pub follow_issuer: bool,
+    /// The directory URL the Origin follows: loopback HTTP on one host, or HTTPS at `issuer_name`.
+    pub issuer_directory: String,
+    /// The minimum notice, in seconds, before an announced key's start time.
+    pub key_notice: u64,
+    pub issuer_ca: Option<PathBuf>,
+    pub issuer_address: Option<IpAddr>,
 }
 
 enum Value {
     Text(String),
     Flag(bool),
+    Number(u64),
 }
 
 impl Config {
@@ -154,6 +269,13 @@ impl Config {
             );
             let wrong = || anyhow::anyhow!("line {number}: wrong value type for `{key}`");
             match (key.as_str(), value) {
+                ("roles", Value::Text(v)) => {
+                    settings.roles = match v.as_str() {
+                        "both" => Roles::Both,
+                        "origin" => Roles::Origin,
+                        _ => bail!("line {number}: `roles` must be \"both\" or \"origin\""),
+                    }
+                }
                 ("issuer_name", Value::Text(v)) => settings.issuer_name = v,
                 ("origin_name", Value::Text(v)) => settings.origin_name = v,
                 ("browser_origin", Value::Text(v)) => settings.browser_origin = v,
@@ -165,10 +287,16 @@ impl Config {
                 ("origin_listen", Value::Text(v)) => settings.origin_listen = v,
                 ("issuer_user", Value::Text(v)) => settings.issuer_user = v,
                 ("origin_user", Value::Text(v)) => settings.origin_user = v,
+                ("follow_issuer", Value::Flag(v)) => settings.follow_issuer = v,
+                ("issuer_directory", Value::Text(v)) => settings.issuer_directory = v,
+                ("key_notice_hours", Value::Number(v)) => settings.key_notice_hours = v,
+                ("issuer_ca", Value::Text(v)) => settings.issuer_ca = v,
+                ("issuer_address", Value::Text(v)) => settings.issuer_address = v,
                 (
-                    "issuer_name" | "origin_name" | "browser_origin" | "pow" | "app_admission"
-                    | "issuer_state" | "origin_state" | "issuer_listen" | "origin_listen"
-                    | "issuer_user" | "origin_user",
+                    "roles" | "issuer_name" | "origin_name" | "browser_origin" | "pow"
+                    | "app_admission" | "issuer_state" | "origin_state" | "issuer_listen"
+                    | "origin_listen" | "issuer_user" | "origin_user" | "follow_issuer"
+                    | "issuer_directory" | "key_notice_hours" | "issuer_ca" | "issuer_address",
                     _,
                 ) => return Err(wrong()),
                 _ => bail!("line {number}: unknown key `{key}`"),
@@ -176,6 +304,11 @@ impl Config {
         }
         ensure!(seen.contains("issuer_name"), "missing `issuer_name`");
         ensure!(seen.contains("origin_name"), "missing `origin_name`");
+        if settings.roles == Roles::Origin {
+            if let Some(key) = ISSUER_ONLY.iter().find(|key| seen.contains(**key)) {
+                bail!("`{key}` configures an Issuer, which this host does not run (roles = \"origin\")");
+            }
+        }
         Self::from_settings(&settings, base)
     }
 
@@ -192,10 +325,11 @@ impl Config {
                 "invalid `browser_origin` (expected https://host[:port] without a path)",
             )?),
         };
+        let both = settings.roles == Roles::Both;
         let issuer_listen = loopback(&settings.issuer_listen).context("invalid `issuer_listen`")?;
         let origin_listen = loopback(&settings.origin_listen).context("invalid `origin_listen`")?;
         ensure!(
-            issuer_listen != origin_listen,
+            !both || issuer_listen != origin_listen,
             "`issuer_listen` and `origin_listen` must differ"
         );
         let issuer_state =
@@ -204,16 +338,47 @@ impl Config {
             state_path(base, &settings.origin_state).context("invalid `origin_state`")?;
         // Keep the roles apart so that the Origin's directory never contains the signing key.
         ensure!(
-            !issuer_state.starts_with(&origin_state) && !origin_state.starts_with(&issuer_state),
+            !both
+                || (!issuer_state.starts_with(&origin_state)
+                    && !origin_state.starts_with(&issuer_state)),
             "`issuer_state` and `origin_state` must be separate directories, neither inside the other"
         );
         user_name(&settings.issuer_user).context("invalid `issuer_user`")?;
         user_name(&settings.origin_user).context("invalid `origin_user`")?;
         ensure!(
-            settings.issuer_user != settings.origin_user,
+            !both || settings.issuer_user != settings.origin_user,
             "`issuer_user` and `origin_user` must differ"
         );
+        ensure!(
+            (1..=720).contains(&settings.key_notice_hours),
+            "`key_notice_hours` must be between 1 and 720"
+        );
+        let issuer_directory = match (settings.issuer_directory.as_str(), both) {
+            ("", true) => format!("http://{issuer_listen}{DIRECTORY_PATH}"),
+            ("", false) => format!("https://{}{DIRECTORY_PATH}", settings.issuer_name),
+            (url, _) => directory_url(url, &settings.issuer_name)
+                .context("invalid `issuer_directory`")?
+                .to_owned(),
+        };
+        let issuer_ca = match settings.issuer_ca.as_str() {
+            "" => None,
+            path => Some(state_path(base, path).context("invalid `issuer_ca`")?),
+        };
+        let issuer_address = match settings.issuer_address.as_str() {
+            "" => None,
+            address => Some(
+                address
+                    .parse::<IpAddr>()
+                    .context("invalid `issuer_address` (expected a numeric IP address)")?,
+            ),
+        };
+        ensure!(
+            (issuer_ca.is_none() && issuer_address.is_none())
+                || issuer_directory.starts_with("https://"),
+            "`issuer_ca` and `issuer_address` apply only to an HTTPS `issuer_directory`"
+        );
         Ok(Self {
+            roles: settings.roles,
             issuer_name: settings.issuer_name.clone(),
             origin_name: settings.origin_name.clone(),
             browser_origin,
@@ -225,6 +390,11 @@ impl Config {
             origin_listen,
             issuer_user: settings.issuer_user.clone(),
             origin_user: settings.origin_user.clone(),
+            follow_issuer: settings.follow_issuer,
+            issuer_directory,
+            key_notice: settings.key_notice_hours * 3600,
+            issuer_ca,
+            issuer_address,
         })
     }
 
@@ -232,6 +402,25 @@ impl Config {
     pub fn request_url(&self) -> String {
         format!("https://{}/private-token/issue", self.issuer_name)
     }
+}
+
+/// Accepts only the Issuer's own directory: HTTPS at `issuer_name`, or plain HTTP at a numeric
+/// loopback address on this host. Both use the well-known path, with no query or fragment.
+fn directory_url<'a>(url: &'a str, issuer_name: &str) -> Result<&'a str> {
+    if let Some(rest) = url.strip_prefix("https://") {
+        ensure!(
+            rest.strip_suffix(DIRECTORY_PATH) == Some(issuer_name),
+            "use https://<issuer_name>{DIRECTORY_PATH}"
+        );
+    } else if let Some(rest) = url.strip_prefix("http://") {
+        let address = rest
+            .strip_suffix(DIRECTORY_PATH)
+            .context("use the well-known directory path")?;
+        loopback(address).context("plain HTTP is allowed only to a numeric loopback IP:port")?;
+    } else {
+        bail!("expected an https:// or loopback http:// URL");
+    }
+    Ok(url)
 }
 
 fn parse_line(line: &str) -> Result<(String, Value)> {
@@ -256,12 +445,20 @@ fn parse_line(line: &str) -> Result<(String, Value)> {
         let end = rest
             .find(|c: char| c.is_ascii_whitespace() || c == '#')
             .unwrap_or(rest.len());
-        let flag = match &rest[..end] {
-            "true" => true,
-            "false" => false,
-            _ => bail!("expected a double-quoted string, true, or false"),
+        let word = &rest[..end];
+        let value = match word {
+            "true" => Value::Flag(true),
+            "false" => Value::Flag(false),
+            // TOML decimal integers without signs, underscores, or leading zeros.
+            _ if !word.is_empty()
+                && word.bytes().all(|b| b.is_ascii_digit())
+                && (word == "0" || !word.starts_with('0')) =>
+            {
+                Value::Number(word.parse().context("number out of range")?)
+            }
+            _ => bail!("expected a double-quoted string, a whole number, true, or false"),
         };
-        (Value::Flag(flag), &rest[end..])
+        (value, &rest[end..])
     };
     let tail = tail.trim_start();
     ensure!(
@@ -414,12 +611,33 @@ pub fn render_nginx(config: &Config, source: &str) -> Result<String> {
     let origin = PublicName::parse(&config.origin_name)?;
     let mut text = TEMPLATE.to_owned();
     let mut issuer_upstreams = 4;
-    if !config.pow {
+    let origin_only = config.roles == Roles::Origin;
+    if origin_only {
+        // An Origin-only host serves no Issuer, so it drops both Issuer server blocks and the
+        // rate-limit zones that only Issuer routes use. The demo's CSP still names the Issuer.
+        text = replace(&text, POW_ZONE, "", 1)?;
+        text = replace(&text, APP_ZONE, "", 1)?;
+        let blocks: Vec<&str> = text.split("\nserver {\n").collect();
+        let kept: Vec<&str> = blocks
+            .iter()
+            .enumerate()
+            .filter(|(index, block)| {
+                *index == 0 || !block.contains("server_name issuer.example.org;")
+            })
+            .map(|(_, block)| *block)
+            .collect();
+        ensure!(
+            blocks.len() == kept.len() + 2,
+            "nginx template changed: expected two Issuer server blocks"
+        );
+        text = kept.join("\nserver {\n");
+        issuer_upstreams = 0;
+    } else if !config.pow {
         text = replace(&text, POW_ZONE, "", 1)?;
         text = remove_block(&text, POW_LOCATION, BLOCK_END)?;
         issuer_upstreams -= 1;
     }
-    if !config.app_admission {
+    if !origin_only && !config.app_admission {
         text = replace(&text, APP_ZONE, "", 1)?;
         text = remove_block(&text, APP_LOCATION, BLOCK_END)?;
         issuer_upstreams -= 1;
@@ -453,19 +671,21 @@ pub fn render_nginx(config: &Config, source: &str) -> Result<String> {
         tls_blocks += 1;
     }
     ensure!(
-        tls_blocks == 2,
-        "nginx template changed: expected two TLS server blocks"
+        tls_blocks == if origin_only { 1 } else { 2 },
+        "nginx template changed: unexpected number of TLS server blocks"
     );
     text = blocks.join("\nserver {\n");
-    for (literal, host, host_re, name, port, server_names, others) in [
+    // Without the Issuer blocks, its name remains only in the demo's CSP and meta tag.
+    let (issuer_blocks, issuer_others) = if origin_only { (0, 2) } else { (1, 5) };
+    for (literal, host, host_re, name, port, blocks, others) in [
         (
             "issuer",
             ISSUER_HOST,
             ISSUER_HOST_RE,
             ISSUER_NAME,
             ISSUER_PORT,
-            2,
-            5,
+            issuer_blocks,
+            issuer_others,
         ),
         (
             "origin",
@@ -473,35 +693,36 @@ pub fn render_nginx(config: &Config, source: &str) -> Result<String> {
             ORIGIN_HOST_RE,
             ORIGIN_NAME,
             ORIGIN_PORT,
-            2,
+            1,
             2,
         ),
     ] {
         let dns = format!("{literal}.example.org");
         let re = format!("{literal}\\.example\\.org");
+        // Each name has one HTTP block and one TLS block with these fixed lines.
         text = replace(
             &text,
             &format!("/etc/letsencrypt/live/{dns}/"),
             &format!("/etc/letsencrypt/live/{host}/"),
-            2,
+            2 * blocks,
         )?;
         text = replace(
             &text,
             &format!("server_name {dns};"),
             &format!("server_name {host};"),
-            server_names,
+            2 * blocks,
         )?;
         text = replace(
             &text,
             &format!("\"^{re}(:80)?$\""),
             &format!("\"^{host_re}(:80)?$\""),
-            1,
+            blocks,
         )?;
         text = replace(
             &text,
             &format!("\"^{re}(:443)?$\""),
             &format!("\"^{host_re}(:{port})?$\""),
-            1,
+            blocks,
         )?;
         // The rest are redirects, the upstream `Host`, and for the Issuer the CSP and demo meta tag.
         text = replace(&text, &dns, name, others)?;
@@ -576,6 +797,57 @@ mod tests {
             config.request_url(),
             "https://issuer.example.org/private-token/issue"
         );
+        assert!(config.follow_issuer);
+        assert_eq!(
+            config.issuer_directory,
+            "http://127.0.0.1:8081/.well-known/private-token-issuer-directory"
+        );
+        assert_eq!(config.key_notice, 3600);
+    }
+
+    #[test]
+    fn directory_and_notice_settings() {
+        let base = Path::new("/etc/freebird");
+        let names =
+            "issuer_name = \"issuer.example.org:8443\"\norigin_name = \"origin.example.org\"\n";
+        for (extra, directory, notice) in [
+            (
+                "issuer_listen = \"127.0.0.1:9001\"\nkey_notice_hours = 24\n",
+                "http://127.0.0.1:9001/.well-known/private-token-issuer-directory",
+                86_400,
+            ),
+            (
+                "issuer_directory = \"https://issuer.example.org:8443/.well-known/private-token-issuer-directory\"\n",
+                "https://issuer.example.org:8443/.well-known/private-token-issuer-directory",
+                3600,
+            ),
+            (
+                "issuer_directory = \"http://[::1]:8081/.well-known/private-token-issuer-directory\"\n",
+                "http://[::1]:8081/.well-known/private-token-issuer-directory",
+                3600,
+            ),
+        ] {
+            let config = Config::parse(&format!("{names}{extra}"), base).unwrap();
+            assert_eq!(config.issuer_directory, directory);
+            assert_eq!(config.key_notice, notice);
+        }
+        for bad in [
+            "key_notice_hours = 0\n",
+            "key_notice_hours = 721\n",
+            "key_notice_hours = 01\n",
+            "key_notice_hours = -1\n",
+            "key_notice_hours = 1.5\n",
+            "key_notice_hours = \"1\"\n",
+            "follow_issuer = 1\n",
+            "issuer_directory = \"https://other.example.org:8443/.well-known/private-token-issuer-directory\"\n",
+            "issuer_directory = \"https://issuer.example.org/.well-known/private-token-issuer-directory\"\n",
+            "issuer_directory = \"https://issuer.example.org:8443/directory\"\n",
+            "issuer_directory = \"http://192.0.2.1:8081/.well-known/private-token-issuer-directory\"\n",
+            "issuer_directory = \"http://localhost:8081/.well-known/private-token-issuer-directory\"\n",
+            "issuer_directory = \"ftp://issuer.example.org:8443/.well-known/private-token-issuer-directory\"\n",
+        ] {
+            assert!(Config::parse(&format!("{names}{bad}"), base).is_err(), "{bad}");
+        }
     }
 
     #[test]
@@ -700,6 +972,83 @@ mod tests {
             text.contains("location ^~ /freebird/pow/ {") && text.contains("zone=freebird_pow")
         );
         assert!(!text.contains("/freebird/app/admission"));
+    }
+
+    #[test]
+    fn origin_only_files_follow_a_remote_issuer_over_https() {
+        let base = Path::new("/etc/freebird");
+        let mut settings = Settings::origin_only("issuer.example.net", "origin.example.org");
+        settings.issuer_ca = "issuer-ca.pem".into();
+        settings.issuer_address = "192.0.2.10".into();
+        settings.origin_listen = "127.0.0.1:8081".into();
+        let text = settings.file_text();
+        assert!(text.starts_with("# Freebird configuration for an Origin"));
+        let config = Config::parse(&text, base).unwrap();
+        assert_eq!(config.roles, Roles::Origin);
+        assert_eq!(
+            config.issuer_directory,
+            "https://issuer.example.net/.well-known/private-token-issuer-directory"
+        );
+        assert_eq!(
+            config.issuer_ca.as_deref(),
+            Some(Path::new("/etc/freebird/issuer-ca.pem"))
+        );
+        assert_eq!(config.issuer_address, Some("192.0.2.10".parse().unwrap()));
+        // Settings for the local Issuer are refused on an Origin-only host.
+        for key in ISSUER_ONLY {
+            let value = match key {
+                "pow" | "app_admission" => "false",
+                "issuer_listen" => "\"127.0.0.1:9000\"",
+                "browser_origin" => "\"\"",
+                _ => "\"freebird-x\"",
+            };
+            let bad = format!("{text}{key} = {value}\n");
+            let error = Config::parse(&bad, base).err().unwrap();
+            assert!(
+                error.to_string().contains("does not run"),
+                "{key}: {error:#}"
+            );
+        }
+        for bad in [
+            "roles = \"issuer\"\n",
+            "roles = true\n",
+            "issuer_address = \"issuer.example.net\"\n",
+            "issuer_address = \"192.0.2.10:443\"\n",
+        ] {
+            let names =
+                "issuer_name = \"issuer.example.net\"\norigin_name = \"origin.example.org\"\n";
+            assert!(
+                Config::parse(&format!("{names}{bad}"), base).is_err(),
+                "{bad}"
+            );
+        }
+        // The CA and address settings make sense only for an HTTPS directory.
+        let local = "issuer_name = \"issuer.example.net\"\norigin_name = \"origin.example.org\"\nissuer_ca = \"ca.pem\"\n";
+        assert!(Config::parse(local, base).is_err());
+    }
+
+    #[test]
+    fn origin_only_rendering_omits_the_issuer_server_blocks() {
+        let mut settings = Settings::origin_only("issuer.example.net", "origin.localhost:9443");
+        settings.origin_listen = "127.0.0.1:18082".into();
+        let config = Config::from_settings(&settings, Path::new("/")).unwrap();
+        let text = render_nginx(&config, "freebird.conf").unwrap();
+        assert!(!text.contains("example.org"));
+        assert!(!text.contains("server_name issuer"));
+        assert!(!text.contains("limit_req_zone"));
+        assert!(!text.contains("/private-token/issue"));
+        assert!(!text.contains(":8081"));
+        assert_eq!(text.matches("\nserver {\n").count(), 2);
+        for expected in [
+            "server_name origin.localhost;",
+            "listen 9443 ssl;",
+            "\"^origin\\.localhost(:9443)?$\"",
+            "proxy_pass http://127.0.0.1:18082;",
+            "connect-src 'self' https://issuer.example.net;",
+            "content=\"https://issuer.example.net\">';",
+        ] {
+            assert!(text.contains(expected), "{expected}");
+        }
     }
 
     #[test]

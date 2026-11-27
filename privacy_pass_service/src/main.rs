@@ -5,8 +5,9 @@ use freebird_privacy_pass_service::{
     admission::AdmissionStore,
     app_admission::{self, AppAdmission, AppClients},
     browser::BrowserOrigin,
-    config::{self, Config, Settings},
+    config::{self, Config, Roles, Settings},
     control::{self, ControlListener},
+    follow::{self, Follower},
     issuer::{self, Issuer},
     key_store::{KeyState, KeyStore},
     origin::{self, Origin, OriginKeyState},
@@ -50,15 +51,22 @@ Usage:
   freebird-privacy-pass-service retire-origin-key <origin-state-dir> <key-id-hex>
   freebird-privacy-pass-service serve-origin <origin-state-dir> <issuer-name> <origin-name> <loopback-bind>
   freebird-privacy-pass-service setup <config-file>
+  freebird-privacy-pass-service setup-origin <config-file>
   freebird-privacy-pass-service render-nginx <config-file>
   freebird-privacy-pass-service serve-issuer --config <config-file>
   freebird-privacy-pass-service serve-origin --config <config-file>
 setup asks seven questions and writes <config-file> if it is absent, then
 initializes BOTH roles from it (Origin from the Issuer's genesis public key)
 and, as root, gives each state directory to its service user. It refuses if
-either state directory exists. render-nginx prints the nginx file for the
-config. With --config, `pow` and `app_admission` in the file decide which
-admission routes exist, and an enabled one refuses to start without its state.
+either state directory exists. setup-origin asks four questions instead and
+writes an Origin-only config (roles = origin); setup with such a config
+initializes the Origin from the remote Issuer's directory over HTTPS.
+render-nginx prints the nginx file for the config. With --config, `pow` and
+`app_admission` in the file decide which admission routes exist, and an
+enabled one refuses to start without its state.
+With --config and follow_issuer = true, the Origin reads the Issuer directory
+every five minutes, installs each announced key (RFC 9578 not-before) that is
+at least key_notice_hours away, and retires the old key after its tokens expire.
 Listeners are loopback HTTP ONLY, not production TLS. The HTTPS request URL
 describes an external endpoint; this runner does not provide TLS.
 The browser origin enables CORS for one page and never enables the puzzle.
@@ -66,7 +74,8 @@ In the positional serve-issuer form, the puzzle is OFF unless init-issuer-pow
 created its state.
 Offline key maintenance refuses while a process serves the same state: stop the
 issuer or origin first. Activation is whole-hour Unix seconds in the future;
-rotation order is ORIGIN FIRST (install-origin-key), then activate-issuer-key.
+for manual rotation, the order is ORIGIN FIRST (install-origin-key), then
+activate-issuer-key; a following Origin installs the key itself.
 Retire the old Issuer key once now >= successor activation; retire the old
 Origin key once now >= successor activation + 420 seconds.
 App admission is OFF unless app-clients.sqlite exists (created only by
@@ -445,11 +454,14 @@ async fn serve_issuer(run: IssuerRun<'_>) -> Result<()> {
     }
 }
 
+/// Serves the Origin. With a follower, it also follows the Issuer's directory, installing
+/// announced keys and retiring superseded ones while it serves.
 async fn serve_origin(
     dir: &Path,
     issuer_name: &str,
     origin_name: &str,
     bind: SocketAddr,
+    follower: Option<Follower>,
 ) -> Result<()> {
     let db = dir.join("origin.sqlite");
     let now = unix_now()?;
@@ -478,7 +490,11 @@ async fn serve_origin(
                 "cannot open origin (invalid configuration/state or already owned)",
             )
         })?;
-    serve(origin::router(Arc::new(origin)), bind).await
+    let origin = Arc::new(origin);
+    if let Some(follower) = follower {
+        tokio::spawn(follower.run(origin.clone()));
+    }
+    serve(origin::router(origin), bind).await
 }
 
 /// Asks one question on stderr and reads one line from `input`. An empty line takes the default.
@@ -615,6 +631,73 @@ fn guided(path: &Path, input: &mut impl BufRead) -> Result<String> {
     Ok(text)
 }
 
+/// Collects the answers for an Origin that follows a remote Issuer, and validates the file.
+fn guided_origin(path: &Path, input: &mut impl BufRead) -> Result<String> {
+    eprintln!(
+        "No configuration at {}. Answer four questions to set up an Origin that follows a remote Issuer.\nPress Enter to accept a [default]. You can edit the file later.",
+        path.display()
+    );
+    let name = |answer: &str| {
+        config::PublicName::parse(answer)
+            .map(|_| answer.to_owned())
+            .map_err(|_| {
+                "use a lowercase DNS name such as issuer.example.org, optionally with :port".into()
+            })
+    };
+    let issuer_name = ask(
+        input,
+        "1/4 Remote Issuer's public name (for example issuer.example.net)",
+        None,
+        name,
+    )?;
+    let origin_name = ask(
+        input,
+        "2/4 This Origin's public name (for example origin.example.org)",
+        None,
+        |answer: &str| {
+            let value = name(answer)?;
+            let host = |n: &str| n.split(':').next().unwrap_or_default().to_owned();
+            if host(&value) == host(&issuer_name) {
+                return Err("the Origin needs a different host from the Issuer".into());
+            }
+            Ok(value)
+        },
+    )?;
+    let path_answer = |allow_empty: bool| {
+        move |answer: &str| {
+            if answer.is_empty() && allow_empty {
+                return Ok(String::new());
+            }
+            if answer.is_empty() || answer.contains(['"', '\\']) || !answer.is_ascii() {
+                return Err("use a printable ASCII path without quotes or backslashes".into());
+            }
+            Ok(answer.to_owned())
+        }
+    };
+    let origin_state = ask(
+        input,
+        "3/4 Origin state directory",
+        Some(config::DEFAULT_ORIGIN_STATE),
+        path_answer(false),
+    )?;
+    let issuer_ca = ask(
+        input,
+        "4/4 PEM file with the CA for the Issuer's certificate (empty for the built-in Web PKI roots)",
+        Some(""),
+        path_answer(true),
+    )?;
+    let mut settings = Settings::origin_only(&issuer_name, &origin_name);
+    settings.origin_state = origin_state;
+    settings.issuer_ca = issuer_ca;
+    let text = settings.file_text();
+    let base = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    Config::parse(&text, base).map_err(leak)?;
+    Ok(text)
+}
+
 /// Writes a new configuration file readable by both service users. It never overwrites a file.
 fn write_config(path: &Path, text: &str) -> Result<()> {
     let parent = path
@@ -711,18 +794,149 @@ fn state_parent(dir: &Path, owner: Option<(u32, u32)>) -> Result<()> {
     Ok(())
 }
 
-/// Creates the configuration if needed, then initializes both roles on this host.
-fn setup(path: &Path) -> Result<()> {
+/// Creates the configuration if needed, then initializes the roles that it names on this host.
+/// `origin_questions` selects the questions for an Origin that follows a remote Issuer.
+async fn setup(path: &Path, origin_questions: bool) -> Result<()> {
     let created = match fs::symlink_metadata(path) {
         Ok(_) => false,
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            let text = guided(path, &mut io::stdin().lock())?;
+            let mut input = io::stdin().lock();
+            let text = if origin_questions {
+                guided_origin(path, &mut input)?
+            } else {
+                guided(path, &mut input)?
+            };
             write_config(path, &text)?;
             true
         }
         Err(_) => return Err("cannot inspect the configuration path"),
     };
     let config = Config::load(path).map_err(leak)?;
+    match config.roles {
+        Roles::Both => setup_both(path, &config, created),
+        Roles::Origin => setup_origin(path, &config, created).await,
+    }
+}
+
+/// Keeps an error's text for the exit message, like `leak`, with a different prefix.
+fn leak_with(prefix: &str, error: anyhow::Error) -> &'static str {
+    Box::leak(format!("{prefix}: {error:#}").into_boxed_str())
+}
+
+/// Builds the directory client for this configuration, with its CA file and address override.
+fn follower_for(config: &Config) -> Result<Follower> {
+    let ca = config
+        .issuer_ca
+        .as_ref()
+        .map(|path| fs::read(path).map_err(|_| "cannot read the issuer_ca file"))
+        .transpose()?;
+    Follower::new(
+        &config.issuer_directory,
+        &config.issuer_name,
+        config.key_notice,
+        ca.as_deref(),
+        config.issuer_address,
+    )
+    .map_err(leak)
+}
+
+/// Initializes an Origin from the current key in a remote Issuer's directory.
+async fn setup_origin(path: &Path, config: &Config, created: bool) -> Result<()> {
+    let origin = config.origin_state.as_path();
+    match fs::symlink_metadata(origin) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        _ => {
+            return Err(
+                "setup refused: the Origin state directory already exists (setup initializes fresh state only; nothing changed)",
+            )
+        }
+    }
+    let owner = if running_as_root() {
+        Some(service_user(&config.origin_user)?)
+    } else {
+        None
+    };
+    // Read the directory before creating anything, so that an unreachable Issuer leaves no state.
+    let body = follower_for(config)?
+        .fetch()
+        .await
+        .map_err(|error| leak_with("cannot read the Issuer directory", error))?;
+    let announced = follow::parse_directory(&body, &config.issuer_name)
+        .map_err(|error| leak_with("the Issuer directory is not usable", error))?;
+    let now = unix_now()?;
+    let current = announced
+        .iter()
+        .find(|key| key.not_before.is_none_or(|at| at <= now))
+        .ok_or("the Issuer directory has no key that is usable now")?;
+    let upcoming = announced
+        .iter()
+        .filter(|key| key.not_before.is_some_and(|at| at > now))
+        .min_by_key(|key| key.not_before);
+    state_parent(origin, owner)?;
+    fresh_directory(origin)?;
+    Origin::initialize(
+        origin.join("origin.sqlite"),
+        origin.join("context"),
+        &current.spki,
+        current.key_id,
+    )
+    .map_err(|error| {
+        surface(
+            &error,
+            "origin initialization failed; partial state retained",
+        )
+    })?;
+    // Pin both names now so that a later change to the file is refused at startup.
+    drop(
+        Origin::open(
+            origin.join("origin.sqlite"),
+            origin.join("context"),
+            &config.issuer_name,
+            &config.origin_name,
+        )
+        .map_err(|_| "cannot pin the Origin's names; partial state retained")?,
+    );
+    if let Some(owner) = owner {
+        chown_tree(origin, owner)
+            .map_err(|_| "cannot give Origin state to its service user; partial state retained")?;
+    }
+    let mut summary = String::new();
+    if created {
+        summary.push_str(&format!("Wrote configuration: {}\n", path.display()));
+    }
+    summary.push_str(&format!(
+        "Initialized Origin state: {}\n\
+         Issuer directory: {}\n\
+         Issuer's current key ID: {}\n\
+         Confirm this key ID with the Issuer's operator. Setup trusted the directory as served.\n",
+        origin.display(),
+        config.issuer_directory,
+        public_id(&current.key_id),
+    ));
+    if let Some(next) = upcoming {
+        summary.push_str(&format!(
+            "Announced key {} starts at {}. The Origin installs it once it serves.\n",
+            public_id(&next.key_id),
+            next.not_before.unwrap_or_default(),
+        ));
+    }
+    summary.push_str(&format!(
+        "Next steps:\n\
+         \x20 1. Write the nginx file: freebird-privacy-pass-service render-nginx {} > /etc/nginx/conf.d/freebird.conf\n\
+         \x20 2. Obtain a TLS certificate for the Origin's name, then run nginx -t.\n\
+         \x20 3. Let the Origin reach the Issuer: install deploy/systemd/freebird-origin-remote-issuer.conf as a drop-in.\n\
+         \x20 4. Create /etc/freebird/serving-enabled, then start freebird-origin.\n",
+        path.display(),
+    ));
+    let mut stdout = io::stdout().lock();
+    stdout
+        .write_all(summary.as_bytes())
+        .and_then(|()| stdout.flush())
+        .map_err(|_| "setup completed, but its summary could not be printed")
+}
+
+/// Initializes both roles on this host from a configuration that runs both.
+fn setup_both(path: &Path, config: &Config, created: bool) -> Result<()> {
     // Check everything before creating any state so that a refusal leaves nothing behind.
     for dir in [&config.issuer_state, &config.origin_state] {
         match fs::symlink_metadata(dir) {
@@ -1046,6 +1260,9 @@ async fn run(args: &[String]) -> Result<()> {
         }
         [command, flag, path] if command == "serve-issuer" && flag == "--config" => {
             let config = load_config(path)?;
+            if config.roles == Roles::Origin {
+                return Err("this configuration runs only an Origin (roles = \"origin\")");
+            }
             serve_issuer(IssuerRun {
                 dir: &config.issuer_state,
                 name: &config.issuer_name,
@@ -1059,11 +1276,17 @@ async fn run(args: &[String]) -> Result<()> {
         }
         [command, flag, path] if command == "serve-origin" && flag == "--config" => {
             let config = load_config(path)?;
+            let follower = if config.follow_issuer {
+                Some(follower_for(&config)?)
+            } else {
+                None
+            };
             serve_origin(
                 &config.origin_state,
                 &config.issuer_name,
                 &config.origin_name,
                 config.origin_listen,
+                follower,
             )
             .await
         }
@@ -1076,7 +1299,8 @@ async fn run(args: &[String]) -> Result<()> {
                 .and_then(|()| stdout.flush())
                 .map_err(|_| "nginx output failed")
         }
-        [command, path] if command == "setup" => setup(Path::new(path)),
+        [command, path] if command == "setup" => setup(Path::new(path), false).await,
+        [command, path] if command == "setup-origin" => setup(Path::new(path), true).await,
         [command, dir, name, request_url, bind] | [command, dir, name, request_url, bind, _]
             if command == "serve-issuer" =>
         {
@@ -1105,6 +1329,7 @@ async fn run(args: &[String]) -> Result<()> {
                 issuer_name,
                 origin_name,
                 loopback_bind(bind)?,
+                None,
             )
             .await
         }

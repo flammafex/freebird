@@ -22,7 +22,8 @@ EXPECTED = b"issuance: 200; redemption: 200; replay: 401; invitation retry: 403\
 DEFAULTS = {"browser_origin": "", "pow": False, "app_admission": False,
             "issuer_listen": "127.0.0.1:8081", "origin_listen": "127.0.0.1:8082"}
 KEYS = {"issuer_name", "origin_name", "browser_origin", "pow", "app_admission", "issuer_state",
-        "origin_state", "issuer_listen", "origin_listen", "issuer_user", "origin_user"}
+        "origin_state", "issuer_listen", "origin_listen", "issuer_user", "origin_user",
+        "follow_issuer", "issuer_directory", "key_notice_hours"}
 
 
 def require(condition, message):
@@ -144,6 +145,8 @@ def main():
             for key, value in values.items():
                 if isinstance(value, bool):
                     lines.append(f"{key} = {'true' if value else 'false'}")
+                elif isinstance(value, int):
+                    lines.append(f"{key} = {value}")
                 else:
                     lines.append(f'{key} = "{value}"')
             path = tmp / name
@@ -174,7 +177,8 @@ def main():
             require(set(parsed) <= KEYS, "setup wrote unexpected config keys")
             expected = {"issuer_name": "issuer.test", "origin_name": "origin.test",
                         "browser_origin": "", "pow": True, "app_admission": False,
-                        "issuer_state": "issuer-state", "origin_state": "origin-state"}
+                        "issuer_state": "issuer-state", "origin_state": "origin-state",
+                        "follow_issuer": True, "issuer_directory": "", "key_notice_hours": 1}
             settings = {**DEFAULTS, **parsed}
             for key, value in expected.items():
                 require(settings.get(key) == value, f"config value mismatch: {key}")

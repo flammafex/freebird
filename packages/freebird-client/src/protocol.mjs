@@ -76,7 +76,9 @@ export function parsePrivateTokenChallenge(header) {
   };
 }
 
-export function checkDirectory(json, directoryURL, { allowInsecureLoopback = false } = {}) {
+// `tokenKeys` lists only the type-2 keys usable at `now` (Unix seconds). RFC 9578 Section 4 allows
+// a scheduled key with a future `not-before` time before the current key, so that key is not usable yet.
+export function checkDirectory(json, directoryURL, { allowInsecureLoopback = false, now = Date.now() / 1000 } = {}) {
   const directory = new URL(directoryURL);
   if (!transportAllowed(directory, allowInsecureLoopback) || directory.username || directory.password) {
     throw protocolError('directory', 'The directory must use HTTPS without credentials.');
@@ -99,10 +101,16 @@ export function checkDirectory(json, directoryURL, { allowInsecureLoopback = fal
   if (!Array.isArray(json['token-keys'])) {
     throw protocolError('directory', 'Missing directory token keys.');
   }
-  const tokenKeys = json['token-keys']
-    .filter(key => key && key['token-type'] === 2)
-    .map(key => decodeOr('directory', key['token-key'], 'The directory has a malformed token key.'));
-  if (!tokenKeys.length) throw protocolError('directory', 'The directory has no type-2 token key.');
+  const tokenKeys = [];
+  for (const key of json['token-keys'].filter(key => key && key['token-type'] === 2)) {
+    const spki = decodeOr('directory', key['token-key'], 'The directory has a malformed token key.');
+    const notBefore = key['not-before'];
+    if (notBefore !== undefined && !(Number.isSafeInteger(notBefore) && notBefore >= 0)) {
+      throw protocolError('directory', 'The directory has a malformed not-before time.');
+    }
+    if (notBefore === undefined || notBefore <= now) tokenKeys.push(spki);
+  }
+  if (!tokenKeys.length) throw protocolError('directory', 'The directory has no usable type-2 token key.');
   return { requestURL, issuerHost: directory.host, tokenKeys };
 }
 

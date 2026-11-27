@@ -100,20 +100,38 @@ impl Issuer {
         select_active(&hours, effective)
     }
 
-    /// Returns a directory body that advertises only the key selected at `now`.
+    /// Returns the directory body at `now`: every scheduled key, then the key selected at `now`.
     pub fn directory_at(&self, now: u64) -> Result<String> {
         let index = self.selected(now).context("no active issuer key")?;
         Ok(self.directory_for(index))
     }
 
+    /// Lists keys in RFC 9578 Section 4 preference order. Scheduled keys come first, latest
+    /// activation first, each with `not-before` set to its activation time, so an Origin can
+    /// install it before it activates. The selected key comes last without `not-before`, as in
+    /// the RFC's example, so a Client uses it now even if the Client's clock is slightly behind.
+    /// Superseded keys are omitted. The Issuer still signs only with the selected key.
     fn directory_for(&self, index: usize) -> String {
-        let key = &self.keys[index];
+        let entry = |key: &SigningKey, scheduled: bool| {
+            let mut entry = serde_json::json!({
+                "token-type": 2,
+                "token-key": Base64Url::encode_string(key.public.to_spki()),
+            });
+            if scheduled {
+                entry["not-before"] = key.activation_hour.saturating_mul(SECONDS_PER_HOUR).into();
+            }
+            entry
+        };
+        // `keys` is sorted by activation hour, so the keys after `index` are the scheduled ones.
+        let token_keys: Vec<_> = self.keys[index + 1..]
+            .iter()
+            .rev()
+            .map(|key| entry(key, true))
+            .chain(std::iter::once(entry(&self.keys[index], false)))
+            .collect();
         serde_json::json!({
             "issuer-request-uri": self.request_url,
-            "token-keys": [{
-                "token-type": 2,
-                "token-key": Base64Url::encode_string(key.public.to_spki())
-            }]
+            "token-keys": token_keys,
         })
         .to_string()
     }
@@ -385,16 +403,33 @@ mod tests {
         public.verify(&request.input, &signature).unwrap();
     }
 
-    /// Checks that every directory entry has token type 2 and returns the decoded public keys.
+    /// Checks that every directory entry has token type 2, and returns the decoded public keys
+    /// in directory order.
     fn advertised(body: &str) -> Vec<Vec<u8>> {
+        advertised_with_times(body)
+            .into_iter()
+            .map(|(spki, _)| spki)
+            .collect()
+    }
+
+    /// Returns each key with its `not-before` time. Only the last entry, the selected key,
+    /// omits the field.
+    fn advertised_with_times(body: &str) -> Vec<(Vec<u8>, Option<u64>)> {
         let document: serde_json::Value = serde_json::from_str(body).unwrap();
-        document["token-keys"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|entry| {
+        let keys = document["token-keys"].as_array().unwrap();
+        keys.iter()
+            .enumerate()
+            .map(|(index, entry)| {
                 assert_eq!(entry["token-type"], 2);
-                Base64Url::decode_vec(entry["token-key"].as_str().unwrap()).unwrap()
+                let selected = index + 1 == keys.len();
+                assert_eq!(
+                    entry.as_object().unwrap().len(),
+                    if selected { 2 } else { 3 }
+                );
+                (
+                    Base64Url::decode_vec(entry["token-key"].as_str().unwrap()).unwrap(),
+                    entry.get("not-before").map(|v| v.as_u64().unwrap()),
+                )
             })
             .collect()
     }
@@ -488,7 +523,12 @@ mod tests {
         assert_eq!(early.keys.len(), 2);
         let k0_spki = early.keys[0].public.to_spki().to_vec();
         let k1_spki = early.keys[1].public.to_spki().to_vec();
-        assert_eq!(advertised(&early.directory_at(T0).unwrap()), vec![k0_spki]);
+        // Before `S`, the scheduled key comes first with its future `not-before`, then the
+        // selected key without `not-before`. Clients use the selected key.
+        assert_eq!(
+            advertised_with_times(&early.directory_at(T0).unwrap()),
+            vec![(k1_spki.clone(), Some(S)), (k0_spki, None)]
+        );
         let code = adm.provision(T0 as i64).unwrap();
         // A request for the wrong key returns HTTP 422 and leaves the invitation usable.
         let wrong = blinded(&early.keys[1].public, &k1);
@@ -502,9 +542,10 @@ mod tests {
         drop(early);
 
         let late = open_at(&key, adm.clone(), S).unwrap();
+        // From `S`, the superseded key leaves the directory.
         assert_eq!(
-            advertised(&late.directory_at(S).unwrap()),
-            vec![k1_spki.clone()]
+            advertised_with_times(&late.directory_at(S).unwrap()),
+            vec![(k1_spki.clone(), None)]
         );
         assert_eq!(
             advertised(&late.directory_at(S + 3599).unwrap()),
@@ -546,8 +587,13 @@ mod tests {
             let bytes = to_bytes(response.into_body(), 4096).await.unwrap();
             let body = std::str::from_utf8(&bytes).unwrap();
             let keys = advertised(body);
-            assert_eq!(keys.len(), 1);
-            assert_eq!(PublicKey::from_spki(&keys[0]).unwrap().key_id(), id);
+            // The selected key is always last; before `S` the scheduled key precedes it.
+            assert_eq!(keys.len(), if now < S { 2 } else { 1 });
+            assert_eq!(PublicKey::from_spki(&keys[0]).unwrap().key_id(), new);
+            assert_eq!(
+                PublicKey::from_spki(keys.last().unwrap()).unwrap().key_id(),
+                id
+            );
         }
     }
 

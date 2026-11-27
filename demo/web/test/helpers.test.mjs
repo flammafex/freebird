@@ -99,6 +99,19 @@ test('directory: supports rotation and ignores keys for other token types', () =
   checkChallenge({ tokenType: 2, issuerName: checked.issuerHost }, Uint8Array.from([4, 5, 6]), checked);
 });
 
+test('directory: a scheduled key with a future not-before is not usable; the current key is', () => {
+  const json = makeDirectory();
+  json['token-keys'] = [
+    { 'token-type': 2, 'token-key': 'BAUG', 'not-before': 2000 },
+    { 'token-type': 2, 'token-key': key },
+  ];
+  const checked = checkDirectory(json, directoryURL, { now: 1000 });
+  assert.deepEqual(checked.tokenKeys, [Uint8Array.from([0, 1, 2, 3])]);
+  checkChallenge({ tokenType: 2, issuerName: checked.issuerHost }, Uint8Array.from([0, 1, 2, 3]), checked);
+  assert.throws(() => checkChallenge({ tokenType: 2, issuerName: checked.issuerHost },
+    Uint8Array.from([4, 5, 6]), checked), /not in/);
+});
+
 test('directory: rejects a non-HTTPS directory', () => {
   assert.throws(() => checkDirectory(makeDirectory(), 'http://issuer.example/directory'));
 });

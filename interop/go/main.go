@@ -19,6 +19,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"time"
 
 	"github.com/cloudflare/pat-go/tokens/type2"
@@ -134,6 +135,52 @@ func base(s string) (*url.URL, error) {
 
 var authPattern = regexp.MustCompile(`^PrivateToken challenge="([A-Za-z0-9_=-]+)", token-key="([A-Za-z0-9_=-]+)", max-age=([0-9]+)$`)
 
+type directoryKey struct {
+	Type      int             `json:"token-type"`
+	Key       string          `json:"token-key"`
+	NotBefore json.RawMessage `json:"not-before"`
+}
+
+var notBeforePattern = regexp.MustCompile(`^(0|[1-9][0-9]*)$`)
+
+// RFC 9578 Section 4: the directory lists at most one scheduled key with `not-before`, then the current key.
+// Accept one or two type-2 keys and require the challenge key to be one that is usable at now (Unix seconds).
+func usableKey(keys []directoryKey, challengeKey string, now int64) error {
+	if len(keys) < 1 || len(keys) > 2 {
+		return errors.New("directory keys")
+	}
+	found := false
+	for _, k := range keys {
+		if k.Type != 2 {
+			return errors.New("directory keys")
+		}
+		b, e := decode(k.Key)
+		if e != nil {
+			return e
+		}
+		if _, e := key(b); e != nil {
+			return e
+		}
+		if len(k.NotBefore) > 0 {
+			if !notBeforePattern.Match(k.NotBefore) {
+				return errors.New("directory not-before")
+			}
+			t, e := strconv.ParseInt(string(k.NotBefore), 10, 64)
+			if e != nil {
+				return errors.New("directory not-before")
+			}
+			if t > now {
+				continue
+			}
+		}
+		found = found || k.Key == challengeKey
+	}
+	if !found {
+		return errors.New("directory key mismatch")
+	}
+	return nil
+}
+
 func decode(s string) ([]byte, error) {
 	b, e := base64.URLEncoding.Strict().DecodeString(s)
 	if e != nil || base64.URLEncoding.EncodeToString(b) != s {
@@ -184,11 +231,8 @@ func client(issuer, origin, invitation string) error {
 		return errors.New("directory status")
 	}
 	var d struct {
-		URI  string `json:"issuer-request-uri"`
-		Keys []struct {
-			Type int    `json:"token-type"`
-			Key  string `json:"token-key"`
-		} `json:"token-keys"`
+		URI  string         `json:"issuer-request-uri"`
+		Keys []directoryKey `json:"token-keys"`
 	}
 	if json.Unmarshal(db, &d) != nil || d.URI != "https://issuer.test/private-token/issue" {
 		return errors.New("directory identity")
@@ -213,14 +257,8 @@ func client(issuer, origin, invitation string) error {
 	if e != nil {
 		return e
 	}
-	found := false
-	for _, k := range d.Keys {
-		if k.Type == 2 && k.Key == m[2] {
-			found = true
-		}
-	}
-	if !found {
-		return errors.New("directory key mismatch")
+	if e := usableKey(d.Keys, m[2], time.Now().Unix()); e != nil {
+		return e
 	}
 	p, e := key(spki)
 	if e != nil {

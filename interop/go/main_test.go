@@ -2,10 +2,13 @@ package main
 
 import (
 	"bytes"
+	"crypto/rand"
+	"crypto/rsa"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"github.com/cloudflare/pat-go/util"
 	pp "go.vitalvas.com/kasper/privacypass"
 	"net/http"
 	"net/http/httptest"
@@ -136,5 +139,74 @@ func TestLoopbackOnly(t *testing.T) {
 		if _, e := base(s); e != nil {
 			t.Fatal(e)
 		}
+	}
+}
+
+func TestDirectoryKeySelection(t *testing.T) {
+	b, err := os.ReadFile("../../common/test-fixtures/privacy-pass/rfc9578-a2.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fixture struct {
+		Vectors []struct {
+			Key string `json:"pkI"`
+		} `json:"vectors"`
+	}
+	if err := json.Unmarshal(b, &fixture); err != nil {
+		t.Fatal(err)
+	}
+	current, err := hex.DecodeString(fixture.Vectors[0].Key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	priv, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	scheduled, err := util.MarshalTokenKeyPSSOID(&priv.PublicKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	enc := base64.URLEncoding.EncodeToString
+	currentKey := directoryKey{Type: 2, Key: enc(current)}
+	scheduledKey := func(notBefore string) directoryKey {
+		k := directoryKey{Type: 2, Key: enc(scheduled)}
+		if notBefore != "" {
+			k.NotBefore = json.RawMessage(notBefore)
+		}
+		return k
+	}
+	const now = 1000
+	for _, tc := range []struct {
+		name  string
+		keys  []directoryKey
+		key   []byte
+		valid bool
+	}{
+		{"current only", []directoryKey{currentKey}, current, true},
+		{"future scheduled key is not usable", []directoryKey{scheduledKey("2000"), currentKey}, scheduled, false},
+		{"current key with a future scheduled key", []directoryKey{scheduledKey("2000"), currentKey}, current, true},
+		{"scheduled key usable at its time", []directoryKey{scheduledKey("1000"), currentKey}, scheduled, true},
+		{"scheduled key usable after its time", []directoryKey{scheduledKey("500"), currentKey}, scheduled, true},
+		{"string not-before", []directoryKey{scheduledKey(`"500"`), currentKey}, current, false},
+		{"negative not-before", []directoryKey{scheduledKey("-1"), currentKey}, current, false},
+		{"fractional not-before", []directoryKey{scheduledKey("1.5"), currentKey}, current, false},
+		{"null not-before", []directoryKey{scheduledKey("null"), currentKey}, current, false},
+		{"no keys", nil, current, false},
+		{"three keys", []directoryKey{currentKey, currentKey, currentKey}, current, false},
+		{"non-type-2 key", []directoryKey{{Type: 1, Key: enc(current)}}, current, false},
+	} {
+		err := usableKey(tc.keys, enc(tc.key), now)
+		if (err == nil) != tc.valid {
+			t.Fatalf("%s: got %v", tc.name, err)
+		}
+	}
+	// Check the JSON decoding path too, because a `null` member must not be treated as absent.
+	var nullEntry directoryKey
+	if err := json.Unmarshal([]byte(`{"token-type":2,"token-key":"`+enc(scheduled)+`","not-before":null}`), &nullEntry); err != nil {
+		t.Fatal(err)
+	}
+	if usableKey([]directoryKey{nullEntry, currentKey}, enc(current), now) == nil {
+		t.Fatal("accepted null not-before")
 	}
 }
