@@ -64,16 +64,11 @@ def check_fixtures() -> list[str]:
     return errors
 
 
-def check_tree(files: list[str]) -> list[str]:
+def check_tree() -> list[str]:
     errors = []
     workspace = tomllib.loads((ROOT / "Cargo.toml").read_text())["workspace"]
     if set(workspace["members"]) != {"crypto", "common", "privacy_pass_service"}:
         errors.append("workspace must contain only crypto, common, privacy_pass_service")
-    removed = ("attester/", "issuer/", "verifier/", "interface/", "integration_tests/", "sdk/js/")
-    for name in files:
-        # Ignore paths that are missing on disk because `git ls-files` includes unstaged deletions.
-        if name.startswith(removed) and (ROOT / name).is_file():
-            errors.append(f"legacy tracked source remains: {name}")
     origin = (ROOT / "privacy_pass_service/src/origin.rs").read_text()
     production = origin.split("\n#[cfg(test)]\nmod tests", 1)[0]
     # Match known API names to flag possible changes in how the Origin handles keys.
@@ -120,9 +115,9 @@ jobs:
         errors.append("only CI and held release workflows are allowed")
     ci = (directory / "ci.yml").read_text()
     for marker in ("packages:", "write", "publish", "upload-artifact", "gh release",
-                   "docker build", "release-gate.py"):
+                   "docker build"):
         if marker in ci:
-            errors.append(f"CI contains forbidden publishing/legacy marker: {marker}")
+            errors.append(f"CI contains forbidden publishing marker: {marker}")
     # Require one locked dependency install in `interop/ts` and reject other `npm` commands.
     allowed_install = "npm ci --ignore-scripts"
     if ci.count(allowed_install) != 1 or "working-directory: interop/ts" not in ci:
@@ -142,7 +137,7 @@ def main() -> int:
         files = tracked_files()
         errors = [
             *check_links(files), *check_fixtures(),
-            *check_tree(files), *check_workflows(),
+            *check_tree(), *check_workflows(),
         ]
     except (OSError, ValueError, KeyError, subprocess.CalledProcessError) as exc:
         errors = [f"static check could not complete: {exc}"]

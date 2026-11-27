@@ -169,9 +169,9 @@ The end-to-end implementation must meet these criteria:
    Tests cover offline staged-key activation with the Origin first, agreement between the roles on key status, refused operations, collisions in truncated key IDs, and retirement of superseded keys.
    Live Origin changes repeat the offline refusal table without changing the store or schedule. The follower refuses malformed directories and keys with too little notice, and installs announced keys over loopback and HTTPS.
    The rotation drill checks Issuer retirement at `S`, Origin refusal at `S+419` and success at `S+420`, rejection of retired tokens and IDs, and a second full rotation.
-5. **Release materials and checks** must describe and exercise only the Privacy Pass flow. Verify the SDK, CLI, CI, deployment files, and public documentation before tagging any release. Do not deploy intermediate commits.
+5. **Release materials and checks** must describe and exercise only the Privacy Pass flow. Verify the packages, CLI, CI, deployment files, and public documentation before tagging any release. Do not deploy intermediate commits.
 
 Independent security review of the selected RSA backend and protocol integration, including timing and fault defenses, is the sole release blocker. Passing the end-to-end checks does not establish production readiness.
 
-This contract excludes token type `0x0001`, batch issuance, draft extensions for expiration or metadata, browser-specific integration, public cross-Origin tokens, generic `/check`, and HSM guarantees.
-If a rollback is necessary, enter maintenance mode or use a compatible Privacy Pass build.
+Freebird implements only token type `0x0002`. It excludes type `0x0001` by design: those tokens are privately verifiable, so an Origin would need the Issuer's private key, which breaks the rule that Origins hold only public keys and rules out Origins on other hosts.
+The contract also excludes batch issuance until its RFC is published, draft extensions for expiration or metadata, tokens that name no Origin or several Origins, a token check that does not spend the token, and HSM guarantees.

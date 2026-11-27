@@ -22,7 +22,7 @@ An Origin started from the config file follows that directory: it installs each 
 On a host with both roles, `systemctl start freebird-rotate` performs a whole rotation, including a cold backup and key-history catalog, and an hourly timer finishes it.
 Freebird does not support HSMs, online Issuer rotation, multiple instances per role, or zeroization of superseded key memory.
 
-Use this source checkout to test the protocol. The workspace crates have `publish = false`. The published `freebird-crypto` and `freebird-common` crates do not implement this protocol.
+Use this source checkout to test the protocol. The workspace crates have `publish = false`. The `freebird-crypto` and `freebird-common` crates on crates.io come from the earlier Freebird and do not implement this protocol.
 
 ## One admission permits one signing attempt
 
