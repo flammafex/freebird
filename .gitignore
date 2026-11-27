@@ -51,3 +51,8 @@ public_bearer_sk.der
 
 # Landing page WIP (uncommitted design work)
 landing/
+
+# BEGIN oh-my-opencode-slim worktrees
+.slim/worktrees/
+.slim/worktrees.json
+# END oh-my-opencode-slim worktrees
