@@ -28,8 +28,7 @@ Thumbs.db
 # Claude Code
 .claude/
 
-# Tooling state (MCP servers, UI design plugin)
-.serena/
+# Tooling state (UI design plugin)
 .ui-design/
 
 # Backup files
