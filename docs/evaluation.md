@@ -75,6 +75,31 @@ $compose exec -T issuer freebird-privacy-pass-service \
   app-add /var/lib/freebird-issuer/state my-app 100
 ```
 
+## Rotate the Issuer's key and watch the Origin follow.
+
+The Origin reads the Issuer's directory and installs each announced key by
+itself. To try a rotation, stop the Issuer, schedule a new key two hours
+ahead, and start the Issuer again:
+
+```sh
+run="$compose run --rm --no-deps --entrypoint freebird-privacy-pass-service issuer"
+state=/var/lib/freebird-issuer/state
+$compose stop issuer
+$run stage-issuer-key "$state"
+new="$($run issuer-key-status "$state" | awk '$1=="staged"{print $2}')"
+$run activate-issuer-key "$state" "$new" $(( ($(date +%s) / 3600 + 2) * 3600 ))
+$compose start issuer
+$compose restart origin
+$compose logs origin | grep 'key follower'
+```
+
+The log shows `key follower: installed key <new> announced by the Issuer to
+start at <time>`. The directory now lists the new key first with its
+`not-before` time, and tokens keep working with the current key until then.
+Restarting the Origin only makes it check at once; otherwise it checks every
+five minutes. Starting the Issuer also reruns `init`, which keeps the
+existing state and exits.
+
 ## Stop or reset the stack.
 
 `$compose down` stops the services and keeps both state volumes and the CA.

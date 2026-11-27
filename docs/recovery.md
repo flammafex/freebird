@@ -34,6 +34,8 @@ Keep the latest catalog outside the VPS instance, provider snapshots, and
 application state that you might restore. Separate storage that you control
 can keep it outside the restore scope. Update the catalog after every key
 staging, activation, rescheduling, or retirement, before you resume serving.
+A following Origin installs and retires keys itself, so also update the
+catalog after it logs each installation or retirement.
 If the catalog is missing, outdated, or mismatched, keep both services stopped
 and investigate. Do not replace the authoritative record with restored state.
 

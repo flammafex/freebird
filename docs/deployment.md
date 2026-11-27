@@ -248,14 +248,68 @@ The Issuer refuses to start if the file enables a method whose state is
 missing. Render the nginx file again, run `nginx -t`, reload nginx, and start
 the Issuer.
 
-## Stop both roles to rotate keys or restore state.
+## Rotate keys on the Issuer; the Origin follows.
 
-Use the [offline rotation procedure](quick-start.md#stop-each-role-before-changing-its-keys)
-to stage, activate, or retire keys. [Stop both services](recovery.md#disable-starts-and-stop-both-services-before-copying-state)
-and run each command as its role user. Install the successor's public key on
-the Origin first. Compare statuses and activation times, then update the
-external key catalog and cold backup before releasing the hold. Status
-commands also require the role to be stopped.
+The Origin follows the Issuer's directory by default (`follow_issuer = true`).
+To rotate, stop only the Issuer and schedule the new key at least
+`key_notice_hours` ahead, as the
+[local runner guide](quick-start.md#let-the-origin-follow-the-issuers-directory)
+shows. Run each command as the Issuer's user:
+
+```sh
+systemctl stop freebird-issuer
+runuser -u freebird-issuer -- "$bin" stage-issuer-key "$issuer"
+new="$(runuser -u freebird-issuer -- "$bin" issuer-key-status "$issuer" |
+  awk '$1=="staged"{print $2}')"
+S=$(( ($(date +%s) / 3600 + 2) * 3600 ))
+runuser -u freebird-issuer -- "$bin" activate-issuer-key "$issuer" "$new" "$S"
+systemctl start freebird-issuer
+journalctl -u freebird-origin -f   # wait for "key follower: installed key <new> ..."
+```
+
+The Origin installs the key without a restart and retires the old key 420
+seconds after `S`. Once `now >= S`, retire the old key on the Issuer with
+`retire-issuer-key` while the Issuer is stopped. Each key change alters a key
+history, so update the [external key catalog](recovery.md#the-catalog-checks-both-key-histories)
+and cold backup after the Origin logs the installation and again after it
+logs the retirement. Updating the catalog requires
+[stopping both services](recovery.md#disable-starts-and-stop-both-services-before-copying-state).
+
+With `follow_issuer = false`, use the
+[offline rotation procedure](quick-start.md#stop-each-role-before-changing-its-keys)
+instead: stop both services, install the successor's public key on the Origin
+first, and compare statuses and activation times. Status commands require the
+role to be stopped.
+
+## Run an Origin for a remote Issuer.
+
+An Origin can follow an Issuer that another operator runs. The Origin's host
+needs only the Origin, nginx, and a TLS certificate for the Origin's name.
+Create the `freebird-origin` user and install the Origin unit, then run:
+
+```sh
+"$bin" setup-origin /etc/freebird/freebird.conf
+```
+
+`setup-origin` asks four questions: the Issuer's public name, this Origin's
+public name, the state directory, and an optional PEM file with the only CA
+to trust for the Issuer's certificate. It writes a configuration with
+`roles = "origin"`. It then reads `https://<issuer_name>/.well-known/private-token-issuer-directory`,
+initializes the Origin with the Issuer's current key, and prints that key ID.
+Confirm the key ID with the Issuer's operator, because setup trusts the
+directory as served. If the directory is unreachable, setup creates no state.
+
+The packaged Origin unit allows only loopback addresses. Install
+[`deploy/systemd/freebird-origin-remote-issuer.conf`](https://github.com/flammafex/freebird/blob/main/deploy/systemd/freebird-origin-remote-issuer.conf)
+as `/etc/systemd/system/freebird-origin.service.d/remote-issuer.conf` so that
+the Origin can reach the Issuer. `render-nginx` writes only the Origin's
+server blocks for this configuration. The Origin then installs each key that
+the Issuer announces and retires the old one, as on a single host.
+
+An Origin-only host has no Issuer key history, so the recovery catalog does
+not apply. After restoring its state, run `recover-origin-context`. If the
+Issuer moved to a key that the restored Origin lacks, install that key with
+`install-origin-key` at a future hour; the follower reports the missing key.
 
 Check `journalctl -u freebird-issuer -u freebird-origin` if a unit refuses to
 start. A state or configuration refusal exits with status 1 and does not

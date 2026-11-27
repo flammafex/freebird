@@ -113,6 +113,31 @@ complete flow through Axum routers and live loopback TCP:
 cargo test --locked -p freebird-privacy-pass-service --tests
 ```
 
+## Let the Origin follow the Issuer's directory.
+
+An Origin started with `serve-origin --config` follows the Issuer's directory.
+Rotate on the Issuer alone: stop it, stage and schedule a key at least
+`key_notice_hours` (one by default) ahead, and start it again. The directory
+then lists the scheduled key with its `not-before` time. The Origin installs
+the key within five minutes, or at its next start, and retires the old key
+420 seconds after the new one starts. It logs each change with the prefix
+`key follower:`:
+
+```sh
+# Stop the Issuer first. Use the trial directory from the first section.
+"$bin" stage-issuer-key "$trial/issuer"
+new="$("$bin" issuer-key-status "$trial/issuer" | awk '$1=="staged"{print $2}')"
+S=$(( ($(date +%s) / 3600 + 2) * 3600 ))
+"$bin" activate-issuer-key "$trial/issuer" "$new" "$S"
+# Start the Issuer again; the running Origin installs the key without a restart.
+```
+
+The Origin refuses a key with less notice, a key that would start before one
+it already has, a second pending key, and a retired key ID. It logs the reason
+and changes nothing. Retire the old key on the Issuer by hand once `now >= S`.
+The rest of this section covers the offline commands, which an Origin without
+following uses.
+
 ## Stop each role before changing its keys.
 
 Stop the Issuer before Issuer key commands and the Origin before Origin key
@@ -248,13 +273,14 @@ copies, backups, snapshots, or process memory. It does not guarantee
 zeroization or forensic erasure. Use the
 [backup and recovery procedure](recovery.md) to restore state, not retirement.
 
-## The runner advertises one key at a time.
+## The directory lists the current key and one scheduled key.
 
-The Issuer directory advertises exactly one key at a time. It does not
-provide multiple keys with a not-before field. The runner does not provide
-HSM support, an online rotation API, multi-instance operation, failover, or
-zeroization of memory that holds superseded keys. Release requires
-independent cryptographic review.
+The Issuer directory lists a scheduled key first with its RFC 9578
+`not-before` time, then the key it signs with now, without `not-before`.
+Clients use the first key whose time has passed. The Issuer still signs with
+one key at a time. The runner does not provide HSM support, online Issuer
+rotation, multi-instance operation, failover, or zeroization of memory that
+holds superseded keys. Release requires independent cryptographic review.
 
 ## Unsupported schemas require a fresh state directory.
 

@@ -116,7 +116,9 @@ const response = await fetchWithToken('https://app.example.org/ballot/?ballot=1'
 
 After receiving a 401 `PrivateToken` challenge, `fetchWithToken` checks
 that the challenge names the configured Issuer and one of its published
-keys. It then obtains one admission code, gets one token, and retries the
+keys whose `not-before` time, if any, has passed. A scheduled key that the
+directory announces ahead of time does not count until it starts. It then
+obtains one admission code, gets one token, and retries the
 request once with that token. If the Origin refuses the retry,
 `fetchWithToken` throws an error with stage `access`. It does not retry
 with the same code or log codes or tokens.

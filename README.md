@@ -17,8 +17,9 @@ One config file drives both services and the nginx file. The `setup` command ask
 The [evaluation stack](docs/evaluation.md) runs the Issuer, Origin, nginx, and browser demo in local containers with one command. It is not a supported deployment.
 SQLite state is exclusive and crash-durable. The setup has no automatic failover. Restoring a backup requires invalidating old invitations or challenge contexts.
 
-Offline key staging, public-key export, activation, and retirement support one local instance per role. To rotate keys, install the Origin key first and specify the candidate key ID when scheduling the Issuer.
-Freebird does not support HSMs, an online rotation API, multiple instances per role, zeroization of superseded key memory, or a multi-key directory with a not-before field.
+Offline key staging, public-key export, activation, and retirement support one local instance per role. The Issuer's directory lists a scheduled key with its RFC 9578 `not-before` time.
+An Origin started from the config file follows that directory: it installs each announced key before the key starts and retires the old key, without a restart. It can follow an Issuer on the same host or a remote Issuer over HTTPS.
+Freebird does not support HSMs, online Issuer rotation, multiple instances per role, or zeroization of superseded key memory.
 
 Use this source checkout to test the protocol. The workspace crates have `publish = false`. The published `freebird-crypto` and `freebird-common` crates do not implement this protocol.
 

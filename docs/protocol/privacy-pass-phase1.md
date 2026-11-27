@@ -107,14 +107,27 @@ The [recovery runbook](../recovery.md) specifies the supported backup and restor
 Each role stores key state in a schema-v2 SQLite manifest. The Issuer uses `issuer-keys.sqlite`, and the Origin uses `origin.sqlite`.
 Each key row stores its full key ID, which is the SHA-256 hash of its canonical SPKI, and the exact SPKI bytes.
 The row also stores an activation time in whole UTC hours, expressed as Unix seconds divisible by 3600.
-Activation and retirement support one local instance per role and require the lifetime lock while that role is offline. Freebird has no online rotation API.
-
-Install the candidate public key at the Origin first with activation hour `S`. The Origin advertises it from `S` and accepts its tokens only for challenges that it records from `S`.
-Then run `activate-issuer-key <issuer-state-dir> <key-id-hex> <S>` to schedule the Issuer for the same hour. The ID must name its staged or scheduled candidate.
-The Issuer signs each request with exactly one key and advertises exactly one key. It selects the key with the greatest activation hour at or before the clock hour.
+Issuer staging and activation support one local instance and require the lifetime lock while the Issuer is offline.
+Run `activate-issuer-key <issuer-state-dir> <key-id-hex> <S>` to schedule the staged candidate for hour `S`. The ID must name its staged or scheduled candidate.
+The Issuer signs each request with exactly one key. It selects the key with the greatest activation hour at or before the clock hour.
 The Issuer retains the greatest clock hour for the life of the process, so a backward clock step does not restore an older key.
-The directory cache lifetime is at most 60 seconds and cannot exceed the seconds until the next scheduled activation.
 The Issuer rejects suffix collisions among the private keys that it holds.
+
+The directory follows RFC 9578 Section 4. `token-keys` lists the scheduled key first with `not-before` set to `S` in Unix seconds, then the selected key without `not-before`.
+A Client uses the first entry whose `not-before` is absent or in the past, which is the selected key. Omitting `not-before` from the selected key keeps it usable for a Client whose clock is slightly behind.
+Superseded keys leave the directory when their successor activates. The directory cache lifetime is at most 60 seconds and cannot exceed the seconds until the next scheduled activation.
+
+The Origin installs the candidate public key with activation hour `S` before `S`. It advertises the key from `S` and accepts its tokens only for challenges that it records from `S`.
+An Origin started with `serve-origin --config` and `follow_issuer = true` reads the Issuer's directory at startup and every 300 seconds. It installs an announced key in its running store only if all of these hold:
+
+- `not-before` is a whole hour at least `key_notice_hours` away, one hour by default, when the Origin first sees the key.
+- The key is later than every key in the store, no other key is pending, and the superseded key has been retired.
+- The key ID is the SHA-256 hash of a canonical type-2 SPKI and has never been retired at this Origin.
+
+The Origin reads the directory over loopback HTTP from an Issuer on the same host, or over HTTPS from `https://<issuer_name>` with Web PKI roots or one configured CA.
+Whoever can serve that directory can add a key that the Origin accepts. This is the trust that Clients already place in the directory; the notice period and logging limit a brief takeover.
+A failed fetch or malformed directory changes nothing. An Origin without following uses `install-origin-key` while offline, before the Issuer is scheduled.
+Live and offline key changes share one transaction body with the same checks. A live change also replaces the Origin's in-memory schedule, after commit and under the same lock as its requests.
 
 The Origin accepts only stored tuples of full key ID, challenge digest, and acceptance deadline. It verifies only with the key that the token names.
 The Origin rejects a token for a key without a stored challenge. A matching digest alone cannot authorize a key because the challenge does not contain the key.
@@ -124,7 +137,7 @@ The Origin accepts redemptions for that key only while its recorded challenge is
 ## Retirement removes superseded material and keeps key IDs
 
 Run `retire-issuer-key <dir> <old-id>` once `now >= S`, when the successor is active.
-Run `retire-origin-key <dir> <old-id>` once `now >= S+420`, which is the final `S+300` acceptance deadline plus a 120-second safety margin.
+Run `retire-origin-key <dir> <old-id>` once `now >= S+420`, which is the final `S+300` acceptance deadline plus a 120-second safety margin. A following Origin retires the key itself at that time.
 The Issuer sets `pkcs8=NULL` for the superseded key and advances high-water in one transaction. The Origin deletes that key's challenges and spends, sets `retired=1`, and advances high-water in one transaction.
 Both stores retain public key records permanently, so a retired ID cannot be reinstalled.
 Retire the superseded keys before a second rotation. The Issuer stops signing with a key when its successor activates, even if retirement has not run.
@@ -135,7 +148,7 @@ This check relies on SHA-256 collision resistance and does not compare literal s
 
 Both key stores use `secure_delete=ON`. Issuer retirement attempts `wal_checkpoint(TRUNCATE)` after commit. A failed checkpoint neither rolls back retirement nor changes the reported success.
 This best-effort cleanup does not guarantee destruction of journal copies, backups, snapshots, or process memory. Freebird does not guarantee zeroization.
-Freebird also does not support HSMs, online rotation, multiple instances per role, or a multi-key directory with a not-before field.
+Freebird also does not support HSMs, online Issuer rotation, or multiple instances per role.
 
 ## Tests verify the protocol, and independent review gates release
 
@@ -154,6 +167,7 @@ The end-to-end implementation must meet these criteria:
    These tests establish local acceptance policy, not a token expiration field.
 4. **Public-key verification** requires an Origin with no path to a private key, environment fallback, or mounted signing secret. Every issuance and token-check route must enforce the applicable admission or redemption rule.
    Tests cover offline staged-key activation with the Origin first, agreement between the roles on key status, refused operations, collisions in truncated key IDs, and retirement of superseded keys.
+   Live Origin changes repeat the offline refusal table without changing the store or schedule. The follower refuses malformed directories and keys with too little notice, and installs announced keys over loopback and HTTPS.
    The rotation drill checks Issuer retirement at `S`, Origin refusal at `S+419` and success at `S+420`, rejection of retired tokens and IDs, and a second full rotation.
 5. **Release materials and checks** must describe and exercise only the Privacy Pass flow. Verify the SDK, CLI, CI, deployment files, and public documentation before tagging any release. Do not deploy intermediate commits.
 

@@ -70,6 +70,9 @@ Local checks cannot detect an unannounced rollback of the data together with the
 
 One local instance per role supports offline candidate staging, public-only SPKI export, activation, and retirement. Each operation requires the lifetime lock for its store.
 Run `install-origin-key` first and then `activate-issuer-key` with the same whole-hour instant `S`. The Issuer stops using the superseded key for signing at `S`.
+An Origin with `follow_issuer = true` skips the manual Origin step. It reads the Issuer directory, installs an announced key whose `not-before` is a whole hour at least `key_notice_hours` away, and retires the superseded key at `S+420`.
+Whoever can serve the directory, through the Issuer, its TLS certificate, or DNS for a remote Issuer, can add a key that the Origin accepts. The notice period, the one-pending-key rule, and logging limit a brief takeover but do not prevent it.
+Following a remote Issuer puts an HTTPS client (`reqwest` with `rustls` and Web PKI roots) in the Origin, which the independent review must cover.
 
 Run `retire-issuer-key` once `now >= S` to remove the superseded private material.
 Run `retire-origin-key` once `now >= S+420`, after the 300-second grace period and 120-second margin, to delete that key's challenge and spend rows and mark it retired.
@@ -80,7 +83,7 @@ A failed or busy checkpoint neither undoes committed retirement nor changes the 
 Retirement does not guarantee zeroization or forensic erasure.
 
 The services reject legacy `signing.pk8` state and schema-v1 key or Origin stores without migration or reset. Fresh state uses the private `issuer-keys.sqlite` store.
-Freebird does not support HSM-backed keys, online rotation, multiple instances per role, zeroization of superseded key memory, or a multi-key directory with a not-before field.
+Freebird does not support HSM-backed keys, online Issuer rotation, multiple instances per role, or zeroization of superseded key memory.
 
 ## Tests meet the other release gates
 
