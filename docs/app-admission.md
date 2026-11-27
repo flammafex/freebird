@@ -36,11 +36,17 @@ Run the following command once as the Issuer's service user to create
 runuser -u freebird-issuer -- "$bin" init-issuer-app-admission "$issuer"
 ```
 
-Initialization fails if the store already exists. When `serve-issuer`
-starts with the store present, it serves `POST /freebird/app/admission`
-regardless of the browser-origin argument. If the store is absent, app
-admission stays off. A malformed or locked store blocks startup. Startup
-does not create the store.
+Initialization fails if the store already exists. Answering yes to app
+admission during `setup` creates the store for you. Set
+`app_admission = true` in `/etc/freebird/freebird.conf` to serve
+`POST /freebird/app/admission`, and render the nginx file again. The Issuer
+refuses to start if the setting is true and the store is missing, malformed,
+or locked. With `app_admission = false`, the route stays off even if the
+store exists. Browser access does not affect this route. Startup does not
+create the store.
+
+Positional `serve-issuer` commands, used in local tests, serve the route
+exactly when the store exists.
 
 ## Set quotas and control which keys can request codes.
 

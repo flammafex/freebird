@@ -125,14 +125,12 @@ def main():
                        "leaf SPKI", data=public_key)
             trusted_spki = base64.b64encode(hashlib.sha256(spki).digest()).decode()
 
+            # The built page keeps an empty marker; nginx's `sub_filter` must fill it in.
+            marker = '<meta name="freebird-issuer" content="">'
+            require((web / "dist/index.html").read_text().count(marker) == 1,
+                    "demo issuer meta template changed")
             demo = tmp / "demo"
             shutil.copytree(web / "dist", demo)
-            index = demo / "index.html"
-            html = index.read_text()
-            marker = '<meta name="freebird-issuer" content="">'
-            require(html.count(marker) == 1, "demo issuer meta template changed")
-            index.write_text(html.replace(marker,
-                             f'<meta name="freebird-issuer" content="{issuer_url}">'))
             config = (root / "deploy/nginx/freebird.conf").read_text()
 
             def replace(old, new, count):
@@ -144,8 +142,12 @@ def main():
                 replace(f"/etc/letsencrypt/live/{host}.example.org/fullchain.pem", str(cert), 1)
                 replace(f"/etc/letsencrypt/live/{host}.example.org/privkey.pem", str(key), 1)
                 replace(f"{host}\\.example\\.org", f"{host}\\.test", 2)
-                replace(f"{host}.example.org", f"{host}.test", 6 if host == "issuer" else 4)
+                # The Issuer name also appears in the CSP and in the demo page's `sub_filter`.
+                replace(f"{host}.example.org", f"{host}.test", 7 if host == "issuer" else 4)
             replace("https://issuer.test;", f"{issuer_url};", 1)  # Match the CSP to the test port.
+            # Point the rendered `sub_filter` at the test Issuer so that nginx fills the page's meta tag.
+            replace(f"""content="https://issuer.test">';""",
+                    f"""content="{issuer_url}">';""", 1)
             replace("    listen [::]:80;\n", "", 2)
             replace("    listen [::]:443 ssl;\n", "", 2)
             replace("listen 80;", f"listen 127.0.0.1:{http};", 2)

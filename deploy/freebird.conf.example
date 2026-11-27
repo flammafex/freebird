@@ -1,0 +1,28 @@
+# Freebird configuration. Both services, `setup`, and `render-nginx` read this file.
+# It holds public names, paths, and switches only. Never put invitations or keys here.
+# After changing names, listeners, `pow`, or `app_admission`, run `render-nginx` again.
+
+# Public DNS names, each optionally with :port. They must match the TLS certificates.
+# The Origin pins both names in its state, so they cannot change after setup.
+issuer_name = "issuer.example.org"
+origin_name = "origin.example.org"
+
+# The one browser page that may call the Issuer across origins, or "" for none.
+# This enables CORS only. It does not enable the puzzle.
+browser_origin = ""
+
+# Admission methods in addition to operator invitations. Each needs its state, which
+# `setup` creates. Setting one to false turns it off even if its state exists.
+pow = false
+app_admission = false
+
+# Local state and loopback listeners. Each state directory belongs to one role.
+# Relative paths are resolved against the directory that contains this file.
+issuer_state = "/var/lib/freebird-issuer/state"
+origin_state = "/var/lib/freebird-origin/state"
+issuer_listen = "127.0.0.1:8081"
+origin_listen = "127.0.0.1:8082"
+
+# Service accounts that own each state directory when `setup` runs as root.
+issuer_user = "freebird-issuer"
+origin_user = "freebird-origin"

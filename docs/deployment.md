@@ -6,7 +6,7 @@ and one Origin that listen only on loopback. Use a single-tenant host because
 other local accounts can connect directly to the loopback HTTP ports.
 
 Do not use this deployment for production authorization. It does not support
-replicas, failover, containers, a CDN, or a load balancer. The
+replicas, failover, production containers, a CDN, or a load balancer. The
 [release gates](https://github.com/flammafex/freebird/blob/main/SECURITY.md)
 apply, including independent cryptographic review.
 
@@ -15,7 +15,7 @@ client ── HTTPS ── nginx ── 127.0.0.1:8081 ── Issuer (private ke
                     └───── 127.0.0.1:8082 ── Origin (public key, spent tokens)
 ```
 
-Set public identities in the service configuration. The services do not read
+Set public identities in the config file. The services do not read
 `Host`, forwarding headers, or client addresses. Restrict hostnames and
 routes in nginx, and pass admission and authorization headers unchanged.
 Disable request caching and retries. Keep those headers and request bodies
@@ -33,18 +33,20 @@ if the clock is behind the time recorded in durable state.
 
 Install nginx, systemd, and a compiler toolchain that can build the checked-out
 source. Configure two distinct lowercase DNS names that point to this host.
-Names cannot include a trailing dot or a port. Replace `issuer.example.org`
-and `origin.example.org` in the nginx template and the environment file.
+Names cannot include a trailing dot. They can include a port if clients use
+one. The [evaluation stack](evaluation.md) runs the same pieces in containers
+on your workstation if you want to try Freebird before preparing a host.
 
 Obtain certificates for both names from your ACME provider before enabling
 the TLS server blocks. You may need a temporary HTTP-only configuration for
-ACME. The nginx template uses `/etc/letsencrypt/live/<name>/fullchain.pem` and
-`privkey.pem`. Install a renewal hook that runs
+ACME. The rendered nginx file uses `/etc/letsencrypt/live/<name>/fullchain.pem`
+and `privkey.pem`. Install a renewal hook that runs
 `nginx -t && systemctl reload nginx`. Keep invitation and token headers out of
 your nginx logs, and leave debug logging disabled.
 
-Build and install the binary from a reviewed checkout as root. Create separate
-service accounts and state directories for the two roles:
+Build and install the binary from a reviewed checkout as root. Freebird has no
+prebuilt binaries or packages until independent review allows publishing.
+Create separate service accounts for the two roles and install the two units:
 
 ```sh
 cargo build --release --locked -p freebird-privacy-pass-service \
@@ -55,57 +57,85 @@ useradd --system --user-group --no-create-home --home-dir /nonexistent \
   --shell /usr/sbin/nologin freebird-issuer
 useradd --system --user-group --no-create-home --home-dir /nonexistent \
   --shell /usr/sbin/nologin freebird-origin
-install -d -o root -g root -m 0755 /etc/freebird
-install -o root -g root -m 0644 deploy/systemd/freebird.env.example \
-  /etc/freebird/freebird.env
-# Edit the two public names; do not put invitations or private keys in this file.
-install -d -o freebird-issuer -g freebird-issuer -m 0700 /var/lib/freebird-issuer
-install -d -o freebird-origin -g freebird-origin -m 0700 /var/lib/freebird-origin
+install -o root -g root -m 0644 deploy/systemd/freebird-issuer.service \
+  deploy/systemd/freebird-origin.service /etc/systemd/system/
 ```
 
-Make the service binary readable by both role users. Before initializing the
-Origin, confirm that `FREEBIRD_ISSUER_NAME` and `FREEBIRD_ORIGIN_NAME` exactly
-match the nginx `server_name` directives and the certificate DNS names. The
-database pins the Origin's two names when it is first opened. A later change
-is refused. Configure the Issuer directory to advertise exactly
-`https://<FREEBIRD_ISSUER_NAME>/private-token/issue`, not a loopback URL. Proxy
-headers cannot change these identities.
+## Run setup to write the config file and initialize both roles.
 
-## Initialize both roles and create the first invitation.
-
-Run offline maintenance commands, including status and provisioning, as the
-role user with its unit stopped. Each command takes an exclusive lock.
-Running it as root can leave root-owned SQLite or lock files that prevent
-startup. Do not delete `.lock` files. Before the first start, initialize
-fresh `state` subdirectories. Initialization refuses a directory that already
-exists:
+One file, `/etc/freebird/freebird.conf`, configures both services, the nginx
+file, and the demo page. It holds public names, paths, and switches, never
+invitations or keys. Run `setup` as root to create it and initialize both
+roles:
 
 ```sh
 bin=/usr/local/bin/freebird-privacy-pass-service
-issuer=/var/lib/freebird-issuer/state
-origin=/var/lib/freebird-origin/state
-runuser -u freebird-issuer -- "$bin" init-issuer "$issuer"
-key_id="$(runuser -u freebird-issuer -- "$bin" issuer-key-status "$issuer" |
-  awk '$1=="active"{print $2}')"
-# Verify the result is exactly one 64-character hexadecimal key ID.
-test "${#key_id}" -eq 64
-install -d -o freebird-issuer -g freebird-issuer -m 0700 /var/lib/freebird-issuer/transfer
-runuser -u freebird-issuer -- "$bin" export-issuer-spki "$issuer" "$key_id" \
-  /var/lib/freebird-issuer/transfer/genesis.der
-# Copy public data into a fresh Origin-owned transfer directory, not its key store.
-install -d -o freebird-origin -g freebird-origin -m 0700 /var/lib/freebird-origin/transfer
-install -o freebird-origin -g freebird-origin -m 0600 \
-  /var/lib/freebird-issuer/transfer/genesis.der /var/lib/freebird-origin/transfer/genesis.der
-runuser -u freebird-origin -- "$bin" init-origin "$origin" \
-  /var/lib/freebird-origin/transfer/genesis.der "$key_id"
-runuser -u freebird-origin -- "$bin" origin-key-status "$origin"
-rm /var/lib/freebird-issuer/transfer/genesis.der /var/lib/freebird-origin/transfer/genesis.der
+"$bin" setup /etc/freebird/freebird.conf
 ```
 
-Transfer only the public SPKI as root. Do not transfer the Issuer's database.
-Verify that the Origin status shows the same key ID as the Issuer's active key.
-Keep the original transfer directories private. Preserve a failed or partial
-initialization for inspection rather than overwriting it.
+If the file is absent, `setup` asks seven questions and writes it with mode
+`0644`. Press Enter to accept a default:
+
+| Question | Default | Effect |
+| --- | --- | --- |
+| Issuer public name | none | Sets `issuer_name`, the nginx name, and the advertised `https://<name>/private-token/issue`. |
+| Origin public name | none | Sets `origin_name`. It must use a different host from the Issuer. |
+| Browser origin | none | Lets one web page, such as the demo at `https://<origin_name>`, call the Issuer. This enables CORS only. |
+| Proof-of-work puzzle | no | Creates the puzzle state and serves `/freebird/pow/` to anyone. |
+| App admission | no | Creates the application store and serves `/freebird/app/admission`. |
+| Issuer state directory | `/var/lib/freebird-issuer/state` | Holds the private key, invitations, and optional admission state. |
+| Origin state directory | `/var/lib/freebird-origin/state` | Holds the public keys and spent tokens. |
+
+To skip the questions, copy
+[`deploy/freebird.conf.example`](https://github.com/flammafex/freebird/blob/main/deploy/freebird.conf.example)
+to `/etc/freebird/freebird.conf`, edit it, and run the same command. The file
+also sets each loopback listener and service user. Keep the default state
+directories and listeners with the packaged units and nginx file. The units
+allow writes only below `/var/lib/freebird-issuer` and
+`/var/lib/freebird-origin`.
+
+`setup` then performs every initialization step in one process:
+
+1. It refuses before changing anything if either state directory exists, a
+   service user is missing, or the file is invalid.
+2. It initializes the Issuer, plus the puzzle and app store if the file
+   enables them.
+3. It initializes the Origin from the Issuer's genesis public key, so no key
+   file is exported or copied by hand, and pins both names in the Origin's
+   state. A later name change is refused at startup.
+4. It gives each state directory to its service user and prints the genesis
+   key ID and the remaining steps.
+
+`setup` does not reset a failed or partial initialization. Inspect what it
+left, and preserve it rather than overwriting it.
+
+Confirm that both roles report the same key, using each role's user:
+
+```sh
+issuer=/var/lib/freebird-issuer/state
+origin=/var/lib/freebird-origin/state
+runuser -u freebird-issuer -- "$bin" issuer-key-status "$issuer"
+runuser -u freebird-origin -- "$bin" origin-key-status "$origin"
+```
+
+The Issuer's `active` row and the Origin's `advertising` row show the key ID
+that `setup` printed. Run later offline maintenance commands, including status
+and provisioning, as the role user with its unit stopped. Each command takes
+an exclusive lock. Running one as root can leave root-owned SQLite or lock
+files that prevent startup. Do not delete `.lock` files.
+
+Write the nginx file from the same configuration:
+
+```sh
+"$bin" render-nginx /etc/freebird/freebird.conf > /etc/nginx/conf.d/freebird.conf
+```
+
+The rendered file sets both server names, TLS ports, upstreams, the demo's
+Content Security Policy, and the demo page's Issuer. It omits the puzzle and
+app-admission routes unless the configuration enables them. Render it again
+after changing names, listeners, `pow`, or `app_admission`. The
+[template](https://github.com/flammafex/freebird/blob/main/deploy/nginx/freebird.conf)
+shows the full result with both routes enabled.
 
 Create one invitation and capture it in a private file so that it does not
 appear in the journal or in shell arguments:
@@ -121,18 +151,17 @@ be irretrievable. Do not assume that it is safe to retry.
 
 ## Start both services and verify access through nginx.
 
-Install the two units from
+The two units from
 [`deploy/systemd/`](https://github.com/flammafex/freebird/tree/main/deploy/systemd)
-in `/etc/systemd/system/` so that systemd can start the services. Put the edited
-[`deploy/nginx/freebird.conf`](https://github.com/flammafex/freebird/blob/main/deploy/nginx/freebird.conf)
-in `/etc/nginx/conf.d/`, which is included in nginx's `http` context. Keep an
-existing default virtual host because the Freebird blocks are not default
-servers.
+run `serve-issuer --config` and `serve-origin --config` with the same file, so
+they need no edits. nginx includes `/etc/nginx/conf.d/` in its `http` context.
+Keep an existing default virtual host because the Freebird blocks are not
+default servers.
 
 Create the [external key catalog](recovery.md#the-catalog-checks-both-key-histories)
 and first cold backup before enabling serving. Confirm that both roles are
-initialized and their names and keys agree. Check the certificate paths, names,
-and ports before activation:
+initialized and their keys agree. Check the certificate paths, names, and
+ports before activation:
 
 ```sh
 systemctl daemon-reload
@@ -198,6 +227,26 @@ Use the optional [browser puzzle](demo.md) for open admission or
 their users. Proof-of-work raises the cost of collecting tokens. It does not
 prove that each visitor is unique. WebAuthn, vouching, and multi-instance
 operation are unsupported.
+
+## Change admission methods by editing the config file.
+
+Each admission method is independent of browser access. A browser page can
+obtain tokens with invitations or app-admission codes while the puzzle stays
+off. To change methods later, stop the Issuer and edit the file:
+
+- **Turn a method off** by setting `pow = false` or `app_admission = false`.
+  Its routes disappear even though its state remains.
+- **Turn the puzzle on** by running
+  `runuser -u freebird-issuer -- "$bin" init-issuer-pow "$issuer"`, then
+  setting `pow = true`.
+- **Turn app admission on** by running
+  `runuser -u freebird-issuer -- "$bin" init-issuer-app-admission "$issuer"`,
+  then setting `app_admission = true`.
+- **Allow or change the browser page** by setting `browser_origin`.
+
+The Issuer refuses to start if the file enables a method whose state is
+missing. Render the nginx file again, run `nginx -t`, reload nginx, and start
+the Issuer.
 
 ## Stop both roles to rotate keys or restore state.
 

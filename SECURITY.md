@@ -50,7 +50,8 @@ Each role runs one loopback HTTP process under a separate systemd user. The [dep
 
 The admission, Issuer key, and Origin stores use SQLite WAL/FULL and separate lifetime OS locks.
 Configure nginx not to cache or retry these requests and not to log token or invitation headers or bodies. Its error log can record client IP addresses.
-An operator who runs both roles can correlate network metadata. The setup does not support replicas, shared hosts, containers, alternative proxies, CDNs, or load balancers.
+An operator who runs both roles can correlate network metadata. The setup does not support replicas, shared hosts, production containers, alternative proxies, CDNs, or load balancers.
+The Docker Compose stack in `deploy/container/` exists only for local evaluation. It keeps each role in its own container and volume but generates a throwaway CA and lacks the systemd hardening, serving permission, and backup procedure.
 
 ## Stopped recovery invalidates restored credentials
 

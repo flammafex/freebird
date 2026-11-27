@@ -10,8 +10,8 @@ StartLimitBurst=3
 Type=exec
 User=freebird-origin
 Group=freebird-origin
-EnvironmentFile=/etc/freebird/freebird.env
-ExecStart=/usr/local/bin/freebird-privacy-pass-service serve-origin /var/lib/freebird-origin/state ${FREEBIRD_ISSUER_NAME} ${FREEBIRD_ORIGIN_NAME} 127.0.0.1:8082
+# Names, state directory, listener, and admission switches come from the one config file.
+ExecStart=/usr/local/bin/freebird-privacy-pass-service serve-origin --config /etc/freebird/freebird.conf
 StateDirectory=freebird-origin
 StateDirectoryMode=0700
 UMask=0077

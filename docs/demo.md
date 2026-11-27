@@ -31,7 +31,9 @@ signing attempt.
 
 The page runs Privacy Pass in JavaScript because browsers do not implement
 it natively. The Issuer allows cross-origin requests from exactly one
-configured browser origin.
+configured browser origin. Browser access and the puzzle are separate
+switches: a page can call the Issuer without the puzzle, and the puzzle never
+enables cross-origin access.
 
 The demo uses only the pinned TypeScript library's type-2 RSA path.
 The library carries the `sjcl` ECC advisory
@@ -40,50 +42,49 @@ which can affect other uses of the library.
 
 ## Enable the puzzle routes and serve the demo page.
 
-Set up proof-of-work on the Issuer and deploy the static page on the Origin:
+Turn on the puzzle and browser access in the config file, then deploy the
+static page on the Origin host. The demo needs both switches:
 
-1. **Initialize proof-of-work state** to create `pow-key` and `pow.sqlite`.
-   Run the command once with the Issuer stopped or running. It fails if
-   either file already exists:
+1. **Answer yes to the puzzle and set the browser origin** when `setup` asks.
+   Use the demo page's exact origin, normally `https://<origin_name>`, with
+   no path. For an existing deployment, stop the Issuer, create the puzzle
+   state, and edit `/etc/freebird/freebird.conf`:
 
     ```sh
     runuser -u freebird-issuer -- "$bin" init-issuer-pow "$issuer"
+    # In /etc/freebird/freebird.conf:
+    #   pow = true
+    #   browser_origin = "https://origin.example.org"
     ```
 
-2. **Set the sixth `serve-issuer` argument** to the demo page's exact browser
-   origin to enable the puzzle routes and CORS. Use `https://host[:port]`
-   with no path. For the packaged unit, add a drop-in such as
-   `/etc/systemd/system/freebird-issuer.service.d/60-pow.conf`:
+    `init-issuer-pow` creates `pow-key` and `pow.sqlite` and fails if either
+    file already exists. The Issuer refuses to start if `pow = true` and
+    either file is missing or malformed. With `pow = false`, the puzzle routes
+    return 404 even if the files exist. Without `browser_origin`, the Issuer
+    sends no CORS headers.
 
-    ```ini
-    [Service]
-    ExecStart=
-    ExecStart=/usr/local/bin/freebird-privacy-pass-service serve-issuer /var/lib/freebird-issuer/state ${FREEBIRD_ISSUER_NAME} https://${FREEBIRD_ISSUER_NAME}/private-token/issue 127.0.0.1:8081 https://${FREEBIRD_ORIGIN_NAME}
-    ```
-
-    If you omit the sixth argument, the puzzle routes return 404 and the
-    Issuer sends no CORS headers. With the argument set, startup fails if
-    `pow-key` or `pow.sqlite` is missing or malformed. Startup does not
-    create the files.
-
-3. **Build and install the static page** so that nginx can serve it from
+2. **Build and install the static page** so that nginx can serve it from
    the Origin's web root. Copy only the contents of `dist/`:
 
     ```sh
     cd demo/web
     npm ci --ignore-scripts && npm run build
-    # Set <meta name="freebird-issuer" content="https://issuer.example.org"> in dist/index.html
     install -d -m 0755 /var/www/freebird-demo
     cp -R dist/. /var/www/freebird-demo/
     ```
 
-4. **Allow the Issuer in the Origin's `Content-Security-Policy`** so that
-   the page can contact it. Replace `https://issuer.example.org` with your
-   Issuer origin in
-   [`deploy/nginx/freebird.conf`](https://github.com/flammafex/freebird/blob/main/deploy/nginx/freebird.conf).
-   The template limits `/freebird/pow/` to 10 requests per minute per
-   client address with a burst of 5. It forwards the CORS headers that the
-   Issuer checks. Run `nginx -t`, then reload nginx.
+3. **Render the nginx file again** with
+   `"$bin" render-nginx /etc/freebird/freebird.conf > /etc/nginx/conf.d/freebird.conf`.
+   The rendered file adds the puzzle routes, sets the page's
+   `freebird-issuer` meta tag with `sub_filter`, and allows the Issuer in the
+   page's `Content-Security-Policy`. It limits `/freebird/pow/` to 10
+   requests per minute per client address with a burst of 5 and forwards the
+   CORS headers that the Issuer checks. Run `nginx -t`, reload nginx, and
+   start the Issuer.
+
+Positional `serve-issuer` commands, used in local tests, follow the puzzle
+state instead of the file: the puzzle routes exist exactly when `pow-key` or
+`pow.sqlite` exists. The sixth argument sets only the browser origin.
 
 The page keeps the invitation and token in memory only. It uses no cookies
 or browser storage and sends no requests to third parties.
@@ -102,7 +103,8 @@ Run these tests to check the Issuer and browser flows:
 - Run `python3 scripts/test-pow.py` to check **one invitation per solved
   challenge** against a real Issuer. The test requests and solves a challenge,
   checks that replay returns 403, and verifies CORS for the configured origin
-  only.
+  only. It also checks that browser access without puzzle state leaves the
+  puzzle routes unrouted, and that the puzzle works without browser access.
 - Run `python3 scripts/test-browser-demo.py` to check **issuance and
   redemption in Chrome** through nginx TLS with a real Issuer and Origin.
   The test runs headless, solves a puzzle, and checks for access 200 and

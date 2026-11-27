@@ -6,7 +6,8 @@ Each guide covers a different part of running or testing Freebird:
 
 - The [protocol contract](protocol/privacy-pass-phase1.md) defines the token profile, state rules, and release gates.
 - The [local runner](quick-start.md) exercises the protocol on loopback.
-- The [deployment guide](deployment.md) sets up the experimental services on one host.
+- The [deployment guide](deployment.md) sets up the experimental services on one host with one config file and `setup`.
+- The [evaluation stack](evaluation.md) runs both roles, nginx, and the demo in local containers.
 - The [recovery guide](recovery.md) covers stopped backups and restores that invalidate old credentials.
 - The [browser demo](demo.md) obtains admission through proof-of-work and redeems a token in JavaScript.
 - The [application admission guide](app-admission.md) shows how a server can request one-use codes under a daily cap.

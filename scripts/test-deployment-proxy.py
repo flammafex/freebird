@@ -75,7 +75,8 @@ def main():
                 replace(f"/etc/letsencrypt/live/{host}.example.org/fullchain.pem", str(cert), 1)
                 replace(f"/etc/letsencrypt/live/{host}.example.org/privkey.pem", str(key), 1)
                 replace(f"{host}\\.example\\.org", f"{host}\\.test", 2)
-                replace(f"{host}.example.org", f"{host}.test", 6 if host == "issuer" else 4)
+                # The Issuer name also appears in the CSP and in the demo page's `sub_filter`.
+                replace(f"{host}.example.org", f"{host}.test", 7 if host == "issuer" else 4)
             replace("    listen [::]:80;\n", "", 2)
             replace("    listen [::]:443 ssl;\n", "", 2)
             replace("listen 80;", f"listen 127.0.0.1:{http};", 2)

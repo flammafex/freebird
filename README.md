@@ -13,6 +13,8 @@ The RFC 9474 library is pinned to a compatibility fork that uses stable RustCryp
 [SECURITY.md](SECURITY.md) records the dependency provenance and the limits of the test evidence.
 
 The [deployment guide](docs/deployment.md) covers an experimental single-host setup with nginx terminating TLS for one loopback-only process per role.
+One config file drives both services and the nginx file. The `setup` command asks seven questions, writes that file, and initializes both roles, including the Origin's copy of the Issuer's public key.
+The [evaluation stack](docs/evaluation.md) runs the Issuer, Origin, nginx, and browser demo in local containers with one command. It is not a supported deployment.
 SQLite state is exclusive and crash-durable. The setup has no automatic failover. Restoring a backup requires invalidating old invitations or challenge contexts.
 
 Offline key staging, public-key export, activation, and retirement support one local instance per role. To rotate keys, install the Origin key first and specify the candidate key ID when scheduling the Issuer.
@@ -26,10 +28,11 @@ Run `provision-live` to provision invitations while the Issuer runs. [Applicatio
 
 The [integration guide](docs/integration.md) explains how to protect any application route through nginx, optionally bind tokens to one resource, and use the unpublished browser and server packages.
 The optional [browser demo](docs/demo.md) lets anyone solve an ALTCHA proof-of-work puzzle for one admission, then obtain and redeem a token in JavaScript.
+Browser access and the puzzle are separate settings, so a browser page can use invitations or app-admission codes without exposing a public puzzle.
 Proof-of-work raises the cost of collecting admissions but does not establish that a solver is a unique person.
 
 Freebird does not support batching, renewal, a non-consuming token-check endpoint, or a token expiration extension.
-It does not provide a general-purpose browser client, Docker image, Kubernetes manifest, or production authorization deployment.
+It does not provide a general-purpose browser client, published binaries or packages, a published container image, a Kubernetes manifest, or a production authorization deployment.
 The [roadmap](docs/roadmap.md) lists planned work, including batched issuance after publication of its RFC.
 
 ## Three crates separate parsing, signing, and serving
@@ -53,7 +56,7 @@ python3 scripts/ci-static-checks.py
 ```
 
 The [protocol contract](docs/protocol/privacy-pass-phase1.md) defines the implementation profile, and the [RFC fixture provenance](common/test-fixtures/privacy-pass/README.md) identifies the source of its test vectors.
-The [local runner guide](docs/quick-start.md) exercises the protocol over loopback.
+The [local runner guide](docs/quick-start.md) exercises the protocol over loopback, starting with `setup` and a config file.
 
 ## Either the MIT or Apache-2.0 license applies
 

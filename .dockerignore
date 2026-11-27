@@ -1,0 +1,30 @@
+# Build-context allowlist: exclude everything, then add back only what the image build reads.
+# Keep this list short. The root `.env` holds secrets and must never enter the context.
+*
+
+# Rust workspace (Cargo.lock pins the git dependency revision)
+!Cargo.toml
+!Cargo.lock
+!common
+!crypto
+!privacy_pass_service
+# The service embeds deploy/nginx/freebird.conf with include_str!.
+!deploy/nginx
+# Eval-stack config and init script copied into the runtime image.
+!deploy/container/freebird.conf
+!deploy/container/init.sh
+
+# Browser demo: its build reads only these inputs plus the shared client package.
+!packages/freebird-client
+!demo/web/package.json
+!demo/web/package-lock.json
+!demo/web/build.mjs
+!demo/web/public
+!demo/web/src
+
+# Never send build output, dependency trees, or env files, even inside allowed paths.
+**/node_modules
+**/target
+demo/web/dist
+**/.env
+**/.env.*

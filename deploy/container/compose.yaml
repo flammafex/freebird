@@ -1,0 +1,83 @@
+# Freebird EVALUATION stack. Local testing only; not a supported deployment.
+# Usage (from the repository root):
+#   docker compose -f deploy/container/compose.yaml up --build -d
+#   docker compose -f deploy/container/compose.yaml down        # keeps the state volumes
+#   docker compose -f deploy/container/compose.yaml down -v     # deletes state and TLS; start over
+name: freebird-eval
+
+# Share one image. Only `init` builds it; the other services reuse the local tag.
+x-image: &image freebird-eval:local
+
+services:
+  # One-shot setup: makes the eval TLS files and initializes the Issuer and Origin state once.
+  init:
+    image: *image
+    build:
+      context: ../..
+      dockerfile: deploy/container/Dockerfile
+    command: ["/usr/local/bin/freebird-init"]
+    volumes:
+      - issuer-state:/var/lib/freebird-issuer
+      - origin-state:/var/lib/freebird-origin
+      - tls:/etc/letsencrypt
+    restart: "no"
+
+  # nginx terminates TLS and is the only service that publishes a port. It owns the network namespace
+  # that the Issuer and Origin share, so they can bind to 127.0.0.1 as the binary requires.
+  proxy:
+    image: *image
+    pull_policy: never
+    depends_on:
+      init:
+        condition: service_completed_successfully
+    # Render the nginx site from the config, check it, then run nginx in the foreground.
+    command:
+      - sh
+      - -ec
+      - |
+        freebird-privacy-pass-service render-nginx /etc/freebird/freebird.conf > /etc/nginx/conf.d/freebird.conf
+        nginx -t
+        exec nginx -g 'daemon off;'
+    ports:
+      - "127.0.0.1:8443:8443"
+    volumes:
+      - tls:/etc/letsencrypt:ro
+
+  # The Issuer. It shares the proxy's network namespace and mounts only its own state.
+  issuer:
+    image: *image
+    pull_policy: never
+    user: freebird-issuer
+    network_mode: "service:proxy"
+    depends_on:
+      init:
+        condition: service_completed_successfully
+      proxy:
+        condition: service_started
+    security_opt:
+      - no-new-privileges:true
+    command: ["freebird-privacy-pass-service", "serve-issuer", "--config", "/etc/freebird/freebird.conf"]
+    volumes:
+      - issuer-state:/var/lib/freebird-issuer
+
+  # The Origin. It shares the proxy's network namespace and never mounts the Issuer's state.
+  origin:
+    image: *image
+    pull_policy: never
+    user: freebird-origin
+    network_mode: "service:proxy"
+    depends_on:
+      init:
+        condition: service_completed_successfully
+      proxy:
+        condition: service_started
+    security_opt:
+      - no-new-privileges:true
+    command: ["freebird-privacy-pass-service", "serve-origin", "--config", "/etc/freebird/freebird.conf"]
+    volumes:
+      - origin-state:/var/lib/freebird-origin
+
+volumes:
+  issuer-state:
+  origin-state:
+  tls:

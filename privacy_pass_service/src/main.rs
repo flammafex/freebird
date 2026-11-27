@@ -4,15 +4,18 @@ use freebird_crypto::privacy_pass::PublicKey;
 use freebird_privacy_pass_service::{
     admission::AdmissionStore,
     app_admission::{self, AppAdmission, AppClients},
+    browser::BrowserOrigin,
+    config::{self, Config, Settings},
     control::{self, ControlListener},
     issuer::{self, Issuer},
     key_store::{KeyState, KeyStore},
     origin::{self, Origin, OriginKeyState},
-    pow::{self, BrowserOrigin, Pow},
+    pow::{self, Pow},
 };
 use std::{
+    ffi::CString,
     fs::{self, DirBuilder, File, OpenOptions},
-    io::{self, Write},
+    io::{self, BufRead, Write},
     net::SocketAddr,
     os::unix::fs::{DirBuilderExt, OpenOptionsExt},
     path::Path,
@@ -46,8 +49,21 @@ Usage:
   freebird-privacy-pass-service recover-origin-context <origin-state-dir>
   freebird-privacy-pass-service retire-origin-key <origin-state-dir> <key-id-hex>
   freebird-privacy-pass-service serve-origin <origin-state-dir> <issuer-name> <origin-name> <loopback-bind>
+  freebird-privacy-pass-service setup <config-file>
+  freebird-privacy-pass-service render-nginx <config-file>
+  freebird-privacy-pass-service serve-issuer --config <config-file>
+  freebird-privacy-pass-service serve-origin --config <config-file>
+setup asks seven questions and writes <config-file> if it is absent, then
+initializes BOTH roles from it (Origin from the Issuer's genesis public key)
+and, as root, gives each state directory to its service user. It refuses if
+either state directory exists. render-nginx prints the nginx file for the
+config. With --config, `pow` and `app_admission` in the file decide which
+admission routes exist, and an enabled one refuses to start without its state.
 Listeners are loopback HTTP ONLY, not production TLS. The HTTPS request URL
 describes an external endpoint; this runner does not provide TLS.
+The browser origin enables CORS for one page and never enables the puzzle.
+In the positional serve-issuer form, the puzzle is OFF unless init-issuer-pow
+created its state.
 Offline key maintenance refuses while a process serves the same state: stop the
 issuer or origin first. Activation is whole-hour Unix seconds in the future;
 rotation order is ORIGIN FIRST (install-origin-key), then activate-issuer-key.
@@ -343,6 +359,491 @@ async fn serve(router: axum::Router, bind: SocketAddr) -> Result<()> {
         .map_err(|_| "HTTP server failed")
 }
 
+/// Keeps a configuration error's text for the exit message. The file holds no secrets, and the
+/// process exits right after printing, so leaking the string is harmless.
+fn leak(error: anyhow::Error) -> &'static str {
+    Box::leak(format!("invalid configuration: {error:#}").into_boxed_str())
+}
+
+fn load_config(path: &str) -> Result<Config> {
+    Config::load(Path::new(path)).map_err(leak)
+}
+
+/// Describes one Issuer start. `pow` and `app` are `None` for the positional form, where each
+/// admission method follows its state, and `Some` for `--config`, where the file decides.
+struct IssuerRun<'a> {
+    dir: &'a Path,
+    name: &'a str,
+    request_url: &'a str,
+    bind: SocketAddr,
+    browser: Option<BrowserOrigin>,
+    pow: Option<bool>,
+    app: Option<bool>,
+}
+
+const POW_STATE: &str =
+    "cannot open PoW state (missing, invalid, or already owned); initialize explicitly";
+
+async fn serve_issuer(run: IssuerRun<'_>) -> Result<()> {
+    let uri: axum::http::Uri = run
+        .request_url
+        .parse()
+        .map_err(|_| "invalid HTTPS request URL")?;
+    if uri.scheme_str() != Some("https") {
+        return Err("issuer request URL must use HTTPS (listener itself is local HTTP only)");
+    }
+    let now = unix_now()?;
+    let dir = run.dir;
+    let store = Arc::new(admission(dir)?);
+    let issuer = Issuer::open(
+        dir.join("issuer-keys.sqlite"),
+        store.clone(),
+        run.name,
+        run.request_url,
+        now,
+    )
+    .map_err(|error| {
+        surface(
+            &error,
+            "cannot open issuer (invalid configuration, key, or state; or no active key)",
+        )
+    })?;
+    let issuer = Arc::new(issuer);
+    let clients = match run.app {
+        None => app_clients(dir)?,
+        Some(false) => None,
+        Some(true) => {
+            if !app_admission::enabled(dir).map_err(|_| APP_STATE)? {
+                return Err("config enables app_admission but its state is missing; run init-issuer-app-admission");
+            }
+            app_clients(dir)?
+        }
+    };
+    let app = clients
+        .clone()
+        .map(|clients| Arc::new(AppAdmission::new(clients, store.clone())));
+    let pow_on = match run.pow {
+        Some(enabled) => enabled,
+        None => pow::enabled(dir).map_err(|_| POW_STATE)?,
+    };
+    let pow = if pow_on {
+        Some(Arc::new(
+            Pow::open(dir, store.clone()).map_err(|_| POW_STATE)?,
+        ))
+    } else {
+        None
+    };
+    // Browser access and the puzzle are independent; either can be on without the other.
+    let router = issuer::router_with(issuer, pow, run.browser);
+    // Merge the application route after browser CORS so that server-to-server replies have no CORS headers.
+    let router = issuer::with_app_admission(router, app);
+    let control = ControlListener::bind(dir).map_err(|_| "cannot bind issuer control socket")?;
+    tokio::select! {
+        result = serve(router, run.bind) => result,
+        result = control.serve(store, clients) =>
+            result.map_err(|_| "issuer control server failed"),
+    }
+}
+
+async fn serve_origin(
+    dir: &Path,
+    issuer_name: &str,
+    origin_name: &str,
+    bind: SocketAddr,
+) -> Result<()> {
+    let db = dir.join("origin.sqlite");
+    let now = unix_now()?;
+    // Check the clock and the advertising key before startup so that requests do not
+    // fail with HTTP 503. `Origin::open` does not take a clock value.
+    let status = Origin::status(&db, now).map_err(|error| {
+        surface(
+            &error,
+            "cannot open origin (invalid configuration/state or already owned)",
+        )
+    })?;
+    if now < status.high_water {
+        return Err("clock is behind the origin high-water mark");
+    }
+    if !status
+        .keys
+        .iter()
+        .any(|key| key.state == OriginKeyState::Advertising)
+    {
+        return Err("no advertising origin key at this time (see origin-key-status)");
+    }
+    let origin =
+        Origin::open(db, dir.join("context"), issuer_name, origin_name).map_err(|error| {
+            surface(
+                &error,
+                "cannot open origin (invalid configuration/state or already owned)",
+            )
+        })?;
+    serve(origin::router(Arc::new(origin)), bind).await
+}
+
+/// Asks one question on stderr and reads one line from `input`. An empty line takes the default.
+/// Invalid answers are explained and asked again. End of input stops setup before anything is written.
+fn ask(
+    input: &mut impl BufRead,
+    question: &str,
+    default: Option<&str>,
+    check: impl Fn(&str) -> std::result::Result<String, String>,
+) -> Result<String> {
+    loop {
+        match default {
+            Some(value) if !value.is_empty() => eprint!("{question} [{value}]: "),
+            _ => eprint!("{question}: "),
+        }
+        let mut line = String::new();
+        let read = input
+            .read_line(&mut line)
+            .map_err(|_| "cannot read setup answer")?;
+        if read == 0 {
+            eprintln!();
+            return Err("setup stopped before all answers were given; nothing was written");
+        }
+        let answer = line.trim();
+        let answer = match (answer, default) {
+            ("", Some(value)) => value,
+            (answer, _) => answer,
+        };
+        match check(answer) {
+            Ok(value) => return Ok(value),
+            Err(reason) => eprintln!("  {reason}"),
+        }
+    }
+}
+
+fn yes_no(answer: &str) -> std::result::Result<String, String> {
+    match answer.to_ascii_lowercase().as_str() {
+        "y" | "yes" => Ok("true".into()),
+        "n" | "no" => Ok("false".into()),
+        _ => Err("answer y or n".into()),
+    }
+}
+
+/// Collects the answers for a new configuration and validates the whole file before returning it.
+fn guided(path: &Path, input: &mut impl BufRead) -> Result<String> {
+    eprintln!(
+        "No configuration at {}. Answer seven questions to create it.\nPress Enter to accept a [default]. You can edit the file later.",
+        path.display()
+    );
+    let name = |answer: &str| {
+        config::PublicName::parse(answer)
+            .map(|_| answer.to_owned())
+            .map_err(|_| {
+                "use a lowercase DNS name such as issuer.example.org, optionally with :port".into()
+            })
+    };
+    let issuer_name = ask(
+        input,
+        "1/7 Issuer public name (for example issuer.example.org)",
+        None,
+        name,
+    )?;
+    let origin_name = ask(
+        input,
+        "2/7 Origin public name (for example origin.example.org)",
+        None,
+        |answer: &str| {
+            let value = name(answer)?;
+            let host = |n: &str| n.split(':').next().unwrap_or_default().to_owned();
+            if host(&value) == host(&issuer_name) {
+                return Err("the Origin needs a different host from the Issuer".into());
+            }
+            Ok(value)
+        },
+    )?;
+    eprintln!(
+        "  A browser origin lets one web page call the Issuer, for example the demo at https://{origin_name}.\n  It enables CORS only. Leave it empty if no browser page needs tokens."
+    );
+    let browser_origin = ask(
+        input,
+        "3/7 Browser origin (https://host[:port], empty for none)",
+        Some(""),
+        |answer: &str| {
+            if answer.is_empty() {
+                return Ok(String::new());
+            }
+            BrowserOrigin::parse(answer)
+                .map(|_| answer.to_owned())
+                .map_err(|_| "use https://host[:port] with no path, or leave it empty".into())
+        },
+    )?;
+    let pow = ask(
+        input,
+        "4/7 Offer the public proof-of-work puzzle to anyone? (y/n)",
+        Some("n"),
+        yes_no,
+    )? == "true";
+    let app_admission = ask(
+        input,
+        "5/7 Let application servers request admission codes (app admission)? (y/n)",
+        Some("n"),
+        yes_no,
+    )? == "true";
+    let directory = |answer: &str| {
+        if answer.is_empty() || answer.contains(['"', '\\']) || !answer.is_ascii() {
+            return Err("use a printable ASCII path without quotes or backslashes".into());
+        }
+        Ok(answer.to_owned())
+    };
+    let issuer_state = ask(
+        input,
+        "6/7 Issuer state directory",
+        Some(config::DEFAULT_ISSUER_STATE),
+        directory,
+    )?;
+    let origin_state = ask(
+        input,
+        "7/7 Origin state directory",
+        Some(config::DEFAULT_ORIGIN_STATE),
+        directory,
+    )?;
+    let mut settings = Settings::new(&issuer_name, &origin_name);
+    settings.browser_origin = browser_origin;
+    settings.pow = pow;
+    settings.app_admission = app_admission;
+    settings.issuer_state = issuer_state;
+    settings.origin_state = origin_state;
+    let text = settings.file_text();
+    let base = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    Config::parse(&text, base).map_err(leak)?;
+    Ok(text)
+}
+
+/// Writes a new configuration file readable by both service users. It never overwrites a file.
+fn write_config(path: &Path, text: &str) -> Result<()> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    if !parent.exists() {
+        DirBuilder::new()
+            .mode(0o755)
+            .create(parent)
+            .map_err(|_| "cannot create the configuration directory (its parent must exist)")?;
+    }
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o644)
+        .open(path)
+        .map_err(|_| "cannot create configuration file (it must not exist)")?;
+    file.write_all(text.as_bytes())
+        .and_then(|()| file.sync_all())
+        .map_err(|_| "configuration write failed; inspect the partial file before retrying")?;
+    File::open(parent)
+        .and_then(|dir| dir.sync_all())
+        .map_err(|_| "cannot persist the configuration directory")
+}
+
+fn running_as_root() -> bool {
+    // SAFETY: `geteuid` has no preconditions and cannot fail.
+    unsafe { libc::geteuid() == 0 }
+}
+
+/// Looks up a service account. Role users must exist, must not be root, and must differ.
+fn service_user(name: &str) -> Result<(u32, u32)> {
+    const MISSING: &str = "service user not found; create freebird-issuer and freebird-origin first (deployment guide)";
+    let name = CString::new(name).map_err(|_| MISSING)?;
+    // SAFETY: `getpwnam_r` writes only into `entry`, `buffer`, and `result`, which outlive the call.
+    let mut entry: libc::passwd = unsafe { std::mem::zeroed() };
+    let mut buffer = vec![0 as libc::c_char; 16 * 1024];
+    let mut result: *mut libc::passwd = std::ptr::null_mut();
+    let status = unsafe {
+        libc::getpwnam_r(
+            name.as_ptr(),
+            &mut entry,
+            buffer.as_mut_ptr(),
+            buffer.len(),
+            &mut result,
+        )
+    };
+    if status != 0 || result.is_null() {
+        return Err(MISSING);
+    }
+    if entry.pw_uid == 0 {
+        return Err("service users must not be root");
+    }
+    Ok((entry.pw_uid, entry.pw_gid))
+}
+
+/// Gives a freshly created state tree to its service user. Setup created every entry, so a
+/// symbolic link or special file means something else changed the tree, and setup refuses.
+fn chown_tree(path: &Path, owner: (u32, u32)) -> io::Result<()> {
+    let metadata = fs::symlink_metadata(path)?;
+    let kind = metadata.file_type();
+    if kind.is_dir() {
+        for entry in fs::read_dir(path)? {
+            chown_tree(&entry?.path(), owner)?;
+        }
+    } else if !kind.is_file() {
+        return Err(io::Error::other("unexpected file type in new state"));
+    }
+    std::os::unix::fs::lchown(path, Some(owner.0), Some(owner.1))
+}
+
+/// Creates a missing parent of a state directory with mode `0700` and, as root, gives it to the
+/// role user. Only the immediate parent is created so that no root-owned directory blocks the role.
+fn state_parent(dir: &Path, owner: Option<(u32, u32)>) -> Result<()> {
+    let parent = dir
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    match fs::symlink_metadata(parent) {
+        Ok(metadata) if metadata.is_dir() => return Ok(()),
+        Ok(_) => return Err("a state directory's parent is not a directory"),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(_) => return Err("cannot inspect a state directory's parent"),
+    }
+    DirBuilder::new()
+        .mode(0o700)
+        .create(parent)
+        .map_err(|_| "cannot create a state directory's parent (its own parent must exist)")?;
+    if let Some((uid, gid)) = owner {
+        std::os::unix::fs::lchown(parent, Some(uid), Some(gid))
+            .map_err(|_| "cannot give a state directory's parent to its service user")?;
+    }
+    Ok(())
+}
+
+/// Creates the configuration if needed, then initializes both roles on this host.
+fn setup(path: &Path) -> Result<()> {
+    let created = match fs::symlink_metadata(path) {
+        Ok(_) => false,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            let text = guided(path, &mut io::stdin().lock())?;
+            write_config(path, &text)?;
+            true
+        }
+        Err(_) => return Err("cannot inspect the configuration path"),
+    };
+    let config = Config::load(path).map_err(leak)?;
+    // Check everything before creating any state so that a refusal leaves nothing behind.
+    for dir in [&config.issuer_state, &config.origin_state] {
+        match fs::symlink_metadata(dir) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            _ => {
+                return Err(
+                    "setup refused: a state directory already exists (setup initializes fresh state only; nothing changed)",
+                )
+            }
+        }
+    }
+    let owners = if running_as_root() {
+        let issuer = service_user(&config.issuer_user)?;
+        let origin = service_user(&config.origin_user)?;
+        if issuer.0 == origin.0 {
+            return Err("the Issuer and Origin service users must have different UIDs");
+        }
+        Some((issuer, origin))
+    } else {
+        None
+    };
+    state_parent(&config.issuer_state, owners.map(|o| o.0))?;
+    state_parent(&config.origin_state, owners.map(|o| o.1))?;
+
+    let issuer = config.issuer_state.as_path();
+    fresh_directory(issuer)?;
+    AdmissionStore::initialize(issuer.join("admission.sqlite"), issuer.join("generation"))
+        .map_err(|_| "issuer initialization failed; partial state retained")?;
+    Issuer::initialize_key(issuer.join("issuer-keys.sqlite"))
+        .map_err(|_| "signing key initialization failed; partial state retained")?;
+    if config.pow {
+        pow::initialize(issuer).map_err(|_| "PoW initialization failed; partial state retained")?;
+    }
+    if config.app_admission {
+        app_admission::initialize(issuer)
+            .map_err(|_| "app admission initialization failed; partial state retained")?;
+    }
+    // Read the genesis public key in process, so no key file is exported or copied by hand.
+    let (key_id, spki) = {
+        let store = keys(issuer)?;
+        let manifest = store
+            .manifest(unix_now()?)
+            .map_err(|_| "cannot read the new issuer key; partial state retained")?;
+        let key_id = manifest
+            .keys
+            .iter()
+            .find(|key| key.state == KeyState::Active)
+            .map(|key| key.key_id)
+            .ok_or("new issuer has no active key; partial state retained")?;
+        let spki = store
+            .spki(key_id)
+            .map_err(|_| "cannot read the new public key; partial state retained")?;
+        (key_id, spki)
+    };
+
+    let origin = config.origin_state.as_path();
+    fresh_directory(origin)?;
+    Origin::initialize(
+        origin.join("origin.sqlite"),
+        origin.join("context"),
+        &spki,
+        key_id,
+    )
+    .map_err(|error| {
+        surface(
+            &error,
+            "origin initialization failed; partial state retained",
+        )
+    })?;
+    // Pin both names now so that a later change to the file is refused at startup.
+    drop(
+        Origin::open(
+            origin.join("origin.sqlite"),
+            origin.join("context"),
+            &config.issuer_name,
+            &config.origin_name,
+        )
+        .map_err(|_| "cannot pin the Origin's names; partial state retained")?,
+    );
+    if let Some((issuer_owner, origin_owner)) = owners {
+        chown_tree(issuer, issuer_owner)
+            .map_err(|_| "cannot give Issuer state to its service user; partial state retained")?;
+        chown_tree(origin, origin_owner)
+            .map_err(|_| "cannot give Origin state to its service user; partial state retained")?;
+    }
+
+    let on = |enabled: bool| if enabled { "on" } else { "off" };
+    let browser = config
+        .browser_origin
+        .as_ref()
+        .map_or("none", BrowserOrigin::as_str);
+    let mut summary = String::new();
+    if created {
+        summary.push_str(&format!("Wrote configuration: {}\n", path.display()));
+    }
+    summary.push_str(&format!(
+        "Initialized Issuer state: {}\n\
+         Initialized Origin state: {}\n\
+         Genesis key ID: {}\n\
+         Puzzle: {}; app admission: {}; browser origin: {}\n\
+         Next steps:\n\
+         \x20 1. Write the nginx file: freebird-privacy-pass-service render-nginx {} > /etc/nginx/conf.d/freebird.conf\n\
+         \x20 2. Obtain TLS certificates for both names, then run nginx -t.\n\
+         \x20 3. Record the key ID in the external key catalog and take a cold backup (docs/recovery.md).\n\
+         \x20 4. Create /etc/freebird/serving-enabled, then start freebird-issuer and freebird-origin.\n\
+         \x20 5. Create invitations with provision-live as the Issuer's service user.\n",
+        issuer.display(),
+        origin.display(),
+        public_id(&key_id),
+        on(config.pow),
+        on(config.app_admission),
+        browser,
+        path.display(),
+    ));
+    let mut stdout = io::stdout().lock();
+    stdout
+        .write_all(summary.as_bytes())
+        .and_then(|()| stdout.flush())
+        .map_err(|_| "setup completed, but its summary could not be printed")
+}
+
 async fn run(args: &[String]) -> Result<()> {
     match args {
         [command, dir] if command == "init-issuer" => {
@@ -543,11 +1044,43 @@ async fn run(args: &[String]) -> Result<()> {
                 .rotate_generation_for_restore()
                 .map_err(|_| "admission recovery refused; keep both services stopped")
         }
+        [command, flag, path] if command == "serve-issuer" && flag == "--config" => {
+            let config = load_config(path)?;
+            serve_issuer(IssuerRun {
+                dir: &config.issuer_state,
+                name: &config.issuer_name,
+                request_url: &config.request_url(),
+                bind: config.issuer_listen,
+                browser: config.browser_origin.clone(),
+                pow: Some(config.pow),
+                app: Some(config.app_admission),
+            })
+            .await
+        }
+        [command, flag, path] if command == "serve-origin" && flag == "--config" => {
+            let config = load_config(path)?;
+            serve_origin(
+                &config.origin_state,
+                &config.issuer_name,
+                &config.origin_name,
+                config.origin_listen,
+            )
+            .await
+        }
+        [command, path] if command == "render-nginx" => {
+            let config = load_config(path)?;
+            let text = config::render_nginx(&config, path).map_err(leak)?;
+            let mut stdout = io::stdout().lock();
+            stdout
+                .write_all(text.as_bytes())
+                .and_then(|()| stdout.flush())
+                .map_err(|_| "nginx output failed")
+        }
+        [command, path] if command == "setup" => setup(Path::new(path)),
         [command, dir, name, request_url, bind] | [command, dir, name, request_url, bind, _]
             if command == "serve-issuer" =>
         {
-            let bind = loopback_bind(bind)?;
-            let browser_origin = args
+            let browser = args
                 .get(5)
                 .map(|origin| {
                     BrowserOrigin::parse(origin).map_err(|_| {
@@ -555,85 +1088,25 @@ async fn run(args: &[String]) -> Result<()> {
                     })
                 })
                 .transpose()?;
-            let uri: axum::http::Uri = request_url
-                .parse()
-                .map_err(|_| "invalid HTTPS request URL")?;
-            if uri.scheme_str() != Some("https") {
-                return Err(
-                    "issuer request URL must use HTTPS (listener itself is local HTTP only)",
-                );
-            }
-            let now = unix_now()?;
-            let dir = Path::new(dir);
-            let store = Arc::new(admission(dir)?);
-            let issuer = Issuer::open(
-                dir.join("issuer-keys.sqlite"),
-                store.clone(),
-                name.clone(),
-                request_url.clone(),
-                now,
-            )
-            .map_err(|error| {
-                surface(
-                    &error,
-                    "cannot open issuer (invalid configuration, key, or state; or no active key)",
-                )
-            })?;
-            let issuer = Arc::new(issuer);
-            let clients = app_clients(dir)?;
-            let app = clients
-                .clone()
-                .map(|clients| Arc::new(AppAdmission::new(clients, store.clone())));
-            let router = match browser_origin {
-                Some(origin) => {
-                    let pow = Pow::open(dir, store.clone())
-                        .map_err(|_| "cannot open PoW state (missing, invalid, or already owned); initialize explicitly")?;
-                    issuer::router_with_pow(issuer, Arc::new(pow), origin)
-                }
-                None => issuer::router(issuer),
-            };
-            // Merge the application route after browser CORS so that server-to-server replies have no CORS headers.
-            let router = issuer::with_app_admission(router, app);
-            let control =
-                ControlListener::bind(dir).map_err(|_| "cannot bind issuer control socket")?;
-            tokio::select! {
-                result = serve(router, bind) => result,
-                result = control.serve(store, clients) =>
-                    result.map_err(|_| "issuer control server failed"),
-            }
+            serve_issuer(IssuerRun {
+                dir: Path::new(dir),
+                name,
+                request_url,
+                bind: loopback_bind(bind)?,
+                browser,
+                pow: None,
+                app: None,
+            })
+            .await
         }
         [command, dir, issuer_name, origin_name, bind] if command == "serve-origin" => {
-            let bind = loopback_bind(bind)?;
-            let dir = Path::new(dir);
-            let db = dir.join("origin.sqlite");
-            let now = unix_now()?;
-            // Check the clock and the advertising key before startup so that requests do not
-            // fail with HTTP 503. `Origin::open` does not take a clock value.
-            let status = Origin::status(&db, now).map_err(|error| {
-                surface(
-                    &error,
-                    "cannot open origin (invalid configuration/state or already owned)",
-                )
-            })?;
-            if now < status.high_water {
-                return Err("clock is behind the origin high-water mark");
-            }
-            if !status
-                .keys
-                .iter()
-                .any(|key| key.state == OriginKeyState::Advertising)
-            {
-                return Err("no advertising origin key at this time (see origin-key-status)");
-            }
-            let origin = Origin::open(db, dir.join("context"), issuer_name, origin_name).map_err(
-                |error| {
-                    surface(
-                        &error,
-                        "cannot open origin (invalid configuration/state or already owned)",
-                    )
-                },
-            )?;
-            serve(origin::router(Arc::new(origin)), bind).await
+            serve_origin(
+                Path::new(dir),
+                issuer_name,
+                origin_name,
+                loopback_bind(bind)?,
+            )
+            .await
         }
         _ => Err("invalid arguments"),
     }

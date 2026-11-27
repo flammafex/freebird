@@ -6,6 +6,35 @@ activation for rotation, and retirement. The binary does not provide TLS,
 automatic failover, multi-instance operation, or backup restoration. The
 experimental [single-host deployment](deployment.md) uses nginx for TLS.
 
+## Create both roles from one config file.
+
+Run `setup` to answer seven questions, write a config file, and initialize
+both roles in one step. Relative state paths resolve against the config
+file's directory:
+
+```sh
+cargo build --locked -p freebird-privacy-pass-service
+bin="$PWD/target/debug/freebird-privacy-pass-service"
+umask 077
+trial="$(mktemp -d)"
+# Answers: Issuer name, Origin name, no browser origin, no puzzle,
+# no app admission, and two relative state directories.
+printf 'issuer.example\norigin.example\n\nn\nn\nissuer\norigin\n' |
+  "$bin" setup "$trial/freebird.conf"
+"$bin" provision "$trial/issuer" > "$trial/invitation"
+"$bin" serve-issuer --config "$trial/freebird.conf" &
+"$bin" serve-origin --config "$trial/freebird.conf" &
+cargo run --locked -p freebird-privacy-pass-service --example loopback_client -- \
+  http://127.0.0.1:8081 http://127.0.0.1:8082 < "$trial/invitation"
+kill %1 %2
+```
+
+Check for `issuance: 200; redemption: 200; replay: 401; invitation retry: 403`.
+Run `setup` without piped input to answer the questions interactively. The
+rest of this guide runs each step separately.
+
+## Run each initialization step separately.
+
 Build the runner, create Issuer state, and provision the first invitation:
 
 ```sh

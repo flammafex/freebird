@@ -41,6 +41,11 @@ The [integration kit](integration.md) lets an application protect routes and req
 
 The browser and server packages are in this repository. They are not published while release publishing is blocked.
 
+## Publishing follows independent review
+
+Freebird builds only from source until the independent review passes. After the review, the plan is to publish release binaries with checksums, a container image, and the browser and server packages.
+The release workflow and CI checks block every form of publishing until then. The evaluation stack in `deploy/container/` builds its image locally and is not a release artifact.
+
 ## Application demand would justify other admission models
 
 Freebird does not plan to implement these models unless an application needs them:

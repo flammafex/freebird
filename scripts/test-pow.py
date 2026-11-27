@@ -66,16 +66,84 @@ def main():
     with tempfile.TemporaryDirectory(prefix="freebird-pow-") as directory:
         tmp = Path(directory)
         tmp.chmod(0o700)
-        diagnostic = tmp / "issuer.diagnostic"
+        logs = []
+        paths = ("/freebird/pow/challenge", "/freebird/pow/admission",
+                 "/.well-known/private-token-issuer-directory", "/private-token/issue")
         try:
-            phase = "initialization"
             issuer = tmp / "issuer"
+
+            def arguments_for(number):
+                return ["serve-issuer", issuer, "issuer.test",
+                        "https://issuer.test/private-token/issue", f"127.0.0.1:{number}"]
+
+            def start(arguments, name):
+                nonlocal child
+                log = tmp / name
+                logs.append(log)
+                with log.open("xb") as stream:
+                    log.chmod(0o600)
+                    child = subprocess.Popen([str(binary), *map(str, arguments)],
+                                             cwd=root, stdout=stream, stderr=stream)
+
+            def stop():
+                # Keep the finished child object so that later checks report a clean status.
+                if child is not None and child.poll() is None:
+                    child.terminate()
+                if child is not None:
+                    try:
+                        child.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        child.kill()
+                        child.wait(timeout=5)
+
+            def wait_ready(number):
+                for _ in range(200):
+                    require(child.poll() is None, "issuer exited")
+                    try:
+                        with socket.create_connection(("127.0.0.1", number), timeout=.1):
+                            return
+                    except OSError:
+                        time.sleep(.05)
+                raise RuntimeError("issuer readiness timeout")
+
+            def preflights(number, targets):
+                for path in targets:
+                    for origin in (allowed, "https://other.example"):
+                        status, headers, _ = request(number, "OPTIONS", path, origin=origin, headers={
+                            "Access-Control-Request-Method": "POST",
+                            "Access-Control-Request-Headers": "Content-Type, Freebird-Admission",
+                        })
+                        require(status == 204, "preflight status")
+                        require(headers.get("vary") == "Origin", "preflight Vary")
+                        require("access-control-allow-credentials" not in headers, "credentials forbidden")
+                        if origin == allowed:
+                            require(headers.get("access-control-allow-origin") == allowed, "preflight origin")
+                            require(headers.get("access-control-allow-methods") == "GET, POST", "preflight methods")
+                            require(headers.get("access-control-allow-headers") ==
+                                    "Content-Type, Freebird-Admission", "preflight headers")
+                            require(headers.get("access-control-max-age") == "600", "preflight max-age")
+                        else:
+                            require("access-control-allow-origin" not in headers, "other origin allowed")
+
+            phase = "initialization"
             cli("init-issuer", issuer)
+            phase = "browser origin without puzzle state"
             number = port()
-            arguments = ["serve-issuer", issuer, "issuer.test",
-                         "https://issuer.test/private-token/issue", f"127.0.0.1:{number}"]
-            # Missing proof-of-work state must block startup until explicit initialization.
-            cli(*arguments, allowed, succeeds=False)
+            start([*arguments_for(number), allowed], "issuer-before-pow.diagnostic")
+            wait_ready(number)
+            # Puzzle routes exist only after `init-issuer-pow`, so they must return 404 without CORS.
+            for method, path in (("GET", paths[0]), ("OPTIONS", paths[0]),
+                                 ("OPTIONS", paths[1]), ("POST", paths[1])):
+                status, headers, _ = request(number, method, path,
+                                             body=b"{}" if method == "POST" else None,
+                                             headers={"Content-Type": "application/json"})
+                require(status == 404, "unprovisioned puzzle route status")
+                require(not any(name.lower().startswith("access-control-") for name in headers),
+                        "unprovisioned puzzle route CORS")
+            preflights(number, (paths[2], paths[3]))
+            require(child.poll() is None, "issuer stopped serving")
+            stop()
+            phase = "initialization"
             cli("init-issuer-pow", issuer)
             cli("init-issuer-pow", issuer, succeeds=False)
             for name in ("pow-key", "pow.sqlite", "pow.sqlite.lock"):
@@ -85,48 +153,20 @@ def main():
             require((issuer / "pow-key").stat().st_size == 32, "invalid PoW key size")
             for origin in ("http://origin.example", allowed + "/", allowed + "?x",
                            "https://user@origin.example", allowed + ":65536"):
-                cli(*arguments, origin, succeeds=False)
-            with diagnostic.open("xb") as stream:
-                diagnostic.chmod(0o600)
-                child = subprocess.Popen([str(binary), *map(str, arguments), allowed],
-                                         cwd=root, stdout=stream, stderr=stream)
+                cli(*arguments_for(number), origin, succeeds=False)
             phase = "readiness"
-            for _ in range(200):
-                require(child.poll() is None, "issuer exited")
-                try:
-                    with socket.create_connection(("127.0.0.1", number), timeout=.1):
-                        break
-                except OSError:
-                    time.sleep(.05)
-            else:
-                raise RuntimeError("issuer readiness timeout")
+            number = port()
+            start([*arguments_for(number), allowed], "issuer.diagnostic")
+            wait_ready(number)
             phase = "CORS"
-            paths = ("/freebird/pow/challenge", "/freebird/pow/admission",
-                     "/.well-known/private-token-issuer-directory", "/private-token/issue")
-            for path in paths:
-                for origin in (allowed, "https://other.example"):
-                    status, headers, _ = request(number, "OPTIONS", path, origin=origin, headers={
-                        "Access-Control-Request-Method": "POST",
-                        "Access-Control-Request-Headers": "Content-Type, Freebird-Admission",
-                    })
-                    require(status == 204, "preflight status")
-                    require(headers.get("vary") == "Origin", "preflight Vary")
-                    require("access-control-allow-credentials" not in headers, "credentials forbidden")
-                    if origin == allowed:
-                        require(headers.get("access-control-allow-origin") == allowed, "preflight origin")
-                        require(headers.get("access-control-allow-methods") == "GET, POST", "preflight methods")
-                        require(headers.get("access-control-allow-headers") ==
-                                "Content-Type, Freebird-Admission", "preflight headers")
-                        require(headers.get("access-control-max-age") == "600", "preflight max-age")
-                    else:
-                        require("access-control-allow-origin" not in headers, "other origin allowed")
+            preflights(number, paths)
             phase = "challenge and solve"
-            start = int(time.time())
+            start_time = int(time.time())
             status, headers, challenge_bytes = request(number, "GET", paths[0])
             require(status == 200 and headers.get("cache-control") == "no-store", "challenge response")
             require(headers.get("access-control-allow-origin") == allowed, "challenge CORS")
             challenge = json.loads(challenge_bytes)
-            require(start + 300 <= challenge["parameters"]["expiresAt"] <= int(time.time()) + 300,
+            require(start_time + 300 <= challenge["parameters"]["expiresAt"] <= int(time.time()) + 300,
                     "challenge expiry")
             require(challenge["parameters"]["algorithm"] == "PBKDF2/SHA-256", "challenge algorithm")
             payload = run(["cargo", "run", "--locked", "-q", "-p",
@@ -166,24 +206,30 @@ def main():
             status, headers, _ = request(number, "GET", paths[2], origin="https://other.example")
             require(status == 200 and "access-control-allow-origin" not in headers, "other origin CORS")
             require(child.poll() is None, "issuer stopped serving")
+            phase = "without browser origin"
+            stop()
+            number = port()
+            start(arguments_for(number), "issuer-no-origin.diagnostic")
+            wait_ready(number)
+            # With puzzle state and no browser origin, the challenge is served without CORS headers.
+            status, headers, _ = request(number, "GET", paths[0], origin=None)
+            require(status == 200, "challenge without browser origin")
+            require(not any(name.lower().startswith("access-control-") for name in headers),
+                    "CORS headers without browser origin")
+            require(child.poll() is None, "issuer stopped serving")
         except (RuntimeError, OSError, ValueError, KeyError, subprocess.SubprocessError):
             raise RuntimeError(f"PoW test failed during {phase}; diagnostics suppressed") from None
         finally:
-            if child is not None:
-                if child.poll() is None:
-                    child.terminate()
-                try:
-                    child.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    child.kill()
-                    child.wait(timeout=5)
+            stop()
             captured = b"".join(diagnostics)
-            if diagnostic.exists():
-                captured += diagnostic.read_bytes()
+            for log in logs:
+                if log.exists():
+                    captured += log.read_bytes()
             require(not any(secret in captured for secret in secrets),
                     "PoW test failed: sensitive diagnostics detected; contents suppressed")
     print("PoW: ALTCHA solved; admission accepted once; replay refused; "
-          "single-origin CORS; diagnostics secret-free.")
+          "single-origin CORS; puzzle routes absent without state; "
+          "no CORS without browser origin; diagnostics secret-free.")
 
 
 if __name__ == "__main__":

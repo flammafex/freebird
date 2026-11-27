@@ -493,8 +493,9 @@ async fn admission(State(app): State<Arc<AppAdmission>>, request: Request) -> Re
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::browser::BrowserOrigin;
     use crate::issuer::{self, Issuer};
-    use crate::pow::{self, BrowserOrigin, Pow};
+    use crate::pow::{self, Pow};
     use axum::{body::Body, http::Method};
     use std::os::unix::fs::symlink;
     use tower::Service;
@@ -918,9 +919,9 @@ mod tests {
         let key = app.clients.add("alpha", 10).unwrap().unwrap();
         let origin = BrowserOrigin::parse("https://origin.example").unwrap();
         // Share the issuer and PoW instances between routers so that each file lock has only one owner.
-        let plain = issuer::router_with_pow(issuer.clone(), pow.clone(), origin.clone());
+        let plain = issuer::router_with(issuer.clone(), Some(pow.clone()), Some(origin.clone()));
         let router = issuer::with_app_admission(
-            issuer::router_with_pow(issuer, pow, origin),
+            issuer::router_with(issuer, Some(pow), Some(origin)),
             Some(app.clone()),
         );
         for origin in ["https://origin.example", "https://other.example"] {

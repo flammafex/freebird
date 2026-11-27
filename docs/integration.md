@@ -121,10 +121,11 @@ request once with that token. If the Origin refuses the retry,
 `fetchWithToken` throws an error with stage `access`. It does not retry
 with the same code or log codes or tokens.
 
-Allow the page's origin in the sixth `serve-issuer` argument so that the
-browser can contact the Issuer. Allow `connect-src` to the Issuer in the
-page's Content Security Policy. The [browser demo](demo.md) uses the same
-package.
+Set `browser_origin` in `/etc/freebird/freebird.conf` to the page's origin
+so that the browser can contact the Issuer. This enables CORS only. The
+puzzle stays off unless `pow = true`, so the page can use app-admission codes
+alone. Allow `connect-src` to the Issuer in the page's Content Security
+Policy. The [browser demo](demo.md) uses the same package.
 
 ## Use the packages from a source checkout.
 

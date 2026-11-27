@@ -2,14 +2,15 @@
 //! does not exceed the highest observed hour. The keys loaded at startup stay in memory until restart.
 use crate::admission::AdmissionStore;
 use crate::app_admission::AppAdmission;
+use crate::browser::{self, BrowserOrigin};
 use crate::key_store::{select_active, KeyStore, SigningKey};
-use crate::pow::{BrowserOrigin, Pow};
+use crate::pow::Pow;
 use anyhow::{bail, ensure, Context, Result};
 use axum::{
     body::{to_bytes, Body},
     extract::{Request, State},
-    http::{header, request::Parts, HeaderValue, Method, StatusCode},
-    middleware::{self, Next},
+    http::{header, request::Parts, StatusCode},
+    middleware,
     response::{IntoResponse, Response},
     routing::{get, post},
     Router,
@@ -225,11 +226,22 @@ pub fn router(issuer: Arc<Issuer>) -> Router {
         .with_state(issuer)
 }
 
-/// Adds the PoW routes and enables browser CORS while keeping the same issuance and admission checks.
-pub fn router_with_pow(issuer: Arc<Issuer>, pow: Arc<Pow>, origin: BrowserOrigin) -> Router {
-    router(issuer)
-        .merge(crate::pow::router(pow))
-        .route_layer(middleware::from_fn_with_state(origin, browser_cors))
+/// Adds the optional puzzle routes and the optional browser CORS layer. The two are independent:
+/// a browser page can use invitations or app admission without the puzzle, and the puzzle can
+/// serve same-origin or non-browser clients without CORS. Issuance and admission checks are unchanged.
+pub fn router_with(
+    issuer: Arc<Issuer>,
+    pow: Option<Arc<Pow>>,
+    browser: Option<BrowserOrigin>,
+) -> Router {
+    let router = match pow {
+        Some(pow) => router(issuer).merge(crate::pow::router(pow)),
+        None => router(issuer),
+    };
+    match browser {
+        Some(origin) => router.route_layer(middleware::from_fn_with_state(origin, browser::cors)),
+        None => router,
+    }
 }
 
 /// Merge the application route after attaching browser CORS so that the server-to-server
@@ -239,41 +251,6 @@ pub fn with_app_admission(router: Router, app: Option<Arc<AppAdmission>>) -> Rou
         Some(app) => router.merge(crate::app_admission::router(app)),
         None => router,
     }
-}
-
-async fn browser_cors(
-    State(origin): State<BrowserOrigin>,
-    request: Request,
-    next: Next,
-) -> Response {
-    let mut origins = request.headers().get_all(header::ORIGIN).iter();
-    let allowed = origins.next() == Some(origin.header()) && origins.next().is_none();
-    let preflight = request.method() == Method::OPTIONS;
-    let mut response = if preflight {
-        StatusCode::NO_CONTENT.into_response()
-    } else {
-        next.run(request).await
-    };
-    let headers = response.headers_mut();
-    headers.append(header::VARY, HeaderValue::from_static("Origin"));
-    if allowed {
-        headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, origin.header().clone());
-        if preflight {
-            headers.insert(
-                header::ACCESS_CONTROL_ALLOW_METHODS,
-                HeaderValue::from_static("GET, POST"),
-            );
-            headers.insert(
-                header::ACCESS_CONTROL_ALLOW_HEADERS,
-                HeaderValue::from_static("Content-Type, Freebird-Admission"),
-            );
-            headers.insert(
-                header::ACCESS_CONTROL_MAX_AGE,
-                HeaderValue::from_static("600"),
-            );
-        }
-    }
-    response
 }
 
 fn unix_now() -> Option<u64> {

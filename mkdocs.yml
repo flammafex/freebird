@@ -8,6 +8,7 @@ nav:
   - Home: index.md
   - Local runner: quick-start.md
   - Single-host deployment: deployment.md
+  - Container evaluation: evaluation.md
   - Backup and recovery: recovery.md
   - Browser demo and PoW: demo.md
   - App-server admission: app-admission.md

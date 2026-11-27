@@ -10,8 +10,8 @@ StartLimitBurst=3
 Type=exec
 User=freebird-issuer
 Group=freebird-issuer
-EnvironmentFile=/etc/freebird/freebird.env
-ExecStart=/usr/local/bin/freebird-privacy-pass-service serve-issuer /var/lib/freebird-issuer/state ${FREEBIRD_ISSUER_NAME} https://${FREEBIRD_ISSUER_NAME}/private-token/issue 127.0.0.1:8081
+# Names, state directory, listener, and admission switches come from the one config file.
+ExecStart=/usr/local/bin/freebird-privacy-pass-service serve-issuer --config /etc/freebird/freebird.conf
 StateDirectory=freebird-issuer
 StateDirectoryMode=0700
 UMask=0077

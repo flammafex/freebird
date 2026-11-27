@@ -10,6 +10,8 @@ pub(crate) static SPAWN_LOCK: tokio::sync::RwLock<()> = tokio::sync::RwLock::con
 
 pub mod admission;
 pub mod app_admission;
+pub mod browser;
+pub mod config;
 pub mod control;
 pub mod issuer;
 pub mod key_store;

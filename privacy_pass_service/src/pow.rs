@@ -23,7 +23,6 @@ use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File, OpenOptions},
     io::{Read, Write},
-    net::Ipv6Addr,
     os::unix::fs::{OpenOptionsExt, PermissionsExt},
     path::Path,
     sync::{Arc, Mutex},
@@ -40,58 +39,6 @@ const POW_KEY_PREFIX: &str = "00";
 const VERIFY_CAPACITY: usize = 2;
 const BODY_LIMIT: usize = 8192;
 const SCHEMA: &str = "CREATE TABLE spent (challenge_id BLOB PRIMARY KEY NOT NULL CHECK(typeof(challenge_id)='blob' AND length(challenge_id)=32), expires_at INTEGER NOT NULL)";
-
-/// Stores one validated HTTPS origin for CORS and excludes wildcards and credentials.
-#[derive(Clone)]
-pub struct BrowserOrigin(HeaderValue);
-
-impl BrowserOrigin {
-    pub fn parse(value: &str) -> Result<Self> {
-        let authority = value.strip_prefix("https://").context("invalid origin")?;
-        let uri: axum::http::Uri = value.parse()?;
-        let parsed = uri.authority().context("invalid origin")?;
-        ensure!(
-            parsed.as_str() == authority && !authority.contains('@'),
-            "invalid origin"
-        );
-        let host = parsed.host();
-        if host.starts_with('[') {
-            host.strip_prefix('[')
-                .and_then(|h| h.strip_suffix(']'))
-                .context("invalid origin")?
-                .parse::<Ipv6Addr>()?;
-        } else {
-            ensure!(
-                !host.is_empty()
-                    && host.len() <= 253
-                    && host.split('.').all(|label| {
-                        !label.is_empty()
-                            && label.len() <= 63
-                            && label.as_bytes()[0].is_ascii_alphanumeric()
-                            && label.as_bytes()[label.len() - 1].is_ascii_alphanumeric()
-                            && label
-                                .bytes()
-                                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
-                    }),
-                "invalid origin"
-            );
-        }
-        let suffix = &authority[host.len()..];
-        if !suffix.is_empty() {
-            let port = suffix.strip_prefix(':').context("invalid origin")?;
-            ensure!(
-                !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()),
-                "invalid origin"
-            );
-            port.parse::<u16>()?;
-        }
-        Ok(Self(HeaderValue::from_str(value)?))
-    }
-
-    pub(crate) fn header(&self) -> &HeaderValue {
-        &self.0
-    }
-}
 
 fn now() -> Result<i64> {
     Ok(SystemTime::now()
@@ -231,6 +178,21 @@ fn open_db(dir: &Path) -> Result<Connection> {
     )?;
     ensure!(schema == SCHEMA, "invalid PoW schema");
     Ok(db)
+}
+
+/// Reports whether puzzle state exists. `init-issuer-pow` creates it, and only its presence,
+/// never browser access, turns on the puzzle routes for the positional `serve-issuer` form.
+/// Either file counts so that a damaged pair refuses startup instead of silently disabling the puzzle.
+pub fn enabled(dir: &Path) -> Result<bool> {
+    let mut found = false;
+    for name in ["pow-key", "pow.sqlite"] {
+        match fs::symlink_metadata(dir.join(name)) {
+            Ok(_) => found = true,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(found)
 }
 
 /// Creates PoW state only if its files are absent, so existing state is preserved.
@@ -448,6 +410,7 @@ async fn admission(State(pow): State<Arc<Pow>>, request: Request) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::browser::BrowserOrigin;
     use crate::issuer::{self, Issuer};
     use altcha::{solve_challenge, SolveChallengeOptions};
     use axum::{body::Body, http::Method};
@@ -697,37 +660,21 @@ mod tests {
     }
 
     #[test]
-    fn browser_origin_is_one_strict_https_authority() {
-        for origin in [
-            "https://origin.example",
-            "https://localhost:8443",
-            "https://[::1]:443",
-        ] {
-            assert!(BrowserOrigin::parse(origin).is_ok(), "{origin}");
-        }
-        for origin in [
-            "",
-            "*",
-            "null",
-            "http://origin.example",
-            "https://origin.example/",
-            "https://origin.example/path",
-            "https://origin.example?x",
-            "https://origin.example#x",
-            "https://user@origin.example",
-            "https://origin.example:65536",
-            "https://origin.example:",
-            "https://origin.example:abc",
-            "https://-bad.example",
-            "https://origin..example",
-            "https://origin.example https://other.example",
-        ] {
-            assert!(BrowserOrigin::parse(origin).is_err(), "{origin}");
-        }
+    fn enabled_follows_either_state_file() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(!enabled(dir.path()).unwrap());
+        // A stray lock file is not puzzle state.
+        fs::write(dir.path().join("pow.sqlite.lock"), b"").unwrap();
+        assert!(!enabled(dir.path()).unwrap());
+        fs::write(dir.path().join("pow.sqlite"), b"").unwrap();
+        assert!(enabled(dir.path()).unwrap());
+        let other = tempfile::tempdir().unwrap();
+        initialize(other.path()).unwrap();
+        assert!(enabled(other.path()).unwrap());
     }
 
     #[tokio::test]
-    async fn configured_routes_cors_and_legacy_mode_without_pow() {
+    async fn browser_access_and_puzzle_routes_are_independent() {
         let _spawn_guard = crate::SPAWN_LOCK.read().await;
         let (dir, pow) = fixture();
         let key = dir.path().join("issuer-keys.sqlite");
@@ -742,12 +689,13 @@ mod tests {
             )
             .unwrap(),
         );
+        let origin = BrowserOrigin::parse("https://origin.example").unwrap();
         let legacy = issuer::router(issuer.clone());
-        let configured = issuer::router_with_pow(
-            issuer,
-            pow,
-            BrowserOrigin::parse("https://origin.example").unwrap(),
-        );
+        // Share one PoW instance between routers so that its file lock has only one owner.
+        let configured =
+            issuer::router_with(issuer.clone(), Some(pow.clone()), Some(origin.clone()));
+        let browser_only = issuer::router_with(issuer.clone(), None, Some(origin));
+        let puzzle_only = issuer::router_with(issuer, Some(pow), None);
         for path in [
             "/freebird/pow/challenge",
             "/freebird/pow/admission",
@@ -810,6 +758,54 @@ mod tests {
                 .contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN));
             if path.starts_with("/freebird/") {
                 assert_eq!(response.status(), StatusCode::NOT_FOUND);
+            }
+            // Browser access without the puzzle adds CORS to the token routes only.
+            // The puzzle paths stay unrouted, so they return 404 without CORS headers.
+            for method in [Method::OPTIONS, Method::GET, Method::POST] {
+                let response = browser_only
+                    .clone()
+                    .call(
+                        Request::builder()
+                            .method(method.clone())
+                            .uri(path)
+                            .header(header::ORIGIN, "https://origin.example")
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                if path.starts_with("/freebird/") {
+                    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+                    assert!(!response
+                        .headers()
+                        .contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN));
+                } else {
+                    assert_eq!(
+                        response.headers()[header::ACCESS_CONTROL_ALLOW_ORIGIN],
+                        "https://origin.example"
+                    );
+                    if method == Method::OPTIONS {
+                        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+                    }
+                }
+            }
+            // The puzzle without browser access serves its routes with no CORS headers.
+            let response = puzzle_only
+                .clone()
+                .call(
+                    Request::builder()
+                        .uri(path)
+                        .header(header::ORIGIN, "https://origin.example")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert!(!response
+                .headers()
+                .contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN));
+            if path == "/freebird/pow/challenge" {
+                assert_eq!(response.status(), StatusCode::OK);
             }
         }
         let start = now().unwrap();
