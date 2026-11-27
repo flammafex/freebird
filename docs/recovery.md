@@ -59,6 +59,13 @@ current outside any whole-VPS snapshot that you might restore. Do not keep
 the only copies under `/var/lib`, `/root`, or another directory in that
 snapshot.
 
+`rotate` and `retire` keep this record for you in `backup_dir`. After each key
+change they write `freebird-<unix-seconds>/` there with `issuer-state/`,
+`origin-state/`, and `key-history.json`, all taken while both services were
+stopped. The newest directory's catalog is the current one. Check any restore
+against that newest catalog, not against the catalog inside an older backup
+that you restore.
+
 ## Disable starts and stop both services before copying state.
 
 Remove `/etc/freebird/serving-enabled` to block systemd from starting either

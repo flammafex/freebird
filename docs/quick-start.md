@@ -135,6 +135,17 @@ S=$(( ($(date +%s) / 3600 + 2) * 3600 ))
 The Origin refuses a key with less notice, a key that would start before one
 it already has, a second pending key, and a retired key ID. It logs the reason
 and changes nothing. Retire the old key on the Issuer by hand once `now >= S`.
+
+On a host that runs both roles, `rotate` performs the whole rotation in one
+step while both services are stopped. It stages the key, installs it on the
+Origin, schedules the Issuer, and writes a backup and catalog under
+`backup_dir`. Run `retire` after the key has started:
+
+```sh
+mkdir -m 700 "$trial/backups"
+sed -i.bak "s|^backup_dir = \"\"|backup_dir = \"$trial/backups\"|" "$trial/freebird.conf"
+"$bin" rotate "$trial/freebird.conf"    # both services stopped
+```
 The rest of this section covers the offline commands, which an Origin without
 following uses.
 

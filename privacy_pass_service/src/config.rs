@@ -33,13 +33,14 @@ pub enum Roles {
 }
 
 /// Settings that configure the local Issuer. An Origin-only file refuses them.
-const ISSUER_ONLY: [&str; 6] = [
+const ISSUER_ONLY: [&str; 7] = [
     "browser_origin",
     "pow",
     "app_admission",
     "issuer_state",
     "issuer_listen",
     "issuer_user",
+    "backup_dir",
 ];
 
 /// The values an operator writes. `Config::parse` validates them; `file_text` writes them back.
@@ -67,6 +68,8 @@ pub struct Settings {
     pub issuer_ca: String,
     /// An IP address to connect to instead of looking up the Issuer's host, or "".
     pub issuer_address: String,
+    /// Where `rotate` and `retire` write cold backups and key-history catalogs, or "".
+    pub backup_dir: String,
 }
 
 impl Settings {
@@ -90,6 +93,7 @@ impl Settings {
             key_notice_hours: DEFAULT_KEY_NOTICE_HOURS,
             issuer_ca: String::new(),
             issuer_address: String::new(),
+            backup_dir: String::new(),
         }
     }
 
@@ -143,8 +147,13 @@ origin_user = "{origin_user}"
 follow_issuer = {follow_issuer}
 issuer_directory = "{issuer_directory}"
 # The Origin installs a key automatically only if its start time is at least this many
-# whole hours away when the Origin first sees it.
+# whole hours away when the Origin first sees it. `rotate` schedules keys this far ahead
+# plus 15 minutes, so set it to the largest notice that any following Origin uses.
 key_notice_hours = {key_notice_hours}
+
+# An absolute directory on storage outside every snapshot you might restore. `rotate` and
+# `retire` write a cold backup and a key-history catalog there after each key change.
+backup_dir = "{backup_dir}"
 "#,
             issuer_name = self.issuer_name,
             origin_name = self.origin_name,
@@ -160,6 +169,7 @@ key_notice_hours = {key_notice_hours}
             follow_issuer = self.follow_issuer,
             issuer_directory = self.issuer_directory,
             key_notice_hours = self.key_notice_hours,
+            backup_dir = self.backup_dir,
         )
     }
 
@@ -233,6 +243,7 @@ pub struct Config {
     pub key_notice: u64,
     pub issuer_ca: Option<PathBuf>,
     pub issuer_address: Option<IpAddr>,
+    pub backup_dir: Option<PathBuf>,
 }
 
 enum Value {
@@ -292,11 +303,13 @@ impl Config {
                 ("key_notice_hours", Value::Number(v)) => settings.key_notice_hours = v,
                 ("issuer_ca", Value::Text(v)) => settings.issuer_ca = v,
                 ("issuer_address", Value::Text(v)) => settings.issuer_address = v,
+                ("backup_dir", Value::Text(v)) => settings.backup_dir = v,
                 (
                     "roles" | "issuer_name" | "origin_name" | "browser_origin" | "pow"
                     | "app_admission" | "issuer_state" | "origin_state" | "issuer_listen"
                     | "origin_listen" | "issuer_user" | "origin_user" | "follow_issuer"
-                    | "issuer_directory" | "key_notice_hours" | "issuer_ca" | "issuer_address",
+                    | "issuer_directory" | "key_notice_hours" | "issuer_ca" | "issuer_address"
+                    | "backup_dir",
                     _,
                 ) => return Err(wrong()),
                 _ => bail!("line {number}: unknown key `{key}`"),
@@ -377,6 +390,24 @@ impl Config {
                 || issuer_directory.starts_with("https://"),
             "`issuer_ca` and `issuer_address` apply only to an HTTPS `issuer_directory`"
         );
+        let backup_dir = match settings.backup_dir.as_str() {
+            "" => None,
+            path => {
+                let path = state_path(base, path).context("invalid `backup_dir`")?;
+                ensure!(
+                    Path::new(&settings.backup_dir).is_absolute(),
+                    "`backup_dir` must be an absolute path"
+                );
+                // A backup inside a state directory would be restored, and copied, with it.
+                for state in [&issuer_state, &origin_state] {
+                    ensure!(
+                        !path.starts_with(state) && !state.starts_with(&path),
+                        "`backup_dir` must be outside both state directories"
+                    );
+                }
+                Some(path)
+            }
+        };
         Ok(Self {
             roles: settings.roles,
             issuer_name: settings.issuer_name.clone(),
@@ -395,6 +426,7 @@ impl Config {
             key_notice: settings.key_notice_hours * 3600,
             issuer_ca,
             issuer_address,
+            backup_dir,
         })
     }
 
@@ -803,6 +835,20 @@ mod tests {
             "http://127.0.0.1:8081/.well-known/private-token-issuer-directory"
         );
         assert_eq!(config.key_notice, 3600);
+        assert!(config.backup_dir.is_none());
+        for (value, ok) in [
+            ("/srv/freebird-backups", true),
+            ("backups", false),
+            ("/var/lib/freebird-issuer/state/backups", false),
+            ("/var/lib", false),
+        ] {
+            let text = EXAMPLE.replace("backup_dir = \"\"", &format!("backup_dir = \"{value}\""));
+            assert_eq!(
+                Config::parse(&text, Path::new("/etc/freebird")).is_ok(),
+                ok,
+                "{value}"
+            );
+        }
     }
 
     #[test]

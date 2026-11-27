@@ -1,0 +1,12 @@
+# Check hourly, ten minutes past the hour, so that the Origin's old key is retired within
+# minutes of becoming retirable (seven minutes after its successor starts on the hour).
+# Enable with `systemctl enable --now freebird-retire.timer`.
+[Unit]
+Description=Check hourly whether Freebird keys need retiring or backing up
+
+[Timer]
+OnCalendar=*-*-* *:10:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target

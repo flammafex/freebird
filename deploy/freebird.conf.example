@@ -33,5 +33,10 @@ origin_user = "freebird-origin"
 follow_issuer = true
 issuer_directory = ""
 # The Origin installs a key automatically only if its start time is at least this many
-# whole hours away when the Origin first sees it.
+# whole hours away when the Origin first sees it. `rotate` schedules keys this far ahead
+# plus 15 minutes, so set it to the largest notice that any following Origin uses.
 key_notice_hours = 1
+
+# An absolute directory on storage outside every snapshot you might restore. `rotate` and
+# `retire` write a cold backup and a key-history catalog there after each key change.
+backup_dir = ""

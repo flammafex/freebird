@@ -18,3 +18,4 @@ pub mod issuer;
 pub mod key_store;
 pub mod origin;
 pub mod pow;
+pub mod rotation;

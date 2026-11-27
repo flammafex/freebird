@@ -1,0 +1,15 @@
+# Finish rotations: retire superseded keys and back up the key history after any change.
+# `freebird-retire.timer` starts this hourly. `rotation-due` reads the key stores without
+# stopping anything, so the services stop for a few seconds only when work is due: after a
+# new key starts, or after a following Origin changed its own keys since the last backup.
+[Unit]
+Description=Retire superseded Freebird keys and back up the key history
+ConditionPathExists=/etc/freebird/serving-enabled
+
+[Service]
+Type=oneshot
+UMask=0077
+ExecCondition=/usr/local/bin/freebird-privacy-pass-service rotation-due /etc/freebird/freebird.conf
+ExecStartPre=/usr/bin/systemctl stop freebird-issuer.service freebird-origin.service
+ExecStart=/usr/local/bin/freebird-privacy-pass-service retire /etc/freebird/freebird.conf
+ExecStopPost=/usr/bin/systemctl start freebird-issuer.service freebird-origin.service

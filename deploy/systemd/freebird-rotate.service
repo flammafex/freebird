@@ -1,0 +1,14 @@
+# Rotate both roles' keys with one command: `systemctl start freebird-rotate`.
+# It stops both services for a few seconds, runs `rotate`, and starts them again, even if
+# `rotate` refuses. `rotate` needs `backup_dir` in /etc/freebird/freebird.conf and writes a
+# cold backup and key-history catalog there. Read its summary with `journalctl -u freebird-rotate`.
+[Unit]
+Description=Rotate the Freebird Issuer and Origin keys
+ConditionPathExists=/etc/freebird/serving-enabled
+
+[Service]
+Type=oneshot
+UMask=0077
+ExecStartPre=/usr/bin/systemctl stop freebird-issuer.service freebird-origin.service
+ExecStart=/usr/local/bin/freebird-privacy-pass-service rotate /etc/freebird/freebird.conf
+ExecStopPost=/usr/bin/systemctl start freebird-issuer.service freebird-origin.service

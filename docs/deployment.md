@@ -58,7 +58,9 @@ useradd --system --user-group --no-create-home --home-dir /nonexistent \
 useradd --system --user-group --no-create-home --home-dir /nonexistent \
   --shell /usr/sbin/nologin freebird-origin
 install -o root -g root -m 0644 deploy/systemd/freebird-issuer.service \
-  deploy/systemd/freebird-origin.service /etc/systemd/system/
+  deploy/systemd/freebird-origin.service deploy/systemd/freebird-rotate.service \
+  deploy/systemd/freebird-retire.service deploy/systemd/freebird-retire.timer \
+  /etc/systemd/system/
 ```
 
 ## Run setup to write the config file and initialize both roles.
@@ -158,20 +160,25 @@ they need no edits. nginx includes `/etc/nginx/conf.d/` in its `http` context.
 Keep an existing default virtual host because the Freebird blocks are not
 default servers.
 
-Create the [external key catalog](recovery.md#the-catalog-checks-both-key-histories)
-and first cold backup before enabling serving. Confirm that both roles are
-initialized and their keys agree. Check the certificate paths, names, and
+Take the first cold backup and record the
+[external key catalog](recovery.md#the-catalog-checks-both-key-histories)
+before enabling serving. Set `backup_dir` in `/etc/freebird/freebird.conf` to an
+absolute directory on storage outside every snapshot that you might restore,
+such as a separate volume, then run `retire` once. With nothing to retire, it
+only writes the backup and catalog. Check the certificate paths, names, and
 ports before activation:
 
 ```sh
+install -d -o root -g root -m 0700 /mnt/freebird-backups   # your backup_dir
+"$bin" retire /etc/freebird/freebird.conf
 systemctl daemon-reload
-systemd-analyze verify /etc/systemd/system/freebird-{issuer,origin}.service
+systemd-analyze verify /etc/systemd/system/freebird-*.service /etc/systemd/system/freebird-retire.timer
 nginx -t
 # Only after both roles are initialized, names/keys agree, and checks pass:
-# Record the external key-history catalog and a cold backup first (recovery guide).
 install -o root -g root -m 0644 /dev/null /etc/freebird/serving-enabled
 sync -f /etc/freebird
 systemctl enable --now freebird-issuer.service freebird-origin.service
+systemctl enable --now freebird-retire.timer
 systemctl is-active freebird-issuer.service freebird-origin.service
 systemctl reload nginx
 curl --fail --silent --show-error \
@@ -248,10 +255,39 @@ The Issuer refuses to start if the file enables a method whose state is
 missing. Render the nginx file again, run `nginx -t`, reload nginx, and start
 the Issuer.
 
-## Rotate keys on the Issuer; the Origin follows.
+## Rotate keys with one command.
 
-The Origin follows the Issuer's directory by default (`follow_issuer = true`).
-To rotate, stop only the Issuer and schedule the new key at least
+Start a rotation with `systemctl start freebird-rotate`. The unit stops both
+services for a few seconds and runs `rotate`, which takes these steps:
+
+1. It retires any old keys that are due.
+2. It stages a new Issuer key and installs it on the Origin first.
+3. It schedules the key on the Issuer at the first whole hour at least
+   `key_notice_hours` plus 15 minutes away.
+4. It checks that both roles agree, then writes a cold backup and a new
+   key-history catalog under `backup_dir`.
+
+The unit then starts both services again, even if `rotate` refused. Read the
+summary, including the start time `S`, with `journalctl -u freebird-rotate`.
+Running it again while a rotation is pending changes nothing.
+
+The `freebird-retire.timer` finishes each rotation. Every hour it runs
+`rotation-due`, which reads the key stores without stopping anything. When
+the new key has started, or the key history differs from the newest catalog,
+the timer stops both services for a few seconds and runs `retire`. That
+command removes the old Issuer key from `S`, retires the old Origin key from
+`S+420`, and writes a new backup and catalog. A new rotation can start only
+after the Origin has retired the previous key.
+
+Set `key_notice_hours` to the largest notice that any following Origin uses,
+including remote Origins. They install the new key from the directory before
+`S`. To rotate without the units, stop both services and run
+`"$bin" rotate /etc/freebird/freebird.conf` as root. Run `retire` after `S+420`.
+
+### Rotate on the Issuer alone when the Origin follows.
+
+The Origin follows the Issuer's directory by default (`follow_issuer = true`),
+so a rotation can also stop only the Issuer. Schedule the new key at least
 `key_notice_hours` ahead, as the
 [local runner guide](quick-start.md#let-the-origin-follow-the-issuers-directory)
 shows. Run each command as the Issuer's user:
@@ -268,12 +304,9 @@ journalctl -u freebird-origin -f   # wait for "key follower: installed key <new>
 ```
 
 The Origin installs the key without a restart and retires the old key 420
-seconds after `S`. Once `now >= S`, retire the old key on the Issuer with
-`retire-issuer-key` while the Issuer is stopped. Each key change alters a key
-history, so update the [external key catalog](recovery.md#the-catalog-checks-both-key-histories)
-and cold backup after the Origin logs the installation and again after it
-logs the retirement. Updating the catalog requires
-[stopping both services](recovery.md#disable-starts-and-stop-both-services-before-copying-state).
+seconds after `S`. Each of those changes alters the Origin's key history, so
+the retire timer sees that the history differs from the newest catalog. It
+then retires the old Issuer key and writes a new backup and catalog.
 
 With `follow_issuer = false`, use the
 [offline rotation procedure](quick-start.md#stop-each-role-before-changing-its-keys)

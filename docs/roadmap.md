@@ -41,14 +41,11 @@ The [integration kit](integration.md) lets an application protect routes and req
 
 The browser and server packages are in this repository. They are not published while release publishing is blocked.
 
-## Key rotation becomes one command on the Issuer
+## Online scheduling would remove the rotation restart
 
-The Issuer's directory now announces each scheduled key with its RFC 9578 `not-before` time, and Origins install and retire keys from it while they serve. Two planned steps finish the job on the Issuer side:
+The Issuer's directory announces each scheduled key with its RFC 9578 `not-before` time, and Origins install and retire keys from it while they serve. On a host with both roles, `systemctl start freebird-rotate` performs a whole rotation with a cold backup and catalog, and `freebird-retire.timer` finishes it. Each step stops both services for a few seconds.
 
-1. **A `rotate` command and an Issuer retirement timer.** One command will stage the next key, schedule it at least the Origins' notice period ahead, and record the key history in the external catalog with a cold backup. A systemd timer will retire the superseded Issuer key once its successor starts. Backups need only the key history, because a restore already invalidates every outstanding invitation, challenge, unspent token, and application key.
-2. **Online scheduling on the Issuer.** The Issuer will stage and schedule keys over its control socket and load the new key while it serves, so a rotation needs no restart at all.
-
-These steps change the Issuer only. Origins already follow its directory on the same host or over HTTPS.
+**Online scheduling on the Issuer** is the remaining planned step. The Issuer would stage and schedule keys over its control socket and load the new key while it serves. With following Origins, a rotation would then need no restart at all, although the cold backup that records each key change would still stop both services briefly.
 
 ## Publishing follows independent review
 

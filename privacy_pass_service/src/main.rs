@@ -12,6 +12,7 @@ use freebird_privacy_pass_service::{
     key_store::{KeyState, KeyStore},
     origin::{self, Origin, OriginKeyState},
     pow::{self, Pow},
+    rotation,
 };
 use std::{
     ffi::CString,
@@ -53,6 +54,9 @@ Usage:
   freebird-privacy-pass-service setup <config-file>
   freebird-privacy-pass-service setup-origin <config-file>
   freebird-privacy-pass-service render-nginx <config-file>
+  freebird-privacy-pass-service rotate <config-file>
+  freebird-privacy-pass-service retire <config-file>
+  freebird-privacy-pass-service rotation-due <config-file>
   freebird-privacy-pass-service serve-issuer --config <config-file>
   freebird-privacy-pass-service serve-origin --config <config-file>
 setup asks seven questions and writes <config-file> if it is absent, then
@@ -64,6 +68,11 @@ initializes the Origin from the remote Issuer's directory over HTTPS.
 render-nginx prints the nginx file for the config. With --config, `pow` and
 `app_admission` in the file decide which admission routes exist, and an
 enabled one refuses to start without its state.
+rotate (both services stopped) retires due keys, stages a key, installs it on the
+Origin first, schedules the Issuer at the first whole hour key_notice_hours plus
+15 minutes ahead, then writes a cold backup and catalog under backup_dir.
+retire does the same without starting a rotation. rotation-due exits 0 when
+retire should run, 1 when nothing is due, and 255 on error.
 With --config and follow_issuer = true, the Origin reads the Issuer directory
 every five minutes, installs each announced key (RFC 9578 not-before) that is
 at least key_notice_hours away, and retires the old key after its tokens expire.
@@ -755,19 +764,139 @@ fn service_user(name: &str) -> Result<(u32, u32)> {
     Ok((entry.pw_uid, entry.pw_gid))
 }
 
-/// Gives a freshly created state tree to its service user. Setup created every entry, so a
-/// symbolic link or special file means something else changed the tree, and setup refuses.
+/// Gives a state tree to its service user. Only directories, regular files, and the Issuer's
+/// control socket belong there, so a symbolic link or other special file is refused.
 fn chown_tree(path: &Path, owner: (u32, u32)) -> io::Result<()> {
+    use std::os::unix::fs::FileTypeExt;
     let metadata = fs::symlink_metadata(path)?;
     let kind = metadata.file_type();
     if kind.is_dir() {
         for entry in fs::read_dir(path)? {
             chown_tree(&entry?.path(), owner)?;
         }
-    } else if !kind.is_file() {
-        return Err(io::Error::other("unexpected file type in new state"));
+    } else if !kind.is_file() && !kind.is_socket() {
+        return Err(io::Error::other("unexpected file type in state"));
     }
     std::os::unix::fs::lchown(path, Some(owner.0), Some(owner.1))
+}
+
+/// Runs `rotate` (`start`) or `retire` with both services stopped, then takes a cold backup
+/// and writes the key-history catalog. As root, it gives both state trees back to their
+/// service users afterwards, even after a refusal, because opening a store can create files.
+fn rotate(path: &str, start: bool) -> Result<()> {
+    let config = load_config(path)?;
+    if config.roles != Roles::Both {
+        return Err(
+            "rotation runs on a host with both roles; an Origin-only host follows its Issuer",
+        );
+    }
+    let root = config
+        .backup_dir
+        .clone()
+        .ok_or("set backup_dir in the config file before rotating")?;
+    let owners = if running_as_root() {
+        Some((
+            service_user(&config.issuer_user)?,
+            service_user(&config.origin_user)?,
+        ))
+    } else {
+        None
+    };
+    let now = unix_now()?;
+    let result = rotation::advance(&config, now, start)
+        .map_err(|error| leak_with("rotation refused", error))
+        .and_then(|report| {
+            rotation::backup_if_changed(&config, &root, now)
+                .map(|backup| (report, backup))
+                .map_err(|error| {
+                    leak_with(
+                        "the key changes are committed but the backup failed; take a backup before serving",
+                        error,
+                    )
+                })
+        });
+    if let Some((issuer, origin)) = owners {
+        chown_tree(&config.issuer_state, issuer)
+            .and_then(|()| chown_tree(&config.origin_state, origin))
+            .map_err(|_| "cannot give the state back to the service users")?;
+    }
+    let (report, (dir, created)) = result?;
+    let mut summary = String::new();
+    for key in &report.retired_issuer {
+        summary.push_str(&format!("Retired Issuer key: {}\n", public_id(key)));
+    }
+    for key in &report.retired_origin {
+        summary.push_str(&format!("Retired Origin key: {}\n", public_id(key)));
+    }
+    if let Some((key, at)) = report.started {
+        summary.push_str(&format!(
+            "Started rotation: key {} starts at {at}, in {} seconds\n",
+            public_id(&key),
+            at - now
+        ));
+    }
+    if let Some((key, at)) = report.pending {
+        summary.push_str(&format!(
+            "Pending rotation: key {} starts at {at}\n",
+            public_id(&key)
+        ));
+    }
+    if report == rotation::Report::default() {
+        summary.push_str("Nothing to retire or start.\n");
+    }
+    summary.push_str(&format!(
+        "{}: {}\nCatalog: {}\n",
+        if created {
+            "Backup"
+        } else {
+            "Key history unchanged since backup"
+        },
+        dir.display(),
+        dir.join("key-history.json").display()
+    ));
+    if let Some((_, at)) = report.started.or(report.pending) {
+        summary.push_str(&format!(
+            "Next: start both services. Run retire after {} to retire the old keys and back up \
+             again; the freebird-retire timer does this.\n",
+            at + 420
+        ));
+    }
+    let mut stdout = io::stdout().lock();
+    stdout
+        .write_all(summary.as_bytes())
+        .and_then(|()| stdout.flush())
+        .map_err(|_| "rotation completed, but its summary could not be printed")
+}
+
+/// Answers for a systemd `ExecCondition=`: exit 0 when `retire` should run, 1 when nothing is
+/// due, and 255 on any error so that systemd reports a failure instead of skipping quietly.
+fn rotation_due(path: &str) -> i32 {
+    let result = (|| -> Result<bool> {
+        let config = load_config(path)?;
+        if config.roles != Roles::Both {
+            return Err("rotation runs on a host with both roles");
+        }
+        let root = config
+            .backup_dir
+            .clone()
+            .ok_or("set backup_dir in the config file before rotating")?;
+        rotation::due(&config, &root, unix_now()?)
+            .map_err(|error| leak_with("cannot check the key history", error))
+    })();
+    match result {
+        Ok(true) => {
+            eprintln!("retire is due: a key retirement is due or the key history changed since the last backup");
+            0
+        }
+        Ok(false) => {
+            eprintln!("nothing is due");
+            1
+        }
+        Err(message) => {
+            eprintln!("{message}");
+            255
+        }
+    }
 }
 
 /// Creates a missing parent of a state directory with mode `0700` and, as root, gives it to the
@@ -1301,6 +1430,8 @@ async fn run(args: &[String]) -> Result<()> {
         }
         [command, path] if command == "setup" => setup(Path::new(path), false).await,
         [command, path] if command == "setup-origin" => setup(Path::new(path), true).await,
+        [command, path] if command == "rotate" => rotate(path, true),
+        [command, path] if command == "retire" => rotate(path, false),
         [command, dir, name, request_url, bind] | [command, dir, name, request_url, bind, _]
             if command == "serve-issuer" =>
         {
@@ -1343,6 +1474,11 @@ async fn main() {
         .skip(1)
         .map(|arg| arg.into_string())
         .collect();
+    if let Ok([command, path]) = args.as_deref() {
+        if command == "rotation-due" {
+            std::process::exit(rotation_due(path));
+        }
+    }
     let result = match args {
         Ok(args) => run(&args).await,
         Err(_) => Err("invalid arguments"),
