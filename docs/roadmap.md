@@ -8,10 +8,11 @@ Freebird implements Privacy Pass drafts that its applications need, ahead of the
 
 **Generic batched issuance** from [draft-ietf-privacypass-batched-tokens-10](https://datatracker.ietf.org/doc/draft-ietf-privacypass-batched-tokens/) is implemented for type `0x0002`. The operator sets `batch_size`, and one admission buys up to that many tokens in one request. Freebird's signer reproduces the draft's Appendix A.4 type-2 responses byte for byte, and the pinned `@cloudflare/privacypass-ts` 0.9.0 obtains and redeems a batch from a live Freebird Issuer. Remaining work: libFuzzer targets for the batch codecs, and a demo that obtains several tokens per solved puzzle.
 
-The planned drafts, in order:
+**Public-metadata issuance** from [draft-ietf-privacypass-public-metadata-issuance-03](https://datatracker.ietf.org/doc/draft-ietf-privacypass-public-metadata-issuance/), with partially blind RSA from [draft-irtf-cfrg-partially-blind-rsa-02](https://datatracker.ietf.org/doc/draft-irtf-cfrg-partially-blind-rsa/), is partly implemented as token type `0xDA7A`. It binds a public label into the token's signature. With `public_metadata = true`, the label is the route's scope, such as a ballot. An application server requests an admission code for one scope, and a token obtained with that code works only at that scope. An application can therefore limit each ballot, or any other scoped resource, to the users it chooses. The Issuer and Origin issue, redeem, and follow keys for the new type. Remaining work: rotation, the browser and server packages, and an end-to-end deployment test.
 
-1. **Public-metadata issuance**, with the CFRG's partially blind RSA, binds public information such as a ballot, denomination, or period into the signature. It would give Prestige per-ballot eligibility and Scarcity denominations under one key.
-2. **The expiration extension** would give tokens a lifetime independent of key rotation, which long-lived scoped tokens need.
+The planned draft:
+
+- **The expiration extension** would give tokens a lifetime independent of key rotation, which long-lived scoped tokens need.
 
 Later candidates are the reverse-flow drafts, for exchanging spent tokens for new ones, and anonymous credit tokens, for balances.
 
