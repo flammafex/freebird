@@ -48,6 +48,7 @@ const USAGE_SCHEMA: &str =
 /// Reports why admission was refused without including secret material.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Refusal {
+    BadRequest,
     Unauthorized,
     Capped { retry_after: i64 },
     Unavailable,
@@ -76,6 +77,7 @@ pub struct AppAdmission {
     workers: Arc<Semaphore>,
     /// Whether scoped codes can be requested, which requires type `0xDA7A` issuance.
     scopes: bool,
+    max_token_lifetime: u64,
 }
 
 /// Accepts only names that match `[a-z0-9][a-z0-9-]{0,63}`.
@@ -412,12 +414,18 @@ impl AppAdmission {
             admission,
             workers: Arc::new(Semaphore::new(ISSUE_CAPACITY)),
             scopes: false,
+            max_token_lifetime: 0,
         }
     }
 
     /// Allows scoped codes. Enable this only when the Issuer serves type `0xDA7A`.
     pub fn with_scopes(mut self, enabled: bool) -> Self {
         self.scopes = enabled;
+        self
+    }
+
+    pub fn with_max_token_lifetime(mut self, hours: u64) -> Self {
+        self.max_token_lifetime = hours.saturating_mul(3600);
         self
     }
 
@@ -428,10 +436,23 @@ impl AppAdmission {
         scope: Option<&[u8]>,
         now: i64,
     ) -> std::result::Result<String, Refusal> {
+        self.issue_for(key_hash, scope, None, now)
+    }
+
+    fn issue_for(
+        &self,
+        key_hash: &[u8; 32],
+        scope: Option<&[u8]>,
+        expires: Option<u64>,
+        now: i64,
+    ) -> std::result::Result<String, Refusal> {
         self.clients.reserve(key_hash, now)?;
-        match scope {
-            None => self.admission.provision(now),
-            Some(scope) => self.admission.provision_scoped(now, scope),
+        match (scope, expires) {
+            (None, _) => self.admission.provision(now),
+            (Some(scope), None) => self.admission.provision_scoped(now, scope),
+            (Some(scope), Some(expires)) => {
+                self.admission.provision_scoped_until(now, scope, expires)
+            }
         }
         .map_err(|_| Refusal::Unavailable)
     }
@@ -490,7 +511,48 @@ fn requested_scope(headers: &HeaderMap) -> std::result::Result<Option<Vec<u8>>, 
     Ok(Some(first.as_bytes().to_vec()))
 }
 
+fn requested_expiry(headers: &HeaderMap, enabled: bool) -> std::result::Result<Option<u64>, ()> {
+    let mut values = headers.get_all("freebird-expires").iter();
+    let Some(first) = values.next() else {
+        return Ok(None);
+    };
+    if !enabled || values.next().is_some() {
+        return Err(());
+    }
+    let text = first.to_str().map_err(|_| ())?;
+    if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(());
+    }
+    let expires: u64 = text.parse().map_err(|_| ())?;
+    if expires == 0 || !expires.is_multiple_of(3600) {
+        return Err(());
+    }
+    Ok(Some(expires))
+}
+
+fn expiry_for(now: u64, max: u64, explicit: Option<u64>) -> Option<u64> {
+    let min = now.checked_add(3600)?;
+    let limit = now.checked_add(max)?;
+    let expires = explicit.unwrap_or_else(|| {
+        let day = limit / 86400 * 86400;
+        if day >= min {
+            day
+        } else {
+            limit / 3600 * 3600
+        }
+    });
+    (expires >= min && expires <= limit && expires.is_multiple_of(3600)).then_some(expires)
+}
+
 async fn admission(State(app): State<Arc<AppAdmission>>, request: Request) -> Response {
+    admission_with_clock(app, request, now_seconds).await
+}
+
+async fn admission_with_clock(
+    app: Arc<AppAdmission>,
+    request: Request,
+    clock: impl FnOnce() -> Option<i64> + Send + 'static,
+) -> Response {
     let (parts, body) = request.into_parts();
     // Enforce the server-to-server requirement for an empty body with a limit of zero bytes.
     if to_bytes(body, 0).await.is_err() {
@@ -507,6 +569,13 @@ async fn admission(State(app): State<Arc<AppAdmission>>, request: Request) -> Re
         Ok(scope) => scope,
         Err(()) => return no_store(StatusCode::BAD_REQUEST),
     };
+    let explicit = match requested_expiry(
+        &parts.headers,
+        app.max_token_lifetime > 0 && scope.is_some(),
+    ) {
+        Ok(expires) => expires,
+        Err(()) => return no_store(StatusCode::BAD_REQUEST),
+    };
     let permit = match app.workers.clone().try_acquire_owned() {
         Ok(permit) => permit,
         Err(_) => return no_store(StatusCode::TOO_MANY_REQUESTS),
@@ -514,18 +583,37 @@ async fn admission(State(app): State<Arc<AppAdmission>>, request: Request) -> Re
     // Move the permit into the blocking job so that cancelling the request cannot free it before the job ends.
     let result = tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        let now = now_seconds().ok_or(Refusal::Unavailable)?;
-        let code = app.issue(&key_hash, scope.as_deref(), now)?;
-        Ok((code, scope))
+        let now = clock().ok_or(Refusal::Unavailable)?;
+        let expires = if scope.is_some() && app.max_token_lifetime > 0 {
+            Some(
+                expiry_for(
+                    u64::try_from(now).map_err(|_| Refusal::Unavailable)?,
+                    app.max_token_lifetime,
+                    explicit,
+                )
+                .ok_or(Refusal::BadRequest)?,
+            )
+        } else {
+            None
+        };
+        let code = match expires {
+            Some(_) => app.issue_for(&key_hash, scope.as_deref(), expires, now)?,
+            None => app.issue(&key_hash, scope.as_deref(), now)?,
+        };
+        Ok((code, scope, expires))
     })
     .await;
     match result {
-        Ok(Ok((code, None))) => no_store(Json(serde_json::json!({ "admission": code }))),
+        Ok(Ok((code, None, _))) => no_store(Json(serde_json::json!({ "admission": code }))),
         // The scope is visible ASCII, so it is valid UTF-8.
-        Ok(Ok((code, Some(scope)))) => no_store(Json(serde_json::json!({
+        Ok(Ok((code, Some(scope), None))) => no_store(Json(serde_json::json!({
             "admission": code,
             "scope": String::from_utf8_lossy(&scope),
         }))),
+        Ok(Ok((code, Some(scope), Some(expires)))) => no_store(Json(serde_json::json!({
+            "admission": code, "scope": String::from_utf8_lossy(&scope), "expires": expires,
+        }))),
+        Ok(Err(Refusal::BadRequest)) => no_store(StatusCode::BAD_REQUEST),
         Ok(Err(Refusal::Unauthorized)) => unauthorized(),
         Ok(Err(Refusal::Capped { retry_after })) => {
             let mut response = no_store(StatusCode::TOO_MANY_REQUESTS);
@@ -849,6 +937,111 @@ mod tests {
                 .append("freebird-scope", scope.parse().unwrap());
         }
         request
+    }
+
+    #[tokio::test]
+    async fn expiring_scoped_codes_round_default_and_explicit_bounds_without_charging_refusals() {
+        let _spawn_guard = crate::SPAWN_LOCK.read().await;
+        assert_eq!(
+            expiry_for(NOW as u64 + 123, 48 * 3600, None),
+            Some(NOW as u64 + 2 * DAY as u64)
+        );
+        assert_eq!(
+            expiry_for(NOW as u64 + 23 * 3600 + 1800, 24 * 3600, None),
+            Some(NOW as u64 + 47 * 3600)
+        );
+        let now = NOW + 123;
+        let default = expiry_for(now as u64, 2 * 3600, None).unwrap();
+        assert_eq!(default, NOW as u64 + 7200);
+        assert!(default >= now as u64 + 3600);
+        assert_eq!(
+            expiry_for(NOW as u64, 7200, Some(NOW as u64 + 3600)),
+            Some(NOW as u64 + 3600)
+        );
+        assert_eq!(
+            expiry_for(NOW as u64, 7200, Some(NOW as u64 + 7200)),
+            Some(NOW as u64 + 7200)
+        );
+        let (_dir, plain) = fixture();
+        let app = Arc::new(
+            AppAdmission::new(plain.clients.clone(), plain.admission.clone())
+                .with_scopes(true)
+                .with_max_token_lifetime(2),
+        );
+        let key = app.clients.add("alpha", 10).unwrap().unwrap();
+        for headers in [
+            vec!["".to_owned()],
+            vec!["+3600".to_owned()],
+            vec!["-1".to_owned()],
+            vec!["1.5".to_owned()],
+            vec!["18446744073709551616".to_owned()],
+            vec![(NOW + 3600).to_string()], // Less than an hour from non-aligned now.
+            vec![(NOW + 10800).to_string()],
+            vec![(NOW + 7201).to_string()],
+            vec![(NOW + 7200).to_string(), (NOW + 7200).to_string()],
+        ] {
+            let mut request = scoped_post(&key, &["ballot:1"]);
+            for value in headers {
+                request
+                    .headers_mut()
+                    .append("freebird-expires", value.parse().unwrap());
+            }
+            assert_eq!(
+                admission_with_clock(app.clone(), request, move || Some(now))
+                    .await
+                    .status(),
+                StatusCode::BAD_REQUEST
+            );
+        }
+        assert_eq!(app.clients.list(now).unwrap()[0].issued, 0);
+        for explicit in [None, Some(default)] {
+            let mut request = scoped_post(&key, &["ballot:1"]);
+            if let Some(expires) = explicit {
+                request
+                    .headers_mut()
+                    .insert("freebird-expires", expires.to_string().parse().unwrap());
+            }
+            let response = admission_with_clock(app.clone(), request, move || Some(now)).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            let value: serde_json::Value =
+                serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.unwrap())
+                    .unwrap();
+            assert_eq!(value["scope"], "ballot:1");
+            assert_eq!(value["expires"], default);
+            assert!(app
+                .admission
+                .consume_scoped_until(
+                    value["admission"].as_str().unwrap(),
+                    b"ballot:1",
+                    default,
+                    now
+                )
+                .unwrap());
+        }
+        let off = Arc::new(
+            AppAdmission::new(app.clients.clone(), app.admission.clone()).with_scopes(true),
+        );
+        let mut request = scoped_post(&key, &["ballot:1"]);
+        request
+            .headers_mut()
+            .insert("freebird-expires", default.to_string().parse().unwrap());
+        assert_eq!(
+            admission_with_clock(off, request, move || Some(now))
+                .await
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+        let mut request = post(Some(&bearer(&key)));
+        request
+            .headers_mut()
+            .insert("freebird-expires", default.to_string().parse().unwrap());
+        assert_eq!(
+            admission_with_clock(app.clone(), request, move || Some(now))
+                .await
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(app.clients.list(now).unwrap()[0].issued, 2);
     }
 
     #[tokio::test]

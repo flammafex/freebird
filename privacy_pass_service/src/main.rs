@@ -444,6 +444,7 @@ struct IssuerRun<'a> {
     public_metadata: Option<bool>,
     /// The most tokens per admission in a generic batch; 1 turns batching off.
     batch_size: usize,
+    max_token_lifetime_hours: u64,
 }
 
 const POW_STATE: &str =
@@ -487,7 +488,11 @@ async fn serve_issuer(run: IssuerRun<'_>) -> Result<()> {
     } else {
         issuer
     };
-    let issuer = Arc::new(issuer.with_batch_size(run.batch_size));
+    let issuer = Arc::new(
+        issuer
+            .with_batch_size(run.batch_size)
+            .with_max_token_lifetime(run.max_token_lifetime_hours),
+    );
     let clients = match run.app {
         None => app_clients(dir)?,
         Some(false) => None,
@@ -499,7 +504,11 @@ async fn serve_issuer(run: IssuerRun<'_>) -> Result<()> {
         }
     };
     let app = clients.clone().map(|clients| {
-        Arc::new(AppAdmission::new(clients, store.clone()).with_scopes(metadata_on))
+        Arc::new(
+            AppAdmission::new(clients, store.clone())
+                .with_scopes(metadata_on)
+                .with_max_token_lifetime(run.max_token_lifetime_hours),
+        )
     });
     let pow_on = match run.pow {
         Some(enabled) => enabled,
@@ -1571,6 +1580,7 @@ async fn run(args: &[String]) -> Result<()> {
                 app: Some(config.app_admission),
                 public_metadata: Some(config.public_metadata),
                 batch_size: config.batch_size,
+                max_token_lifetime_hours: config.max_token_lifetime_hours,
             })
             .await
         }
@@ -1625,6 +1635,7 @@ async fn run(args: &[String]) -> Result<()> {
                 app: None,
                 public_metadata: None,
                 batch_size: 1,
+                max_token_lifetime_hours: 0,
             })
             .await
         }

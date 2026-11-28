@@ -198,10 +198,18 @@ impl AdmissionStore {
     /// Provisions a code that buys one type `0xDA7A` token for `scope` and nothing else.
     pub fn provision_scoped(&self, now: i64, scope: &[u8]) -> Result<String> {
         ensure!(valid_scope(scope), "invalid scope");
-        self.provision_for(now, Some(scope))
+        self.provision_for(now, Some((scope, None)))
     }
 
-    fn provision_for(&self, now: i64, scope: Option<&[u8]>) -> Result<String> {
+    pub fn provision_scoped_until(&self, now: i64, scope: &[u8], expires: u64) -> Result<String> {
+        ensure!(
+            valid_scope(scope) && expires > 0 && expires.is_multiple_of(3600),
+            "invalid scoped expiry"
+        );
+        self.provision_for(now, Some((scope, Some(expires))))
+    }
+
+    fn provision_for(&self, now: i64, scope: Option<(&[u8], Option<u64>)>) -> Result<String> {
         let expires_at = now.checked_add(86400).context("expiration overflow")?;
         let raw = random_secret()?;
         let mut state = self.state()?;
@@ -228,10 +236,28 @@ impl AdmissionStore {
         if !valid_scope(scope) {
             return Ok(false);
         }
-        self.consume_for(code, Some(scope), now)
+        self.consume_for(code, Some((scope, None)), now)
     }
 
-    fn consume_for(&self, code: &str, scope: Option<&[u8]>, now: i64) -> Result<bool> {
+    pub fn consume_scoped_until(
+        &self,
+        code: &str,
+        scope: &[u8],
+        expires: u64,
+        now: i64,
+    ) -> Result<bool> {
+        if !valid_scope(scope) || expires == 0 || !expires.is_multiple_of(3600) {
+            return Ok(false);
+        }
+        self.consume_for(code, Some((scope, Some(expires))), now)
+    }
+
+    fn consume_for(
+        &self,
+        code: &str,
+        scope: Option<(&[u8], Option<u64>)>,
+        now: i64,
+    ) -> Result<bool> {
         if code.len() != 43 || !code.is_ascii() {
             return Ok(false);
         }
@@ -291,13 +317,22 @@ fn invitation_hash(generation: &[u8; 32], raw: &[u8]) -> [u8; 32] {
 /// The stored hash for a code. An unscoped code hashes exactly 64 bytes, as before. A scoped
 /// code appends a label, the scope's one-byte length, and the scope, so the two kinds of input
 /// never coincide and a code matches only its own scope.
-fn code_hash(generation: &[u8; 32], raw: &[u8], scope: Option<&[u8]>) -> [u8; 32] {
+fn code_hash(generation: &[u8; 32], raw: &[u8], scope: Option<(&[u8], Option<u64>)>) -> [u8; 32] {
     match scope {
         None => invitation_hash(generation, raw),
-        Some(scope) => Sha256::new()
+        Some((scope, None)) => Sha256::new()
             .chain_update(generation)
             .chain_update(raw)
             .chain_update(b"freebird-scope-v1\0")
+            .chain_update([scope.len() as u8])
+            .chain_update(scope)
+            .finalize()
+            .into(),
+        Some((scope, Some(expires))) => Sha256::new()
+            .chain_update(generation)
+            .chain_update(raw)
+            .chain_update(b"freebird-scope-expiry-v1\0")
+            .chain_update(expires.to_be_bytes())
             .chain_update([scope.len() as u8])
             .chain_update(scope)
             .finalize()
@@ -316,6 +351,50 @@ mod tests {
         let generation = dir.path().join("generation");
         AdmissionStore::initialize(&db, &generation).unwrap();
         (dir, db, generation)
+    }
+
+    #[test]
+    fn expiry_scoped_codes_are_bound_to_exact_expiry_and_domain_separated() {
+        let _spawn_guard = crate::SPAWN_LOCK.blocking_read();
+        let (_dir, db, generation) = setup();
+        let store = AdmissionStore::open(db, generation).unwrap();
+        let code = store
+            .provision_scoped_until(1000, b"ballot:1", 86400)
+            .unwrap();
+        assert!(!store.consume(&code, 1000).unwrap());
+        assert!(!store.consume_scoped(&code, b"ballot:1", 1000).unwrap());
+        assert!(!store
+            .consume_scoped_until(&code, b"ballot:1", 90000, 1000)
+            .unwrap());
+        assert!(!store
+            .consume_scoped_until(&code, b"ballot:2", 86400, 1000)
+            .unwrap());
+        assert!(store
+            .consume_scoped_until(&code, b"ballot:1", 86400, 1000)
+            .unwrap());
+        let code = store.provision_scoped(1000, b"ballot:1").unwrap();
+        assert!(!store
+            .consume_scoped_until(&code, b"ballot:1", 86400, 1000)
+            .unwrap());
+        assert!(store.consume_scoped(&code, b"ballot:1", 1000).unwrap());
+        let code = store.provision(1000).unwrap();
+        assert!(!store
+            .consume_scoped_until(&code, b"ballot:1", 86400, 1000)
+            .unwrap());
+        assert!(store.consume(&code, 1000).unwrap());
+        let expected: [u8; 32] = Sha256::new()
+            .chain_update([1; 32])
+            .chain_update([2; 32])
+            .chain_update(b"freebird-scope-expiry-v1\0")
+            .chain_update(86400u64.to_be_bytes())
+            .chain_update([8])
+            .chain_update(b"ballot:1")
+            .finalize()
+            .into();
+        assert_eq!(
+            code_hash(&[1; 32], &[2; 32], Some((b"ballot:1", Some(86400)))),
+            expected
+        );
     }
 
     fn invitations(path: &Path) -> Vec<(Vec<u8>, i64)> {

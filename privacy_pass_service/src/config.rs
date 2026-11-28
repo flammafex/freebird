@@ -60,6 +60,7 @@ pub struct Settings {
     pub batch_size: u64,
     /// Type `0xDA7A` tokens that carry their scope as public metadata (experimental).
     pub public_metadata: bool,
+    pub max_token_lifetime_hours: u64,
     pub issuer_state: String,
     pub origin_state: String,
     pub issuer_listen: String,
@@ -91,6 +92,7 @@ impl Settings {
             app_admission: false,
             batch_size: 1,
             public_metadata: false,
+            max_token_lifetime_hours: 0,
             issuer_state: DEFAULT_ISSUER_STATE.to_owned(),
             origin_state: DEFAULT_ORIGIN_STATE.to_owned(),
             issuer_listen: DEFAULT_ISSUER_LISTEN.to_owned(),
@@ -146,6 +148,8 @@ batch_size = {batch_size}
 # with a separate key, which `setup` creates, and app admission can then request a code
 # for one scope by sending a `Freebird-Scope` header.
 public_metadata = {public_metadata}
+# Fetch-ahead scoped token lifetime cap: 0 disables expiry; otherwise 2..=2160 hours.
+max_token_lifetime_hours = {max_token_lifetime_hours}
 
 # Local state and loopback listeners. Each state directory belongs to one role.
 # Relative paths are resolved against the directory that contains this file.
@@ -179,6 +183,7 @@ backup_dir = "{backup_dir}"
             app_admission = self.app_admission,
             batch_size = self.batch_size,
             public_metadata = self.public_metadata,
+            max_token_lifetime_hours = self.max_token_lifetime_hours,
             issuer_state = self.issuer_state,
             origin_state = self.origin_state,
             issuer_listen = self.issuer_listen,
@@ -227,6 +232,8 @@ issuer_ca = "{issuer_ca}"
 issuer_address = "{issuer_address}"
 # Require metadata tokens on scoped routes (experimental).
 public_metadata = {public_metadata}
+# Fetch-ahead scoped token lifetime cap: 0 disables expiry; otherwise 2..=2160 hours.
+max_token_lifetime_hours = {max_token_lifetime_hours}
 "#,
             issuer_name = self.issuer_name,
             origin_name = self.origin_name,
@@ -239,6 +246,7 @@ public_metadata = {public_metadata}
             issuer_ca = self.issuer_ca,
             issuer_address = self.issuer_address,
             public_metadata = self.public_metadata,
+            max_token_lifetime_hours = self.max_token_lifetime_hours,
         )
     }
 }
@@ -254,6 +262,7 @@ pub struct Config {
     pub app_admission: bool,
     pub batch_size: usize,
     pub public_metadata: bool,
+    pub max_token_lifetime_hours: u64,
     pub issuer_state: PathBuf,
     pub origin_state: PathBuf,
     pub issuer_listen: SocketAddr,
@@ -318,6 +327,9 @@ impl Config {
                 ("app_admission", Value::Flag(v)) => settings.app_admission = v,
                 ("batch_size", Value::Number(v)) => settings.batch_size = v,
                 ("public_metadata", Value::Flag(v)) => settings.public_metadata = v,
+                ("max_token_lifetime_hours", Value::Number(v)) => {
+                    settings.max_token_lifetime_hours = v
+                }
                 ("issuer_state", Value::Text(v)) => settings.issuer_state = v,
                 ("origin_state", Value::Text(v)) => settings.origin_state = v,
                 ("issuer_listen", Value::Text(v)) => settings.issuer_listen = v,
@@ -331,11 +343,27 @@ impl Config {
                 ("issuer_address", Value::Text(v)) => settings.issuer_address = v,
                 ("backup_dir", Value::Text(v)) => settings.backup_dir = v,
                 (
-                    "roles" | "issuer_name" | "origin_name" | "browser_origin" | "pow"
-                    | "app_admission" | "issuer_state" | "origin_state" | "issuer_listen"
-                    | "origin_listen" | "issuer_user" | "origin_user" | "follow_issuer"
-                    | "issuer_directory" | "key_notice_hours" | "issuer_ca" | "issuer_address"
-                    | "backup_dir" | "batch_size" | "public_metadata",
+                    "roles"
+                    | "issuer_name"
+                    | "origin_name"
+                    | "browser_origin"
+                    | "pow"
+                    | "app_admission"
+                    | "issuer_state"
+                    | "origin_state"
+                    | "issuer_listen"
+                    | "origin_listen"
+                    | "issuer_user"
+                    | "origin_user"
+                    | "follow_issuer"
+                    | "issuer_directory"
+                    | "key_notice_hours"
+                    | "issuer_ca"
+                    | "issuer_address"
+                    | "backup_dir"
+                    | "batch_size"
+                    | "public_metadata"
+                    | "max_token_lifetime_hours",
                     _,
                 ) => return Err(wrong()),
                 _ => bail!("line {number}: unknown key `{key}`"),
@@ -352,6 +380,12 @@ impl Config {
     }
 
     pub fn from_settings(settings: &Settings, base: &Path) -> Result<Self> {
+        ensure!(settings.max_token_lifetime_hours == 0 || (2..=2160).contains(&settings.max_token_lifetime_hours),
+            "`max_token_lifetime_hours` must be 0 (off) or between 2 and 2160; 1 hour cannot guarantee an aligned expiry at least an hour away");
+        ensure!(
+            settings.max_token_lifetime_hours == 0 || settings.public_metadata,
+            "`max_token_lifetime_hours` requires `public_metadata = true`"
+        );
         let issuer = PublicName::parse(&settings.issuer_name).context("invalid `issuer_name`")?;
         let origin = PublicName::parse(&settings.origin_name).context("invalid `origin_name`")?;
         ensure!(
@@ -447,6 +481,7 @@ impl Config {
             app_admission: settings.app_admission,
             batch_size: usize::try_from(settings.batch_size)?,
             public_metadata: settings.public_metadata,
+            max_token_lifetime_hours: settings.max_token_lifetime_hours,
             issuer_state,
             origin_state,
             issuer_listen,
@@ -847,6 +882,42 @@ pub fn render_nginx(config: &Config, source: &str) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn token_lifetime_requires_metadata_and_zero_or_two_to_2160_hours() {
+        let mut settings = Settings::new("issuer.test", "origin.test");
+        assert_eq!(
+            Config::from_settings(&settings, Path::new("."))
+                .unwrap()
+                .max_token_lifetime_hours,
+            0
+        );
+        settings.max_token_lifetime_hours = 2;
+        assert!(Config::from_settings(&settings, Path::new("."))
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("requires"));
+        settings.public_metadata = true;
+        for hours in [0, 2, 2160] {
+            settings.max_token_lifetime_hours = hours;
+            let config = Config::parse(&settings.file_text(), Path::new(".")).unwrap();
+            assert_eq!(config.max_token_lifetime_hours, hours);
+        }
+        for hours in [1, 2161, u64::MAX] {
+            settings.max_token_lifetime_hours = hours;
+            assert!(Config::from_settings(&settings, Path::new(".")).is_err());
+        }
+        let mut settings = Settings::origin_only("issuer.test", "origin.test");
+        settings.public_metadata = true;
+        settings.max_token_lifetime_hours = 24;
+        assert_eq!(
+            Config::parse(&settings.file_text(), Path::new("."))
+                .unwrap()
+                .max_token_lifetime_hours,
+            24
+        );
+    }
 
     const EXAMPLE: &str = include_str!("../../deploy/freebird.conf.example");
 

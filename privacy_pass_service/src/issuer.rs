@@ -56,6 +56,7 @@ pub struct Issuer {
     history: Vec<Entry>,
     /// The most tokens one admission can buy in a generic batch; 1 turns batching off.
     batch_size: usize,
+    max_token_lifetime: u64,
 }
 
 impl Issuer {
@@ -109,6 +110,7 @@ impl Issuer {
             signers: Arc::new(Semaphore::new(SIGNER_CAPACITY)),
             history,
             batch_size: 1,
+            max_token_lifetime: 0,
         })
     }
 
@@ -284,6 +286,11 @@ impl Issuer {
         self
     }
 
+    pub fn with_max_token_lifetime(mut self, hours: u64) -> Self {
+        self.max_token_lifetime = hours.saturating_mul(SECONDS_PER_HOUR);
+        self
+    }
+
     /// The request body limit: one token request, or a full batch with its length prefix.
     pub fn body_limit(&self) -> usize {
         4096.max(8 + self.batch_size * TOKEN_REQUEST_LEN)
@@ -311,9 +318,18 @@ impl Issuer {
             Ok(request) => request,
             Err(_) => return StatusCode::BAD_REQUEST.into_response(),
         };
-        let Some(scope) = extended.extensions.freebird_scope().map(<[u8]>::to_vec) else {
+        let Some((scope, expires)) = extended.extensions.freebird_metadata() else {
             return StatusCode::BAD_REQUEST.into_response();
         };
+        match (self.max_token_lifetime, expires) {
+            (0, None) => {}
+            (max, Some(expires))
+                if max > 0
+                    && expires > now
+                    && now.checked_add(max).is_some_and(|limit| expires <= limit) => {}
+            _ => return StatusCode::BAD_REQUEST.into_response(),
+        }
+        let scope = scope.to_vec();
         let Some(index) = self.selected_metadata(now) else {
             return StatusCode::SERVICE_UNAVAILABLE.into_response();
         };
@@ -323,7 +339,7 @@ impl Issuer {
         }
         let keys = self.metadata_keys.clone();
         match self
-            .consume_and_sign(parts, now, Some(scope), move || {
+            .consume_and_sign(parts, now, Some((scope, expires)), move || {
                 keys[index]
                     .secret
                     .blind_sign(
@@ -452,7 +468,7 @@ impl Issuer {
         &self,
         parts: &Parts,
         now: u64,
-        scope: Option<Vec<u8>>,
+        scope: Option<(Vec<u8>, Option<u64>)>,
         sign: impl FnOnce() -> std::result::Result<T, StatusCode> + Send + 'static,
     ) -> std::result::Result<T, StatusCode> {
         let code = admission_code(parts)?;
@@ -468,7 +484,10 @@ impl Issuer {
             let _permit = permit;
             let now = i64::try_from(now).map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
             let consumed = match scope {
-                Some(scope) => admission.consume_scoped(&code, &scope, now),
+                Some((scope, None)) => admission.consume_scoped(&code, &scope, now),
+                Some((scope, Some(expires))) => {
+                    admission.consume_scoped_until(&code, &scope, expires, now)
+                }
                 None => admission.consume(&code, now),
             };
             match consumed {
@@ -697,6 +716,99 @@ mod tests {
             state,
             input,
         )
+    }
+
+    #[tokio::test]
+    async fn expiration_metadata_is_enforced_bound_to_admission_and_signed_in_full() {
+        let _spawn_guard = crate::SPAWN_LOCK.read().await;
+        let (_dir, issuer) = metadata_fixture(false);
+        let issuer = issuer.with_max_token_lifetime(2);
+        let public = &issuer.metadata_keys[0].public;
+        let extensions = Extensions::scope_with_expiry(b"ballot:1", 3600).unwrap();
+        let input = metadata_token_input(&[7; 32], &[8; 32], &public.key_id());
+        let (blinded_msg, state) = public.blind(&extensions.serialize(), &input).unwrap();
+        let extended = ExtendedTokenRequest {
+            request: MetadataTokenRequest {
+                truncated_token_key_id: public.key_id()[31],
+                blinded_msg,
+            },
+            extensions: extensions.clone(),
+        };
+        let code = issuer
+            .admission
+            .provision_scoped_until(T0 as i64, b"ballot:1", 3600)
+            .unwrap();
+        let mut wrong = extended.clone();
+        wrong.extensions = Extensions::scope_with_expiry(b"ballot:1", 7200).unwrap();
+        assert_eq!(
+            issue_at_with(&issuer, wrong.to_bytes(), &code, T0)
+                .await
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        wrong.extensions = Extensions::scope_with_expiry(b"ballot:1", 10800).unwrap();
+        assert_eq!(
+            issue_at_with(&issuer, wrong.to_bytes(), &code, T0)
+                .await
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            issue_at_with(&issuer, extended.to_bytes(), &code, 3600)
+                .await
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+        wrong.extensions = Extensions::scope(b"ballot:1").unwrap();
+        assert_eq!(
+            issue_at_with(&issuer, wrong.to_bytes(), &code, T0)
+                .await
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+        let response = issue_at_with(&issuer, extended.to_bytes(), &code, T0).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let signature: [u8; 256] = to_bytes(response.into_body(), 256)
+            .await
+            .unwrap()
+            .as_ref()
+            .try_into()
+            .unwrap();
+        let signature = public.finalize(state, &signature).unwrap();
+        public
+            .verify(&extensions.serialize(), &input, &signature)
+            .unwrap();
+        assert!(public
+            .verify(
+                &Extensions::scope(b"ballot:1").unwrap().serialize(),
+                &input,
+                &signature
+            )
+            .is_err());
+        assert!(public
+            .verify(
+                &Extensions::scope_with_expiry(b"ballot:1", 7200)
+                    .unwrap()
+                    .serialize(),
+                &input,
+                &signature
+            )
+            .is_err());
+        let code = issuer
+            .admission
+            .provision_scoped_until(T0 as i64, b"ballot:1", 3600)
+            .unwrap();
+        let issuer = issuer.with_max_token_lifetime(0);
+        assert_eq!(
+            issue_at_with(&issuer, extended.to_bytes(), &code, T0)
+                .await
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+        assert!(issuer
+            .admission
+            .consume_scoped_until(&code, b"ballot:1", 3600, T0 as i64)
+            .unwrap());
     }
 
     #[tokio::test]
@@ -1019,6 +1131,7 @@ mod tests {
             signers: Arc::new(Semaphore::new(SIGNER_CAPACITY)),
             history: Vec::new(),
             batch_size: 1,
+            max_token_lifetime: 0,
         };
         assert!(empty.directory_at(0).is_err());
         let code = adm.provision(0).unwrap();

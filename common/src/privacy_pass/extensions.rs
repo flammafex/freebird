@@ -10,6 +10,7 @@ use super::Error;
 
 /// Freebird's provisional, unregistered extension type for a scope.
 pub const FREEBIRD_SCOPE: u16 = 0xFB01;
+pub const EXPIRATION: u16 = 0x0001;
 /// A scope has 1 to 128 visible ASCII characters, matching the `Freebird-Scope` header rules.
 pub const MAX_SCOPE: usize = 128;
 
@@ -46,6 +47,45 @@ impl Extensions {
             extension_type: FREEBIRD_SCOPE,
             data: scope.to_vec(),
         }])
+    }
+
+    /// Builds the hour-precision expiration followed by one valid Freebird scope.
+    pub fn scope_with_expiry(scope: &[u8], expires: u64) -> Result<Self, Error> {
+        if expires == 0 || !expires.is_multiple_of(3600) {
+            return Err(Error);
+        }
+        let mut list = Self::scope(scope)?;
+        let mut data = 3600u64.to_be_bytes().to_vec();
+        data.extend_from_slice(&expires.to_be_bytes());
+        list.0.insert(
+            0,
+            Extension {
+                extension_type: EXPIRATION,
+                data,
+            },
+        );
+        Ok(list)
+    }
+
+    /// Recognizes exactly a scope, optionally preceded by a valid hour-precision expiry.
+    pub fn freebird_metadata(&self) -> Option<(&[u8], Option<u64>)> {
+        if let Some(scope) = self.freebird_scope() {
+            return Some((scope, None));
+        }
+        match self.0.as_slice() {
+            [expiration, scope]
+                if expiration.extension_type == EXPIRATION
+                    && expiration.data.len() == 16
+                    && scope.extension_type == FREEBIRD_SCOPE
+                    && valid_scope(&scope.data) =>
+            {
+                let precision = u64::from_be_bytes(expiration.data[..8].try_into().ok()?);
+                let expires = u64::from_be_bytes(expiration.data[8..].try_into().ok()?);
+                (precision == 3600 && expires > 0 && expires.is_multiple_of(3600))
+                    .then_some((scope.data.as_slice(), Some(expires)))
+            }
+            _ => None,
+        }
     }
 
     /// Returns the scope if the list is exactly one valid Freebird scope extension.
@@ -190,10 +230,54 @@ mod tests {
 
     proptest! {
         #[test]
+        fn expiry_metadata_round_trips(scope in "[!-~]{1,128}", hours in 1u64..=u64::MAX / 3600) {
+            let expires = hours * 3600;
+            let list = Extensions::scope_with_expiry(scope.as_bytes(), expires).unwrap();
+            prop_assert_eq!(list.freebird_metadata(), Some((scope.as_bytes(), Some(expires))));
+            prop_assert_eq!(list.freebird_scope(), None);
+            prop_assert_eq!(Extensions::parse(&list.serialize()).unwrap(), list);
+        }
+        #[test]
         fn parsing_arbitrary_bytes_never_panics(input in proptest::collection::vec(any::<u8>(), 0..=512)) {
             if let Ok(list) = Extensions::parse(&input) {
+                let _ = list.freebird_metadata();
                 prop_assert_eq!(list.serialize(), input);
             }
         }
+    }
+
+    #[test]
+    fn expiration_requires_exact_shape_precision_and_alignment() {
+        let good = Extensions::scope_with_expiry(b"ballot:1", 86400).unwrap();
+        assert_eq!(
+            good.entries()[0].data,
+            [3600u64.to_be_bytes(), 86400u64.to_be_bytes()].concat()
+        );
+        assert_eq!(
+            good.freebird_metadata(),
+            Some((b"ballot:1".as_slice(), Some(86400)))
+        );
+        assert_eq!(
+            Extensions::scope(b"ballot:1").unwrap().freebird_metadata(),
+            Some((b"ballot:1".as_slice(), None))
+        );
+        for expires in [0, 1, 3601, u64::MAX] {
+            assert!(Extensions::scope_with_expiry(b"x", expires).is_err());
+        }
+        assert!(Extensions::scope_with_expiry(b"bad scope", 3600).is_err());
+        for (precision, expires) in [(1u64, 86400u64), (3600, 0), (3600, 86401)] {
+            let mut bad = good.clone();
+            bad.0[0].data = [precision.to_be_bytes(), expires.to_be_bytes()].concat();
+            assert_eq!(bad.freebird_metadata(), None);
+        }
+        let mut bad = good.clone();
+        bad.0[0].data.pop();
+        assert_eq!(bad.freebird_metadata(), None);
+        let mut bad = good.clone();
+        bad.0.push(good.0[1].clone());
+        assert_eq!(bad.freebird_metadata(), None);
+        let mut bad = good.clone();
+        bad.0[1].data = b"bad scope".to_vec();
+        assert_eq!(bad.freebird_metadata(), None);
     }
 }

@@ -23,6 +23,8 @@ batch_size = 1
 # with a separate key, which `setup` creates, and app admission can then request a code
 # for one scope by sending a `Freebird-Scope` header.
 public_metadata = false
+# Fetch-ahead scoped token lifetime cap: 0 disables expiry; otherwise 2..=2160 hours.
+max_token_lifetime_hours = 0
 
 # Local state and loopback listeners. Each state directory belongs to one role.
 # Relative paths are resolved against the directory that contains this file.
