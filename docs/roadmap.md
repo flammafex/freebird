@@ -1,10 +1,10 @@
-# Freebird's roadmap follows what its applications need
+# Freebird's roadmap follows the needs of applications that use it
 
 Freebird is experimental. The independent cryptographic review described in [SECURITY.md](https://github.com/flammafex/freebird/blob/main/SECURITY.md) is the sole release blocker. None of these features is a release gate.
 
 ## Freebird implements selected Internet-Drafts as experimental options
 
-Freebird implements Privacy Pass drafts that its applications need, ahead of their publication as RFCs. Each draft keeps its own code path and settings, leaves the type-2 path unchanged, and pins one draft revision, so a later revision is a contained change. The independent review covers each draft that Freebird ships.
+Freebird implements Privacy Pass drafts that applications using Freebird need, ahead of their publication as RFCs. Each draft keeps its own code path and settings, leaves the type-2 path unchanged, and pins one draft revision, so a later revision is a contained change. The independent review covers each draft that Freebird ships.
 
 **Generic batched issuance** from [draft-ietf-privacypass-batched-tokens-10](https://datatracker.ietf.org/doc/draft-ietf-privacypass-batched-tokens/) is implemented for type `0x0002`. The operator sets `batch_size`, and one admission buys up to that many tokens in one request. Freebird's signer reproduces the draft's Appendix A.4 type-2 responses byte for byte, and the pinned `@cloudflare/privacypass-ts` 0.9.0 obtains and redeems a batch from a live Freebird Issuer. Remaining work: libFuzzer targets for the batch codecs, and a demo that obtains several tokens per solved puzzle.
 
