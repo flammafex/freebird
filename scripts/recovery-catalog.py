@@ -108,6 +108,11 @@ def run(action, issuer, origin, catalog):
         require(not catalog.is_relative_to(state.parent))
     expected = dict(format_version=1, issuer=history(issuer, True),
                     origin=history(origin, False))
+    with sqlite3.connect(origin.as_uri() + "?mode=ro", uri=True) as connection:
+        lifetime = connection.execute(
+            "SELECT max_token_lifetime FROM metadata WHERE singleton=1").fetchone()[0]
+    integer(lifetime)
+    expected["origin_max_token_lifetime"] = lifetime
     metadata = issuer.with_name("issuer-metadata-keys.sqlite")
     if metadata.exists():
         expected["issuer_metadata"] = history(metadata, True, 55930)

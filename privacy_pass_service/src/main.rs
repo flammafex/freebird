@@ -542,6 +542,7 @@ async fn serve_origin(
     bind: SocketAddr,
     follower: Option<Follower>,
     public_metadata: Option<bool>,
+    max_token_lifetime_hours: Option<u64>,
 ) -> Result<()> {
     let db = dir.join("origin.sqlite");
     let now = unix_now()?;
@@ -570,8 +571,14 @@ async fn serve_origin(
                 "cannot open origin (invalid configuration/state or already owned)",
             )
         })?;
-    let metadata_on =
-        public_metadata.unwrap_or_else(|| status.keys.iter().any(|key| key.token_type == 55930));
+    if let Some(hours) = max_token_lifetime_hours {
+        origin.check_max_token_lifetime_hours(hours).map_err(|_| {
+            "max_token_lifetime_hours cannot change after setup; set it before running setup"
+        })?;
+    }
+    let metadata_on = public_metadata.unwrap_or_else(|| {
+        status.max_token_lifetime > 0 || status.keys.iter().any(|key| key.token_type == 55930)
+    });
     let origin = Arc::new(origin.with_public_metadata(metadata_on, now)
         .map_err(|_| "public_metadata requires an active metadata Origin key; set public_metadata before running setup")?);
     if let Some(follower) = follower {
@@ -1125,11 +1132,12 @@ async fn setup_origin(path: &Path, config: &Config, created: bool) -> Result<()>
         .min_by_key(|key| key.not_before);
     state_parent(origin, owner)?;
     fresh_directory(origin)?;
-    Origin::initialize(
+    Origin::initialize_with_max_token_lifetime(
         origin.join("origin.sqlite"),
         origin.join("context"),
         &current.spki,
         current.key_id,
+        config.max_token_lifetime_hours,
     )
     .map_err(|error| {
         surface(
@@ -1268,11 +1276,12 @@ fn setup_both(path: &Path, config: &Config, created: bool) -> Result<()> {
 
     let origin = config.origin_state.as_path();
     fresh_directory(origin)?;
-    Origin::initialize(
+    Origin::initialize_with_max_token_lifetime(
         origin.join("origin.sqlite"),
         origin.join("context"),
         &spki,
         key_id,
+        config.max_token_lifetime_hours,
     )
     .map_err(|error| {
         surface(
@@ -1598,6 +1607,7 @@ async fn run(args: &[String]) -> Result<()> {
                 config.origin_listen,
                 follower,
                 Some(config.public_metadata),
+                Some(config.max_token_lifetime_hours),
             )
             .await
         }
@@ -1645,6 +1655,7 @@ async fn run(args: &[String]) -> Result<()> {
                 issuer_name,
                 origin_name,
                 loopback_bind(bind)?,
+                None,
                 None,
                 None,
             )
@@ -1716,6 +1727,39 @@ mod tests {
         for value in ["", "-1", "+1", "1e3", " 1", "0x10"] {
             assert!(parse_seconds(value).is_err());
         }
+    }
+
+    #[tokio::test]
+    async fn serving_refuses_changed_stored_token_lifetime() {
+        use super::*;
+        let dir = tempfile::tempdir().unwrap();
+        let key = freebird_crypto::privacy_pass::SecretKey::generate()
+            .unwrap()
+            .public_key()
+            .unwrap();
+        Origin::initialize_with_max_token_lifetime(
+            dir.path().join("origin.sqlite"),
+            dir.path().join("context"),
+            key.to_spki(),
+            key.key_id(),
+            48,
+        )
+        .unwrap();
+        let error = serve_origin(
+            dir.path(),
+            "issuer.test",
+            "origin.test",
+            "127.0.0.1:0".parse().unwrap(),
+            None,
+            Some(true),
+            Some(0),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            error,
+            "max_token_lifetime_hours cannot change after setup; set it before running setup"
+        );
     }
 
     #[tokio::test]

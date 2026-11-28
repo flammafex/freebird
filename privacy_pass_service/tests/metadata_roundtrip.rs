@@ -10,7 +10,7 @@ use freebird_common::privacy_pass::{
     public_metadata::{
         ExtendedTokenRequest, MetadataToken, MetadataTokenRequest, METADATA_TOKEN_TYPE,
     },
-    TokenChallenge,
+    PresentedToken, TokenChallenge,
 };
 use freebird_crypto::public_metadata::{MetadataPublicKey, MetadataSecretKey};
 use freebird_privacy_pass_service::{
@@ -37,6 +37,124 @@ async fn protected(router: &Router, scope: &str, authorization: Option<&str>) ->
         .call(request.body(Body::empty()).unwrap())
         .await
         .unwrap()
+}
+
+#[tokio::test]
+async fn fetch_ahead_issue_then_redeem_thirty_hours_later_and_expire() {
+    let dir = tempfile::tempdir().unwrap();
+    let t0 = 500_000 * 3600 + 1000;
+    let expires = (t0 / 3600 + 40) * 3600;
+    let keys = dir.path().join("issuer-keys.sqlite");
+    let metadata_keys = dir.path().join("issuer-metadata-keys.sqlite");
+    let db = dir.path().join("origin.sqlite");
+    let context = dir.path().join("context");
+    let admission_db = dir.path().join("admission.sqlite");
+    let generation = dir.path().join("generation");
+    KeyStore::initialize(&keys).unwrap();
+    let genesis = KeyStore::open(&keys)
+        .unwrap()
+        .manifest(t0)
+        .unwrap()
+        .keys
+        .remove(0);
+    let secret = MetadataSecretKey::from_pkcs8(include_bytes!(
+        "../../common/test-fixtures/privacy-pass/partially-blind-rsa-02-test-key.pk8"
+    ))
+    .unwrap();
+    let public = secret.public_key().unwrap();
+    MetadataKeyStore::initialize_with_key_at(&metadata_keys, secret, t0).unwrap();
+    Origin::initialize_with_max_token_lifetime(&db, &context, &genesis.spki, genesis.key_id, 48)
+        .unwrap();
+    Origin::install_first_key(
+        &db,
+        METADATA_TOKEN_TYPE,
+        public.to_spki(),
+        public.key_id(),
+        t0 / 3600 * 3600,
+        t0,
+    )
+    .unwrap();
+    let origin = Origin::open(&db, &context, "issuer.test", "origin.test")
+        .unwrap()
+        .with_public_metadata(true, t0)
+        .unwrap();
+    AdmissionStore::initialize(&admission_db, &generation).unwrap();
+    let admission = Arc::new(AdmissionStore::open(&admission_db, &generation).unwrap());
+    let issuer = Issuer::open(
+        &keys,
+        admission.clone(),
+        "issuer.test",
+        "https://issuer.test/private-token/issue",
+        t0,
+    )
+    .unwrap()
+    .with_metadata_keys(&metadata_keys, t0)
+    .unwrap()
+    .with_max_token_lifetime(48);
+    let scope = Some(b"ballot:1".as_slice());
+    let header = origin
+        .request_presented_at(None, scope, t0)
+        .unwrap()
+        .unwrap();
+    let encoded = header
+        .strip_prefix("PrivateToken challenge=\"")
+        .unwrap()
+        .split('"')
+        .next()
+        .unwrap();
+    let challenge = TokenChallenge::parse(&Base64Url::decode_vec(encoded).unwrap()).unwrap();
+    let extensions = Extensions::scope_with_expiry(b"ballot:1", expires).unwrap();
+    let mut tokens = Vec::new();
+    for nonce in [1, 2] {
+        let mut token = MetadataToken {
+            nonce: [nonce; 32],
+            challenge_digest: challenge.digest(),
+            token_key_id: public.key_id(),
+            authenticator: [0; 256],
+        };
+        let (blinded_msg, state) = public
+            .blind(&extensions.serialize(), &token.token_input())
+            .unwrap();
+        let extended = ExtendedTokenRequest {
+            request: MetadataTokenRequest {
+                truncated_token_key_id: public.key_id()[31],
+                blinded_msg,
+            },
+            extensions: extensions.clone(),
+        };
+        let code = admission
+            .provision_scoped_until(t0 as i64, b"ballot:1", expires)
+            .unwrap();
+        let (parts, _) = Request::builder()
+            .header(header::CONTENT_TYPE, "application/private-token-request")
+            .header("Freebird-Admission", code)
+            .body(Body::empty())
+            .unwrap()
+            .into_parts();
+        let response = issuer.issue_at(&parts, &extended.to_bytes(), t0).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let response: [u8; 256] = to_bytes(response.into_body(), 256)
+            .await
+            .unwrap()
+            .as_ref()
+            .try_into()
+            .unwrap();
+        token.authenticator = public.finalize(state, &response).unwrap();
+        tokens.push(PresentedToken::Metadata(token, extensions.clone()));
+    }
+    // None maps to HTTP 200 in the router; use the supplied-clock API for this drill.
+    assert!(origin
+        .request_presented_at(Some(&tokens[0]), scope, t0 + 30 * 3600)
+        .unwrap()
+        .is_none());
+    assert!(origin
+        .request_presented_at(Some(&tokens[0]), scope, t0 + 30 * 3600)
+        .unwrap()
+        .is_some());
+    assert!(origin
+        .request_presented_at(Some(&tokens[1]), scope, expires)
+        .unwrap()
+        .is_some());
 }
 
 #[tokio::test]

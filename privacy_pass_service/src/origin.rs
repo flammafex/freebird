@@ -47,7 +47,8 @@ const SCHEMA_V3: &str = "CREATE TABLE metadata (
         version INTEGER NOT NULL CHECK(version=3),
         secret_hash BLOB NOT NULL,
         high_water INTEGER NOT NULL CHECK(high_water>=0),
-        names BLOB);
+        names BLOB,
+        max_token_lifetime INTEGER NOT NULL DEFAULT 0 CHECK(max_token_lifetime>=0));
      CREATE TABLE origin_keys (
         key_id BLOB PRIMARY KEY NOT NULL CHECK(length(key_id)=32),
         spki BLOB NOT NULL,
@@ -71,6 +72,7 @@ pub struct Origin {
     issuer: String,
     name: String,
     public_metadata: bool,
+    max_token_lifetime: u64,
 }
 
 /// Keeps the connection and the parsed key schedule under one lock, so a request sees the
@@ -112,6 +114,7 @@ pub struct OriginKeyRecord {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OriginStatus {
+    pub max_token_lifetime: u64,
     /// Key states are based on this supplied time in seconds.
     pub now: u64,
     /// This stored time in seconds is the lower bound for clock readings that update the store.
@@ -273,6 +276,7 @@ fn invalidate_context_for_restore_inner(
         );
     }
     let (hash, high, names) = read_metadata(&tx)?;
+    let lifetime = read_lifetime(&tx)?;
     ensure!(
         hash == Sha256::digest(secret)[..],
         "invalid Origin metadata"
@@ -323,7 +327,10 @@ fn invalidate_context_for_restore_inner(
     ensure!(read_keys(&tx)? == keys, "Origin keys changed");
     let (hash, floor, pinned) = read_metadata(&tx)?;
     ensure!(
-        hash == Sha256::digest(fresh)[..] && floor == now && pinned == names,
+        hash == Sha256::digest(fresh)[..]
+            && floor == now
+            && pinned == names
+            && read_lifetime(&tx)? == lifetime,
         "Origin metadata changed unexpectedly"
     );
     let count: i64 = tx.query_row(
@@ -412,7 +419,17 @@ fn read_metadata(db: &Connection) -> Result<(Vec<u8>, u64, Option<Vec<u8>>)> {
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
     )?;
     check_version(version)?;
+    read_lifetime(db)?;
     Ok((hash, u64::try_from(high)?, names))
+}
+
+fn read_lifetime(db: &Connection) -> Result<u64> {
+    let seconds: i64 = db.query_row(
+        "SELECT max_token_lifetime FROM metadata WHERE singleton=1",
+        [],
+        |row| row.get(0),
+    )?;
+    u64::try_from(seconds).context("invalid Origin max_token_lifetime")
 }
 
 /// Return all keys in ascending order by activation hour after checking their structure
@@ -482,6 +499,8 @@ fn read_keys(db: &Connection) -> Result<Vec<StoredKey>> {
 /// The function reads key metadata one row at a time and checks replay rules in SQL.
 /// Requests use public keys that were parsed when the store opened.
 fn validate_replay(db: &Connection) -> Result<()> {
+    let lifetime = read_lifetime(db)?;
+    let (_, high_water, _) = read_metadata(db)?;
     let exists = |sql: &str| -> Result<bool> { Ok(db.query_row(sql, [], |r| r.get(0))?) };
     for sql in [
         "SELECT EXISTS(SELECT 1 FROM challenges WHERE
@@ -527,6 +546,7 @@ fn validate_replay(db: &Connection) -> Result<()> {
         let hour = u64::try_from(row.get::<_, i64>(1)?)?;
         let retired: i64 = row.get(2)?;
         let token_type: u16 = row.get(3)?;
+        let fetch_ahead = token_type == METADATA_TOKEN_TYPE && lifetime > 0;
         ensure!(
             matches!(token_type, 2 | METADATA_TOKEN_TYPE),
             "corrupt Origin token type"
@@ -555,7 +575,7 @@ fn validate_replay(db: &Connection) -> Result<()> {
             // cannot overflow a SQLite integer.
             let limit = i64::try_from(
                 hour.checked_mul(HOUR)
-                    .and_then(|s| s.checked_add(GRACE))
+                    .and_then(|s| s.checked_add(if fetch_ahead { lifetime } else { GRACE }))
                     .context("successor deadline overflow")?,
             )?;
             let outlives: bool = db.query_row(
@@ -569,6 +589,43 @@ fn validate_replay(db: &Connection) -> Result<()> {
                 "corrupt Origin store: superseded key replay row outlives successor grace"
             );
         }
+        if fetch_ahead {
+            // Offline validation deliberately cannot tie this row to its scope.
+            // Redemption enforces the scope binding; recovery rotates the secret
+            // and thereby invalidates all pre-recovery fetch-ahead tokens.
+            let successor: Option<i64> = db.query_row(
+                "SELECT MIN(activation_hour) FROM origin_keys WHERE token_type=55930 AND activation_hour>?1",
+                [i64::try_from(hour)?], |row| row.get(0),
+            )?;
+            let base = match successor {
+                Some(hour) => u64::try_from(hour)?
+                    .checked_mul(HOUR)
+                    .context("successor overflow")?,
+                None => high_water,
+            };
+            let invalid: bool = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM challenges WHERE key_id=?1)
+                 OR EXISTS(SELECT 1 FROM spent WHERE key_id=?1 AND
+                 (deadline<=0 OR deadline%3600<>0 OR deadline>?2))",
+                params![
+                    key_id.as_slice(),
+                    i64::try_from(
+                        base.checked_add(lifetime)
+                            .context("expiry bound overflow")?
+                    )?
+                ],
+                |row| row.get(0),
+            )?;
+            ensure!(!invalid, "corrupt Origin fetch-ahead replay row");
+            previous = Some((key_id, hour));
+            continue;
+        }
+        let aligned_spend: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM spent WHERE key_id=?1 AND deadline%3600=0)",
+            [key_id.as_slice()],
+            |row| row.get(0),
+        )?;
+        ensure!(!aligned_spend, "corrupt Origin hourly spend deadline");
         // A key's first challenge expires one hour and `GRACE` seconds after activation.
         // If that deadline is too large to store, installation is allowed but
         // replay rows for the key are rejected.
@@ -908,9 +965,15 @@ fn retire_typed_in(
             k.token_type == token_type && !k.retired && k.hour > target.hour && k.hour <= now / HOUR
         })
         .context("origin key has no active successor")?;
+    let lifetime = if token_type == METADATA_TOKEN_TYPE {
+        read_lifetime(tx)?
+    } else {
+        0
+    };
     let retire_at = successor
         .hour
         .checked_mul(HOUR)
+        .and_then(|s| s.checked_add(lifetime))
         .and_then(|s| s.checked_add(GRACE))
         .and_then(|s| s.checked_add(RETIRE_MARGIN))
         .context("retirement deadline overflow")?;
@@ -968,7 +1031,7 @@ fn system_now() -> Result<u64> {
 }
 
 /// Use the activation schedule and `hour` to report each key's state without changing the store.
-fn derive(keys: &[StoredKey], hour: u64) -> Vec<OriginKeyRecord> {
+fn derive(keys: &[StoredKey], hour: u64, lifetime: u64) -> Vec<OriginKeyRecord> {
     keys.iter()
         .map(|key| {
             let advertising = keys
@@ -996,13 +1059,27 @@ fn derive(keys: &[StoredKey], hour: u64) -> Vec<OriginKeyRecord> {
                 activation_hour: key.hour,
                 state,
                 issuance_end,
-                acceptance_deadline: issuance_end.map(|end| end + GRACE),
+                acceptance_deadline: issuance_end.map(|end| {
+                    end.saturating_add(if key.token_type == METADATA_TOKEN_TYPE {
+                        lifetime
+                    } else {
+                        0
+                    })
+                    .saturating_add(GRACE)
+                }),
             }
         })
         .collect()
 }
 
 impl Origin {
+    pub fn check_max_token_lifetime_hours(&self, hours: u64) -> Result<()> {
+        ensure!(
+            hours.checked_mul(HOUR) == Some(self.max_token_lifetime),
+            "max_token_lifetime_hours cannot change after setup; set it before running setup"
+        );
+        Ok(())
+    }
     pub fn public_metadata_enabled(&self) -> bool {
         self.public_metadata
     }
@@ -1152,6 +1229,27 @@ impl Origin {
         genesis_spki: &[u8],
         expected_key_id: [u8; 32],
     ) -> Result<()> {
+        Self::initialize_with_max_token_lifetime(
+            db_path,
+            context_secret_path,
+            genesis_spki,
+            expected_key_id,
+            0,
+        )
+    }
+
+    pub fn initialize_with_max_token_lifetime(
+        db_path: impl AsRef<Path>,
+        context_secret_path: impl AsRef<Path>,
+        genesis_spki: &[u8],
+        expected_key_id: [u8; 32],
+        hours: u64,
+    ) -> Result<()> {
+        ensure!(
+            hours == 0 || (2..=2160).contains(&hours),
+            "invalid max_token_lifetime_hours"
+        );
+        let lifetime = i64::try_from(hours * HOUR)?;
         let db_path = db_path.as_ref();
         let secret_path = context_secret_path.as_ref();
         checked_key(genesis_spki, expected_key_id)?;
@@ -1178,8 +1276,8 @@ impl Origin {
         require_plain_schema(&tx)?;
         tx.execute_batch(SCHEMA_V3)?;
         tx.execute(
-            "INSERT INTO metadata VALUES(1,3,?1,0,NULL)",
-            params![&Sha256::digest(secret)[..]],
+            "INSERT INTO metadata VALUES(1,3,?1,0,NULL,?2)",
+            params![&Sha256::digest(secret)[..], lifetime],
         )?;
         // Activate the first key at hour 0 in the same transaction so that the
         // store always has a key.
@@ -1231,6 +1329,7 @@ impl Origin {
             }
         }
         let stored = read_keys(&tx)?;
+        let max_token_lifetime = read_lifetime(&tx)?;
         tx.commit()?;
         let keys = live_keys(&stored, 2)?;
         let metadata_keys = live_keys(&stored, METADATA_TOKEN_TYPE)?;
@@ -1246,6 +1345,7 @@ impl Origin {
             issuer: issuer_name.into(),
             name: origin_name.into(),
             public_metadata: false,
+            max_token_lifetime,
         })
     }
 
@@ -1260,11 +1360,13 @@ impl Origin {
         let tx = db.transaction()?;
         let (_, high, _) = read_metadata(&tx)?;
         let keys = read_keys(&tx)?;
+        let lifetime = read_lifetime(&tx)?;
         tx.commit()?;
         Ok(OriginStatus {
+            max_token_lifetime: lifetime,
             now,
             high_water: high,
-            keys: derive(&keys, now / HOUR),
+            keys: derive(&keys, now / HOUR, lifetime),
         })
     }
 
@@ -1342,11 +1444,13 @@ impl Origin {
         let tx = store.conn.transaction()?;
         let (_, high, _) = read_metadata(&tx)?;
         let keys = read_keys(&tx)?;
+        let lifetime = read_lifetime(&tx)?;
         tx.commit()?;
         Ok(OriginStatus {
+            max_token_lifetime: lifetime,
             now,
             high_water: high,
-            keys: derive(&keys, now / HOUR),
+            keys: derive(&keys, now / HOUR, lifetime),
         })
     }
 
@@ -1384,6 +1488,10 @@ impl Origin {
 
     /// Requires the store's context secret and pinned names to match this process.
     fn check_metadata(&self, tx: &Connection) -> Result<()> {
+        ensure!(
+            read_lifetime(tx)? == self.max_token_lifetime,
+            "Origin max_token_lifetime changed while serving"
+        );
         let (hash, _, pinned) = read_metadata(tx)?;
         ensure!(
             hash == Sha256::digest(self.secret)[..]
@@ -1404,6 +1512,14 @@ impl Origin {
     }
 
     fn challenge_scoped(&self, now: u64, scope: Option<&[u8]>) -> Result<(TokenChallenge, u64)> {
+        if self.public_metadata && self.max_token_lifetime > 0 {
+            if let Some(scope) = scope {
+                return Ok((
+                    self.fetch_ahead_challenge(scope)?,
+                    now.checked_add(HOUR).context("clock overflow")?,
+                ));
+            }
+        }
         let hour = now / HOUR;
         let deadline = hour
             .checked_add(1)
@@ -1411,6 +1527,20 @@ impl Origin {
             .and_then(|s| s.checked_add(GRACE))
             .context("clock overflow")?;
         Ok((self.challenge_for(hour, scope)?, deadline))
+    }
+
+    fn fetch_ahead_challenge(&self, scope: &[u8]) -> Result<TokenChallenge> {
+        ensure!(valid_scope(scope), "invalid scope");
+        let mut mac = Hmac::<Sha256>::new_from_slice(&self.secret)?;
+        mac.update(b"freebird-pp-fetch-ahead-v1");
+        mac.update(&[u8::try_from(scope.len())?]);
+        mac.update(scope);
+        Ok(TokenChallenge::new_typed(
+            METADATA_TOKEN_TYPE,
+            &self.issuer,
+            &mac.finalize().into_bytes(),
+            &self.name,
+        )?)
     }
 
     /// Use the same challenge formula for issuance and redemption so that they
@@ -1571,13 +1701,21 @@ impl Origin {
             metadata_keys,
         } = &mut *store;
         let metadata = self.public_metadata && scope.is_some();
+        let fetch_ahead = metadata && self.max_token_lifetime > 0;
         let keys = if metadata { metadata_keys } else { keys };
         let expected_extensions = if metadata {
             Some(Extensions::scope(scope.context("missing scope")?)?)
         } else {
             None
         };
-        let token = if extensions == expected_extensions.as_ref() {
+        let expiry = extensions
+            .and_then(|extensions| extensions.freebird_metadata())
+            .and_then(|(token_scope, expiry)| {
+                (Some(token_scope) == scope).then_some(expiry).flatten()
+            });
+        let token = if (fetch_ahead && expiry.is_some())
+            || (!fetch_ahead && extensions == expected_extensions.as_ref())
+        {
             token
         } else {
             None
@@ -1596,16 +1734,45 @@ impl Origin {
         let mut accepted = false;
         if let Some(token) = token {
             if let Some(live) = keys.iter().find(|k| k.key_id == token.token_key_id) {
-                let deadline: Option<i64> = tx
-                    .query_row(
+                let deadline: Option<i64> = if fetch_ahead {
+                    let expires = expiry.context("missing expiry")?;
+                    let successor = keys
+                        .iter()
+                        .filter(|key| key.hour > live.hour)
+                        .min_by_key(|key| key.hour);
+                    if now < expires
+                        && now
+                            .checked_add(self.max_token_lifetime)
+                            .is_some_and(|limit| expires <= limit)
+                        && successor.is_none_or(|next| {
+                            next.hour
+                                .checked_mul(HOUR)
+                                .and_then(|start| start.checked_add(self.max_token_lifetime))
+                                .is_some_and(|limit| expires <= limit)
+                        })
+                    {
+                        Some(i64::try_from(expires)?)
+                    } else {
+                        None
+                    }
+                } else {
+                    tx.query_row(
                         "SELECT deadline FROM challenges WHERE key_id=?1 AND digest=?2",
                         params![live.key_id.as_slice(), token.challenge_digest.as_slice()],
                         |r| r.get(0),
                     )
-                    .optional()?;
+                    .optional()?
+                };
                 if let Some(deadline) = deadline {
                     if now_sql < deadline
-                        && self.issued_for(&token.challenge_digest, deadline, scope)
+                        && (if fetch_ahead {
+                            token.challenge_digest
+                                == self
+                                    .fetch_ahead_challenge(scope.context("missing scope")?)?
+                                    .digest()
+                        } else {
+                            self.issued_for(&token.challenge_digest, deadline, scope)
+                        })
                         && live.key.verify(token, extensions)
                     {
                         accepted = tx.execute(
@@ -1626,14 +1793,17 @@ impl Origin {
         } else {
             let advertising = advertising(keys, now / HOUR).context("no advertising origin key")?;
             let (challenge, deadline) = self.challenge_scoped(now, scope)?;
-            tx.execute(
-                "INSERT OR IGNORE INTO challenges VALUES(?1,?2,?3)",
-                params![
-                    advertising.key_id.as_slice(),
-                    challenge.digest().as_slice(),
-                    i64::try_from(deadline)?
-                ],
-            )?;
+            if !fetch_ahead {
+                tx.execute(
+                    "INSERT OR IGNORE INTO challenges VALUES(?1,?2,?3)",
+                    params![
+                        advertising.key_id.as_slice(),
+                        challenge.digest().as_slice(),
+                        i64::try_from(deadline)?
+                    ],
+                )?;
+            }
+            // Only suggest the scope. The client adds the expiry returned with its code.
             Some(match expected_extensions {
                 Some(extensions) => build_challenge_header_with_extensions(
                     &challenge,
@@ -1830,6 +2000,309 @@ mod tests {
             )
         };
         Ok(freebird_crypto::public_metadata::MetadataSecretKey::from_pkcs8(der)?)
+    }
+
+    type FetchFixture = (
+        tempfile::TempDir,
+        PathBuf,
+        PathBuf,
+        Origin,
+        freebird_crypto::public_metadata::MetadataSecretKey,
+    );
+
+    fn fetch_fixture() -> Result<FetchFixture> {
+        let dir = tempfile::tempdir()?;
+        let (db, context) = paths(dir.path());
+        let (_, ordinary) = signer()?;
+        Origin::initialize_with_max_token_lifetime(
+            &db,
+            &context,
+            ordinary.to_spki(),
+            ordinary.key_id(),
+            48,
+        )?;
+        let secret = metadata_signer(false)?;
+        let public = secret.public_key()?;
+        Origin::install_first_key(
+            &db,
+            METADATA_TOKEN_TYPE,
+            public.to_spki(),
+            public.key_id(),
+            S,
+            S,
+        )?;
+        let origin =
+            Origin::open(&db, &context, "issuer", "origin")?.with_public_metadata(true, S)?;
+        Ok((dir, db, context, origin, secret))
+    }
+
+    fn fetched_token(
+        secret: &freebird_crypto::public_metadata::MetadataSecretKey,
+        challenge: &TokenChallenge,
+        scope: &[u8],
+        expiry: Option<u64>,
+        nonce: u8,
+    ) -> Result<PresentedToken> {
+        let public = secret.public_key()?;
+        let extensions = match expiry {
+            Some(expires) => Extensions::scope_with_expiry(scope, expires)?,
+            None => Extensions::scope(scope)?,
+        };
+        let mut token = freebird_common::privacy_pass::public_metadata::MetadataToken {
+            nonce: [nonce; 32],
+            challenge_digest: challenge.digest(),
+            token_key_id: public.key_id(),
+            authenticator: [0; 256],
+        };
+        let (request, state) = public.blind(&extensions.serialize(), &token.token_input())?;
+        token.authenticator = public.finalize(
+            state,
+            &secret.blind_sign(&extensions.serialize(), &request)?,
+        )?;
+        Ok(PresentedToken::Metadata(token, extensions))
+    }
+
+    #[test]
+    fn fetch_ahead_challenges_redeem_later_and_prune_at_expiry_plus_margin() -> Result<()> {
+        let _spawn_guard = crate::SPAWN_LOCK.blocking_read();
+        let (_dir, db, _context, origin, secret) = fetch_fixture()?;
+        origin.check_max_token_lifetime_hours(48)?;
+        assert_eq!(
+            origin
+                .check_max_token_lifetime_hours(0)
+                .unwrap_err()
+                .to_string(),
+            "max_token_lifetime_hours cannot change after setup; set it before running setup"
+        );
+        let scope = Some(b"ballot:1".as_slice());
+        let first = origin.request_presented_at(None, scope, S)?.unwrap();
+        assert_eq!(
+            first,
+            origin.request_presented_at(None, scope, S + 1)?.unwrap()
+        );
+        assert!(first.contains("max-age=3600"));
+        assert_eq!(
+            key_row_counts(&read_only(&db)?, secret.public_key()?.key_id())?,
+            (0, 0)
+        );
+        let challenge = origin.fetch_ahead_challenge(b"ballot:1")?;
+        let mut expected = Hmac::<Sha256>::new_from_slice(&origin.secret)?;
+        expected.update(b"freebird-pp-fetch-ahead-v1");
+        expected.update(&[8]);
+        expected.update(b"ballot:1");
+        assert_eq!(
+            challenge,
+            TokenChallenge::new_typed(
+                METADATA_TOKEN_TYPE,
+                "issuer",
+                &expected.finalize().into_bytes(),
+                "origin"
+            )?
+        );
+        assert_eq!(challenge, origin.challenge_scoped(S + 30 * HOUR, scope)?.0);
+        assert_ne!(challenge, origin.fetch_ahead_challenge(b"ballot:2")?);
+        let expires = S + 40 * HOUR;
+        let token = fetched_token(&secret, &challenge, b"ballot:1", Some(expires), 1)?;
+        let unused = fetched_token(&secret, &challenge, b"ballot:1", Some(expires), 2)?;
+        assert!(origin
+            .request_presented_at(Some(&token), scope, S + 30 * HOUR)?
+            .is_none());
+        assert!(origin
+            .request_presented_at(Some(&token), scope, S + 30 * HOUR)?
+            .is_some());
+        assert!(origin
+            .request_presented_at(Some(&unused), scope, expires)?
+            .is_some());
+        origin.request_presented_at(None, scope, expires + 119)?;
+        assert_eq!(
+            key_row_counts(&read_only(&db)?, secret.public_key()?.key_id())?,
+            (0, 1)
+        );
+        origin.request_presented_at(None, scope, expires + 120)?;
+        assert_eq!(
+            key_row_counts(&read_only(&db)?, secret.public_key()?.key_id())?,
+            (0, 0)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn fetch_ahead_rejects_wrong_scope_hourly_scope_only_and_excess_lifetime() -> Result<()> {
+        let _spawn_guard = crate::SPAWN_LOCK.blocking_read();
+        let (_dir, db, _context, origin, secret) = fetch_fixture()?;
+        let scope = Some(b"ballot:1".as_slice());
+        let challenge = origin.fetch_ahead_challenge(b"ballot:1")?;
+        let scope_only = fetched_token(&secret, &challenge, b"ballot:1", None, 1)?;
+        let wrong_scope = fetched_token(
+            &secret,
+            &origin.fetch_ahead_challenge(b"ballot:2")?,
+            b"ballot:2",
+            Some(S + 40 * HOUR),
+            2,
+        )?;
+        let hourly = fetched_token(
+            &secret,
+            &origin.challenge_for(S / HOUR, scope)?,
+            b"ballot:1",
+            Some(S + 40 * HOUR),
+            3,
+        )?;
+        let too_far = fetched_token(&secret, &challenge, b"ballot:1", Some(S + 49 * HOUR), 4)?;
+        for token in [scope_only, wrong_scope, hourly, too_far] {
+            assert!(origin
+                .request_presented_at(Some(&token), scope, S)?
+                .is_some());
+        }
+        let invalid_type = PresentedToken::Blind(Token {
+            nonce: [0; 32],
+            challenge_digest: challenge.digest(),
+            token_key_id: secret.public_key()?.key_id(),
+            authenticator: [0; 256],
+        });
+        assert!(origin
+            .request_presented_at(Some(&invalid_type), scope, S)?
+            .is_some());
+        assert_eq!(
+            key_row_counts(&read_only(&db)?, secret.public_key()?.key_id())?,
+            (0, 0)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn fetch_ahead_old_keys_survive_successor_and_retire_only_after_lifetime() -> Result<()> {
+        let _spawn_guard = crate::SPAWN_LOCK.blocking_read();
+        let (_dir, db, _context, origin, secret) = fetch_fixture()?;
+        let next = metadata_signer(true)?.public_key()?;
+        let activation = S + 2 * HOUR;
+        origin.install_key_typed_live_at(
+            METADATA_TOKEN_TYPE,
+            next.to_spki(),
+            next.key_id(),
+            activation,
+            S,
+        )?;
+        let challenge = origin.fetch_ahead_challenge(b"ballot:1")?;
+        let token = fetched_token(
+            &secret,
+            &challenge,
+            b"ballot:1",
+            Some(activation + 47 * HOUR),
+            1,
+        )?;
+        assert!(origin
+            .request_presented_at(Some(&token), Some(b"ballot:1"), activation + HOUR)?
+            .is_none());
+        let excessive = fetched_token(
+            &secret,
+            &challenge,
+            b"ballot:1",
+            Some(activation + 49 * HOUR),
+            2,
+        )?;
+        assert!(origin
+            .request_presented_at(Some(&excessive), Some(b"ballot:1"), activation + HOUR)?
+            .is_some());
+        let key_id = secret.public_key()?.key_id();
+        let status = origin.status_live(activation + HOUR)?;
+        assert_eq!(
+            status
+                .keys
+                .iter()
+                .find(|key| key.key_id == key_id)
+                .unwrap()
+                .acceptance_deadline,
+            Some(activation + 48 * HOUR + GRACE)
+        );
+        let retire_at = activation + 48 * HOUR + 420;
+        assert!(origin
+            .retire_key_typed_live_at(METADATA_TOKEN_TYPE, key_id, retire_at - 1)
+            .is_err());
+        origin.retire_key_typed_live_at(METADATA_TOKEN_TYPE, key_id, retire_at)?;
+        assert_eq!(key_row_counts(&read_only(&db)?, key_id)?, (0, 0));
+        Ok(())
+    }
+
+    #[test]
+    fn fetch_ahead_replay_validation_rejects_invalid_deadlines_and_challenges() -> Result<()> {
+        let _spawn_guard = crate::SPAWN_LOCK.blocking_read();
+        let (_dir, db, _context, origin, secret) = fetch_fixture()?;
+        let key_id = secret.public_key()?.key_id();
+        for deadline in [S + 49 * HOUR, S + HOUR + GRACE, 0] {
+            let mut conn = raw(&db)?;
+            let tx = conn.transaction()?;
+            plant_spend(&tx, key_id, [5; 32], [7; 32], i64::try_from(deadline)?)?;
+            assert!(validate_replay(&tx).is_err());
+        }
+        {
+            let mut conn = raw(&db)?;
+            let tx = conn.transaction()?;
+            tx.execute(
+                "INSERT INTO challenges VALUES(?1,?2,?3)",
+                params![
+                    key_id.as_slice(),
+                    &[5u8; 32][..],
+                    i64::try_from(S + HOUR + GRACE)?
+                ],
+            )?;
+            assert!(validate_replay(&tx).is_err());
+        }
+        let next = metadata_signer(true)?.public_key()?;
+        let activation = S + 2 * HOUR;
+        origin.install_key_typed_live_at(
+            METADATA_TOKEN_TYPE,
+            next.to_spki(),
+            next.key_id(),
+            activation,
+            S,
+        )?;
+        origin.request_presented_at(None, Some(b"ballot:1"), activation + 10 * HOUR)?;
+        let mut conn = raw(&db)?;
+        let tx = conn.transaction()?;
+        plant_spend(
+            &tx,
+            key_id,
+            [5; 32],
+            [7; 32],
+            i64::try_from(activation + 49 * HOUR)?,
+        )?;
+        assert!(
+            validate_replay(&tx).is_err(),
+            "successor bound, not only high-water bound"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn fetch_ahead_recovery_invalidates_spent_and_unspent_tokens_even_if_spends_are_lost(
+    ) -> Result<()> {
+        let _spawn_guard = crate::SPAWN_LOCK.blocking_read();
+        let (_dir, db, context, origin, secret) = fetch_fixture()?;
+        let scope = Some(b"ballot:1".as_slice());
+        let challenge = origin.fetch_ahead_challenge(b"ballot:1")?;
+        let spent = fetched_token(&secret, &challenge, b"ballot:1", Some(S + 40 * HOUR), 1)?;
+        let unused = fetched_token(&secret, &challenge, b"ballot:1", Some(S + 40 * HOUR), 2)?;
+        assert!(origin
+            .request_presented_at(Some(&spent), scope, S)?
+            .is_none());
+        drop(origin);
+        invalidate_context_for_restore(&db, &context, S + 1)?;
+        // Simulate restored pre-redemption replay state: neither token has a spend.
+        raw(&db)?.execute("DELETE FROM spent", [])?;
+        let origin =
+            Origin::open(&db, &context, "issuer", "origin")?.with_public_metadata(true, S + 1)?;
+        assert_ne!(challenge, origin.fetch_ahead_challenge(b"ballot:1")?);
+        assert!(origin
+            .request_presented_at(Some(&spent), scope, S + 1)?
+            .is_some());
+        assert!(origin
+            .request_presented_at(Some(&unused), scope, S + 1)?
+            .is_some());
+        assert_eq!(
+            key_row_counts(&read_only(&db)?, secret.public_key()?.key_id())?,
+            (0, 0)
+        );
+        Ok(())
     }
 
     #[test]

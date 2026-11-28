@@ -29,8 +29,10 @@ class CatalogTests(unittest.TestCase):
             path.parent.mkdir()
         for path, issuer in ((self.issuer, True), (self.origin, False)):
             with closing(sqlite3.connect(path)) as db, db:
-                db.execute("CREATE TABLE metadata(singleton INTEGER, version INTEGER, high_water INTEGER)")
-                db.execute("INSERT INTO metadata VALUES(1,?,100)", (2 if issuer else 3,))
+                db.execute("CREATE TABLE metadata(singleton INTEGER, version INTEGER, high_water INTEGER" +
+                           (")" if issuer else ", max_token_lifetime INTEGER)"))
+                db.execute("INSERT INTO metadata VALUES(1,?,100" + (")" if issuer else ",0)"),
+                           (2 if issuer else 3,))
                 db.execute("CREATE TABLE " + ("keys(key_id BLOB, spki BLOB, activation_hour INTEGER, pkcs8 BLOB)"
                            if issuer else "origin_keys(key_id BLOB, spki BLOB, activation_hour INTEGER, retired INTEGER, token_type INTEGER)"))
                 for n in (1, 2):
@@ -152,12 +154,19 @@ class CatalogTests(unittest.TestCase):
             db.execute("INSERT INTO origin_keys VALUES(?,?,1,0,55930)",
                        (b"m" * 32, b"metadata-public"))
         self.cli("check", False)
+
         self.catalog.unlink()
         self.cli("record")
         self.cli("check")
         rows = json.loads(self.catalog.read_text())["origin"]
         self.assertTrue(any(row["token_type"] == 55930 for row in rows))
         self.mutate(self.origin, "DELETE FROM origin_keys WHERE token_type=55930")
+        self.cli("check", False)
+
+    def test_origin_lifetime_is_part_of_the_catalog(self):
+        self.cli("record")
+        self.assertEqual(json.loads(self.catalog.read_text())["origin_max_token_lifetime"], 0)
+        self.mutate(self.origin, "UPDATE metadata SET max_token_lifetime=172800")
         self.cli("check", False)
 
 

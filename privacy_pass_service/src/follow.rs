@@ -178,6 +178,7 @@ pub fn plan_typed(
         .cloned()
         .collect();
     let status = OriginStatus {
+        max_token_lifetime: status.max_token_lifetime,
         now: status.now,
         high_water: status.high_water,
         keys: status
@@ -200,8 +201,8 @@ pub fn plan_typed(
     for key in &status.keys {
         if key.state == OriginKeyState::Verifying
             && key
-                .issuance_end
-                .and_then(|end| end.checked_add(RETIRE_AFTER))
+                .acceptance_deadline
+                .and_then(|end| end.checked_add(RETIRE_AFTER - 300))
                 .is_some_and(|due| now >= due)
         {
             return Plan {
@@ -542,6 +543,7 @@ mod tests {
 
     fn status(now: u64, keys: Vec<OriginKeyRecord>) -> OriginStatus {
         OriginStatus {
+            max_token_lifetime: 0,
             now,
             high_water: 0,
             keys,
@@ -573,6 +575,25 @@ mod tests {
             entry["not-before"] = at.into();
         }
         entry
+    }
+
+    #[test]
+    fn fetch_ahead_metadata_retirement_waits_for_stored_lifetime() {
+        let (old, current) = (key(), key());
+        let lifetime = 48 * HOUR;
+        let mut old = record(&old, 0, OriginKeyState::Verifying, Some(S));
+        old.token_type = 55930;
+        old.acceptance_deadline = Some(S + lifetime + 300);
+        let id = old.key_id;
+        let mut current = record(&current, S / HOUR, OriginKeyState::Advertising, None);
+        current.token_type = 55930;
+        let mut status = status(S + 420, vec![old, current]);
+        status.max_token_lifetime = lifetime;
+        assert_eq!(plan_typed(&[], &status, HOUR, 55930).step, Step::Idle);
+        status.now = S + lifetime + 419;
+        assert_eq!(plan_typed(&[], &status, HOUR, 55930).step, Step::Idle);
+        status.now += 1;
+        assert_eq!(plan_typed(&[], &status, HOUR, 55930).step, Step::Retire(id));
     }
 
     #[test]

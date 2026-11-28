@@ -117,6 +117,24 @@ fn advance_with_metadata_stage(
             "the {pending} key is already scheduled for {at} UTC Unix seconds, too soon to give the {missing} key {} hours' notice; run rotate again after {} to rotate both series", config.key_notice / HOUR, at.saturating_add(ORIGIN_RETIRE_AFTER));
     }
     let origin = origin_db(config);
+    if start && (normal_at.is_none() || (metadata.is_some() && metadata_at.is_none())) {
+        let status = Origin::status(&origin, now)
+            .context("cannot open the Origin's keys; stop the Origin first")?;
+        if let Some(ready) = status
+            .keys
+            .iter()
+            .filter(|_| config.public_metadata && status.max_token_lifetime > 0)
+            .filter(|key| {
+                (key.token_type == 2 || config.public_metadata)
+                    && key.state == OriginKeyState::Verifying
+            })
+            .filter_map(|key| key.acceptance_deadline.map(|end| end.saturating_add(120)))
+            .filter(|ready| *ready > now)
+            .max()
+        {
+            bail!("the previous rotation finishes at {ready}; run rotate again after that time");
+        }
+    }
     let mut report = advance_series(&store, config, now, start, at, |store, now| {
         store.stage(now)
     })?;
@@ -159,8 +177,8 @@ fn advance_series<K: KeyKind>(
             continue;
         }
         let due = key
-            .issuance_end
-            .is_some_and(|end| now >= end.saturating_add(ORIGIN_RETIRE_AFTER));
+            .acceptance_deadline
+            .is_some_and(|end| now >= end.saturating_add(120));
         if key.state == OriginKeyState::Verifying && due {
             Origin::retire_key_typed(&origin, K::TOKEN_TYPE, key.key_id, now)
                 .with_context(|| format!("cannot retire Origin key {}", hex(&key.key_id)))?;
@@ -192,8 +210,8 @@ fn advance_series<K: KeyKind>(
             .find(|key| key.token_type == K::TOKEN_TYPE && key.state == OriginKeyState::Verifying)
         {
             let ready = key
-                .issuance_end
-                .map_or(now, |end| end.saturating_add(ORIGIN_RETIRE_AFTER));
+                .acceptance_deadline
+                .map_or(now, |end| end.saturating_add(120));
             bail!("the previous rotation finishes at {ready}; run rotate again after that time");
         }
         // Continue with a key that an interrupted run staged, or stage a new one.
@@ -343,6 +361,13 @@ pub fn catalog(issuer_db: &Path, origin_db: &Path) -> Result<Value> {
         "issuer": history(issuer_db, true, 2)?,
         "origin": history(origin_db, false, 3)?,
     });
+    let db = Connection::open_with_flags(origin_db, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let lifetime: i64 = db.query_row(
+        "SELECT max_token_lifetime FROM metadata WHERE singleton=1",
+        [],
+        |row| row.get(0),
+    )?;
+    catalog["origin_max_token_lifetime"] = json!(integer(lifetime)?);
     let metadata = issuer_db.with_file_name("issuer-metadata-keys.sqlite");
     if metadata.try_exists()? {
         catalog["issuer_metadata"] = json!(history(&metadata, true, 55930)?);
@@ -496,6 +521,11 @@ fn retirement_due_for(catalog: &Value, now: u64, metadata: bool) -> bool {
                     && other["retired"] == false
                     && next
                         .saturating_mul(HOUR)
+                        .saturating_add(if key["token_type"] == 55930 {
+                            catalog["origin_max_token_lifetime"].as_u64().unwrap_or(0)
+                        } else {
+                            0
+                        })
                         .saturating_add(ORIGIN_RETIRE_AFTER)
                         <= now
             })
@@ -522,10 +552,16 @@ mod tests {
 
     /// Builds a both-roles store pair in a temporary directory, as `setup` does.
     fn fixture() -> (tempfile::TempDir, Config) {
+        fixture_with_lifetime(0)
+    }
+
+    fn fixture_with_lifetime(hours: u64) -> (tempfile::TempDir, Config) {
         let dir = tempfile::tempdir().unwrap();
         let mut settings = Settings::new("issuer.test", "origin.test");
         settings.issuer_state = "issuer".into();
         settings.origin_state = "origin".into();
+        settings.public_metadata = hours > 0;
+        settings.max_token_lifetime_hours = hours;
         let config = Config::from_settings(&settings, dir.path()).unwrap();
         for state in [&config.issuer_state, &config.origin_state] {
             DirBuilder::new().mode(0o700).create(state).unwrap();
@@ -541,11 +577,12 @@ mod tests {
             let key = store.manifest(0).unwrap().keys.remove(0);
             (key.key_id, key.spki)
         };
-        Origin::initialize(
+        Origin::initialize_with_max_token_lifetime(
             origin_db(&config),
             config.origin_state.join("context"),
             &spki,
             key_id,
+            hours,
         )
         .unwrap();
         (dir, config)
@@ -567,7 +604,11 @@ mod tests {
     }
 
     fn metadata_fixture() -> (tempfile::TempDir, Config) {
-        let (dir, mut config) = fixture();
+        metadata_fixture_with_lifetime(0)
+    }
+
+    fn metadata_fixture_with_lifetime(hours: u64) -> (tempfile::TempDir, Config) {
+        let (dir, mut config) = fixture_with_lifetime(hours);
         config.public_metadata = true;
         let secret = metadata_key(false);
         let public = secret.public_key().unwrap();
@@ -587,6 +628,43 @@ mod tests {
         )
         .unwrap();
         (dir, config)
+    }
+
+    #[test]
+    fn fetch_ahead_retirement_delays_both_series_next_rotation_and_due() {
+        let _spawn_guard = crate::SPAWN_LOCK.blocking_read();
+        let (dir, config) = metadata_fixture_with_lifetime(48);
+        let report = advance_with_metadata_stage(&config, T0, true, |store, now| {
+            store.stage_key(now, metadata_key(true))
+        })
+        .unwrap();
+        let at = report.started.unwrap().1;
+        let retired = advance(&config, at + 420, false).unwrap();
+        assert_eq!(retired.retired_origin.len(), 1);
+        assert!(retired.metadata_retired_origin.is_empty());
+        let root = dir.path().join("backups");
+        DirBuilder::new().mode(0o700).create(&root).unwrap();
+        backup(&config, &root, at + 420).unwrap();
+        assert!(!due(&config, &root, at + 420).unwrap());
+        let before = catalog(&issuer_db(&config), &origin_db(&config)).unwrap();
+        assert_eq!(before["origin_max_token_lifetime"], 48 * HOUR);
+        let error = advance(&config, at + 421, true).unwrap_err().to_string();
+        assert!(error.contains("previous rotation finishes"));
+        assert_eq!(
+            before,
+            catalog(&issuer_db(&config), &origin_db(&config)).unwrap(),
+            "neither series stages a key early"
+        );
+        let due_at = at + 48 * HOUR + 420;
+        assert!(!due(&config, &root, due_at - 1).unwrap());
+        assert!(due(&config, &root, due_at).unwrap());
+        assert_eq!(
+            advance(&config, due_at, false)
+                .unwrap()
+                .metadata_retired_origin
+                .len(),
+            1
+        );
     }
 
     #[test]
