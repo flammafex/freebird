@@ -1,5 +1,30 @@
 # The Freebird browser package obtains and redeems type-2 tokens
 
+## Obtain several tokens with one admission
+
+`obtainTokens(challengeHeader, { issuer, admission, count, ...options })`
+uses the same challenge validation, transport settings and admission callback
+as `obtainToken`. Set `count` to an integer from 2 to 64; the Issuer must
+explicitly enable batching with a sufficient `batch_size`.
+
+```js
+import { obtainTokens, authorizationHeader } from './src/index.mjs';
+const tokens = await obtainTokens(challengeHeader, {
+  issuer: 'https://issuer.example', admission: code, count: 4,
+});
+// Present each token at most once, using authorizationHeader(tokens[i]).
+```
+
+This experimental API implements draft-ietf-privacypass-batched-tokens-10
+Section 7 QUIC-varint framing, with independent type-2 blinding states.
+One admission buys the whole batch. The result is an array of padded
+base64url tokens in request order, omitting refused (absent) entries.
+It does not retry issuance or redeem automatically. Keep tokens and codes
+out of logs and URLs; do not reuse an admission after a network failure.
+The pinned privacypass-ts 0.9.0 generic batch API is wire-compatible for
+type 2: the interop harness tests four-token issuance, finalization and
+individual redemption/replay.
+
 This experimental ESM package obtains and redeems Freebird Privacy Pass type-2
 tokens in a secure browser context with Web Crypto and Fetch. Use the package
 from a Git checkout because it is **private and unpublished**.

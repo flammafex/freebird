@@ -34,9 +34,10 @@ The optional [browser demo](docs/demo.md) lets anyone solve an ALTCHA proof-of-w
 Browser access and the puzzle are separate settings, so a browser page can use invitations or app-admission codes without exposing a public puzzle.
 Proof-of-work raises the cost of collecting admissions but does not establish that a solver is a unique person.
 
-Freebird does not support batching, renewal, a non-consuming token-check endpoint, or a token expiration extension.
+Freebird implements generic batched issuance from draft-ietf-privacypass-batched-tokens-10 as an experimental option: one admission can buy up to `batch_size` tokens in one request.
+It does not support renewal, a non-consuming token-check endpoint, or a token expiration extension.
 It does not provide a general-purpose browser client, published binaries or packages, a published container image, a Kubernetes manifest, or a production authorization deployment.
-The [roadmap](docs/roadmap.md) lists planned work, including batched issuance after publication of its RFC.
+The [roadmap](docs/roadmap.md) lists the Internet-Drafts that Freebird implements and plans to implement next.
 
 ## Three crates separate parsing, signing, and serving
 

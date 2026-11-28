@@ -73,6 +73,7 @@ Run `install-origin-key` first and then `activate-issuer-key` with the same whol
 An Origin with `follow_issuer = true` skips the manual Origin step. It reads the Issuer directory, installs an announced key whose `not-before` is a whole hour at least `key_notice_hours` away, and retires the superseded key at `S+420`.
 Whoever can serve the directory, through the Issuer, its TLS certificate, or DNS for a remote Issuer, can add a key that the Origin accepts. The notice period, the one-pending-key rule, and logging limit a brief takeover but do not prevent it.
 `rotate` and `retire` apply the same offline rules with both services stopped, then write a cold backup and catalog under `backup_dir`. The catalog protects a restore only if `backup_dir` lives outside every snapshot that could be restored with the host.
+Generic batched issuance implements an Internet-Draft, draft-ietf-privacypass-batched-tokens-10, not an RFC. With `batch_size` above 1, one admission buys up to that many tokens, which multiplies the effect of every admission policy and app cap. The Issuer sees how many tokens arrive together.
 Following a remote Issuer puts an HTTPS client (`reqwest` with `rustls` and Web PKI roots) in the Origin, which the independent review must cover.
 
 Run `retire-issuer-key` once `now >= S` to remove the superseded private material.

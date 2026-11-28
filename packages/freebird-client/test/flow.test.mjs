@@ -35,6 +35,19 @@ const issuer = peer.available
 const origin = peer.available ? new pp.publicVerif.Origin(PSS) : undefined;
 const spki = peer.available ? await pp.publicVerif.getPublicKeyBytes(keys.publicKey) : undefined;
 
+test('obtainTokens: mock Issuer finalization and wrong media type', { skip }, async () => {
+  const w = world();
+  const tokens = await freebird.obtainTokens(w.challengeHeader, {
+    issuer: ISSUER_ORIGIN, admission: newCode(), count: 4, fetch: w.fetch,
+  });
+  assert.equal(tokens.length, 4);
+  assert.equal(new Set(tokens).size, 4);
+  const wrong = world({ batchMediaType: 'application/json' });
+  await assert.rejects(freebird.obtainTokens(wrong.challengeHeader, {
+    issuer: ISSUER_ORIGIN, admission: newCode(), count: 2, fetch: wrong.fetch,
+  }), /media type/);
+});
+
 // Set options to vary Issuer or Origin responses and check how the client handles each failure.
 function world(options = {}) {
   const log = {
@@ -89,6 +102,20 @@ function world(options = {}) {
       return ok ? new Response('protected', { status: 200 }) : new Response(null, { status: 401 });
     }
     if (url.href === ISSUE_URL) {
+      if (headers.get('content-type') === 'application/private-token-generic-batch-request') {
+        const { batchPayload, frameBatch } = await import('../src/batch.mjs');
+        const body = batchPayload(init.body);
+        const responses = [];
+        for (let i = 0; i < body.length; i += 259) {
+          const request = pp.publicVerif.TokenRequest.deserialize(pp.TOKEN_TYPES.BLIND_RSA,
+            Uint8Array.from(body.slice(i, i + 259)));
+          const response = await issuer.issue(request);
+          responses.push(1, 0, 2, ...response.serialize());
+        }
+        return new Response(frameBatch(Uint8Array.from(responses)), {
+          headers: { 'content-type': options.batchMediaType ?? 'application/private-token-generic-batch-response' },
+        });
+      }
       log.issuances++;
       const code = headers.get('freebird-admission');
       if (options.issuanceStatus) {

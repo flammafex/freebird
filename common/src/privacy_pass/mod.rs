@@ -290,5 +290,7 @@ pub fn parse_authorization_header(header: &str) -> Result<Token, Error> {
     }
 }
 
+pub mod batch;
+
 #[cfg(test)]
 mod tests;

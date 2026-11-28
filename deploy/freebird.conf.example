@@ -15,6 +15,9 @@ browser_origin = ""
 # `setup` creates. Setting one to false turns it off even if its state exists.
 pow = false
 app_admission = false
+# The most tokens that one admission can buy in a single generic batch request, following
+# draft-ietf-privacypass-batched-tokens-10 (experimental). 1 turns batching off.
+batch_size = 1
 
 # Local state and loopback listeners. Each state directory belongs to one role.
 # Relative paths are resolved against the directory that contains this file.

@@ -397,6 +397,8 @@ struct IssuerRun<'a> {
     browser: Option<BrowserOrigin>,
     pow: Option<bool>,
     app: Option<bool>,
+    /// The most tokens per admission in a generic batch; 1 turns batching off.
+    batch_size: usize,
 }
 
 const POW_STATE: &str =
@@ -426,7 +428,7 @@ async fn serve_issuer(run: IssuerRun<'_>) -> Result<()> {
             "cannot open issuer (invalid configuration, key, or state; or no active key)",
         )
     })?;
-    let issuer = Arc::new(issuer);
+    let issuer = Arc::new(issuer.with_batch_size(run.batch_size));
     let clients = match run.app {
         None => app_clients(dir)?,
         Some(false) => None,
@@ -1400,6 +1402,7 @@ async fn run(args: &[String]) -> Result<()> {
                 browser: config.browser_origin.clone(),
                 pow: Some(config.pow),
                 app: Some(config.app_admission),
+                batch_size: config.batch_size,
             })
             .await
         }
@@ -1451,6 +1454,7 @@ async fn run(args: &[String]) -> Result<()> {
                 browser,
                 pow: None,
                 app: None,
+                batch_size: 1,
             })
             .await
         }

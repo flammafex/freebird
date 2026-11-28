@@ -30,7 +30,7 @@ The protocol uses the following rules for token encoding and key handling:
 | Role | Surface | Contract |
 | --- | --- | --- |
 | Issuer | `GET /.well-known/private-token-issuer-directory` | This route serves an RFC 9578 JSON directory as `application/private-token-issuer-directory`. It includes `issuer-request-uri` and `token-keys` with type `2` and canonical SPKI in padded base64url. The cache lifetime follows the key policy. |
-| Issuer | `POST /private-token/issue` | This route accepts one 259-byte RFC request with `Content-Type: application/private-token-request`. A successful response contains 256 bytes with `Content-Type: application/private-token-response`. An unsupported type, key suffix, or length returns 422. The route accepts neither a JSON wrapper nor a batch. |
+| Issuer | `POST /private-token/issue` | This route accepts one 259-byte RFC request with `Content-Type: application/private-token-request`. A successful response contains 256 bytes with `Content-Type: application/private-token-response`. An unsupported type, key suffix, or length returns 422. The route accepts no JSON wrapper. With `batch_size` above 1, it also accepts a generic batch as described below. |
 | Origin | `GET /private-token/protected` | A request without a valid token receives 401 with RFC 9577 `WWW-Authenticate: PrivateToken challenge="...", token-key="...", max-age=...`. A request with one accepted `Authorization: PrivateToken token="..."` receives 200. The route is a reference protected resource, not a generic token-check endpoint. |
 
 HTTP authentication uses padded base64url values and quotes them when the syntax requires it. Scheme and parameter names are case-insensitive.
@@ -51,7 +51,7 @@ All signing routes must enforce admission. Issuance, renewal, batch, or administ
 
 ## The Issuer consumes admission before signing
 
-One invitation permits one signing attempt, not a batch. The Issuer validates the request and atomically consumes the invitation in a crash-durable transaction before signing.
+One invitation permits one signing attempt, or one generic batch of at most `batch_size` attempts when batching is enabled. The Issuer validates the request and atomically consumes the invitation in a crash-durable transaction before signing.
 Only one of several concurrent contenders can consume an invitation. A lost response or crash can consume it, and the Issuer must not refund an uncertain signing attempt.
 Do not cache the blind response with the invitation or link it to a redeemed token. This is Freebird policy, not a standardized Privacy Pass quota.
 
@@ -180,4 +180,13 @@ The end-to-end implementation must meet these criteria:
 Independent security review of the selected RSA backend and protocol integration, including timing and fault defenses, is the sole release blocker. Passing the end-to-end checks does not establish production readiness.
 
 Freebird implements only token type `0x0002`. It excludes type `0x0001` by design: those tokens are privately verifiable, so an Origin would need the Issuer's private key, which breaks the rule that Origins hold only public keys and rules out Origins on other hosts.
-The contract also excludes batch issuance until its RFC is published, draft extensions for expiration or metadata, tokens that name no Origin or several Origins, a token check that does not spend the token, and HSM guarantees.
+The contract also excludes draft extensions for expiration or metadata until they are implemented, tokens that name no Origin or several Origins, a token check that does not spend the token, and HSM guarantees.
+
+## Generic batches follow draft-ietf-privacypass-batched-tokens-10
+
+With `batch_size` set to N between 2 and 64, the issuance route also accepts `Content-Type: application/private-token-generic-batch-request`, as specified in Section 7 of draft-ietf-privacypass-batched-tokens-10. This is an experimental extension; a later revision may change the wire format.
+The body is a vector with a QUIC variable-length integer length prefix holding RFC 9578 `TokenRequest`s. The response, `application/private-token-generic-batch-response`, holds one optional entry per request, in request order.
+One `Freebird-Admission` code buys the whole batch. The Issuer refuses a batch with more than N entries, a malformed body, or no entry that it can issue, with 422 and without consuming the code. A body larger than a full batch, 8 + 259·N bytes or 4096 if that is larger, is refused with 413 before it is parsed.
+Entries of another token type, or for a key other than the selected one, are returned absent, as the draft allows. The Issuer commits the code's removal before signing, and a lost response consumes it.
+The Origin needs no change: each token in a batch is an ordinary type-2 token for the same challenge and redeems once.
+The Issuer sees how many tokens arrive together. Freebird's clients request exactly N so that the size does not distinguish them.

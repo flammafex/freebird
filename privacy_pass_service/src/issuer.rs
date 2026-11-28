@@ -17,7 +17,10 @@ use axum::{
     Router,
 };
 use base64ct::{Base64Url, Base64UrlUnpadded, Encoding};
-use freebird_common::privacy_pass::TokenRequest;
+use freebird_common::privacy_pass::{
+    batch::{self, GenericRequestEntry},
+    TokenRequest, TokenResponse, TOKEN_REQUEST_LEN,
+};
 use std::{
     path::Path,
     sync::{
@@ -46,6 +49,8 @@ pub struct Issuer {
     /// Every key with a start time, in start order, including retired keys. The published
     /// history lists the ones that have started.
     history: Vec<Entry>,
+    /// The most tokens one admission can buy in a generic batch; 1 turns batching off.
+    batch_size: usize,
 }
 
 impl Issuer {
@@ -96,6 +101,7 @@ impl Issuer {
             request_url,
             signers: Arc::new(Semaphore::new(SIGNER_CAPACITY)),
             history,
+            batch_size: 1,
         })
     }
 
@@ -207,18 +213,31 @@ impl Issuer {
             .into_response()
     }
 
-    /// Uses `now` to select a single signing key and checks that the request targets it before consuming admission.
+    /// Allows generic batched issuance of up to `batch_size` tokens per admission
+    /// (draft-ietf-privacypass-batched-tokens-10). A size of 1 keeps batching off.
+    pub fn with_batch_size(mut self, batch_size: usize) -> Self {
+        self.batch_size = batch_size.max(1);
+        self
+    }
+
+    /// The request body limit: one token request, or a full batch with its length prefix.
+    pub fn body_limit(&self) -> usize {
+        4096.max(8 + self.batch_size * TOKEN_REQUEST_LEN)
+    }
+
+    /// Dispatches on the media type: a single RFC 9578 request, or a generic batch when enabled.
     pub async fn issue_at(&self, parts: &Parts, bytes: &[u8], now: u64) -> Response {
-        let mut media = parts.headers.get_all(header::CONTENT_TYPE).iter();
-        if media
-            .next()
-            .and_then(|v| v.to_str().ok())
-            .map(|s| s.eq_ignore_ascii_case(REQUEST_MEDIA))
-            != Some(true)
-            || media.next().is_some()
-        {
-            return StatusCode::UNSUPPORTED_MEDIA_TYPE.into_response();
+        if only_media(parts, REQUEST_MEDIA) {
+            self.issue_one_at(parts, bytes, now).await
+        } else if self.batch_size > 1 && only_media(parts, batch::REQUEST_MEDIA_TYPE) {
+            self.issue_batch_at(parts, bytes, now).await
+        } else {
+            StatusCode::UNSUPPORTED_MEDIA_TYPE.into_response()
         }
+    }
+
+    /// Uses `now` to select a single signing key and checks that the request targets it before consuming admission.
+    async fn issue_one_at(&self, parts: &Parts, bytes: &[u8], now: u64) -> Response {
         let token_request = match TokenRequest::from_bytes(bytes) {
             Ok(request) => request,
             Err(_) => return StatusCode::UNPROCESSABLE_ENTITY.into_response(),
@@ -229,29 +248,91 @@ impl Issuer {
         if token_request.truncated_token_key_id != self.keys[index].public.key_id()[31] {
             return StatusCode::UNPROCESSABLE_ENTITY.into_response();
         }
-        let mut values = parts.headers.get_all("freebird-admission").iter();
-        let code = match values.next() {
-            None => return StatusCode::FORBIDDEN.into_response(),
-            Some(value) => match value.to_str() {
-                Ok(code) => code.to_owned(),
-                Err(_) => return StatusCode::BAD_REQUEST.into_response(),
-            },
-        };
-        let decoded = Base64UrlUnpadded::decode_vec(&code);
-        if values.next().is_some()
-            || code.len() != 43
-            || !matches!(decoded, Ok(ref bytes) if bytes.len() == 32 && Base64UrlUnpadded::encode_string(bytes) == code)
+        match self
+            .sign(parts, index, vec![Some(token_request)], now)
+            .await
         {
-            return StatusCode::BAD_REQUEST.into_response();
+            Ok(mut signatures) => match signatures.pop().flatten() {
+                Some(signature) => (
+                    [
+                        (header::CONTENT_TYPE, "application/private-token-response"),
+                        (header::CACHE_CONTROL, "no-store"),
+                    ],
+                    Body::from(signature.to_vec()),
+                )
+                    .into_response(),
+                None => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+            },
+            Err(status) => status.into_response(),
         }
-        let permit = match self.signers.clone().try_acquire_owned() {
-            Ok(permit) => permit,
-            Err(_) => return StatusCode::TOO_MANY_REQUESTS.into_response(),
+    }
+
+    /// Issues a generic batch for one admission. Entries of other token types, or for a key
+    /// other than the selected one, are refused and come back absent, as the draft allows.
+    /// A batch larger than `batch_size`, or one with no entry to issue, is refused before the
+    /// admission code is consumed.
+    async fn issue_batch_at(&self, parts: &Parts, bytes: &[u8], now: u64) -> Response {
+        let entries = match batch::parse_generic_batch_request(bytes) {
+            Ok(entries) if entries.len() <= self.batch_size => entries,
+            _ => return StatusCode::UNPROCESSABLE_ENTITY.into_response(),
         };
+        let Some(index) = self.selected(now) else {
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        };
+        let selected = self.keys[index].public.key_id()[31];
+        let requests: Vec<Option<TokenRequest>> = entries
+            .into_iter()
+            .map(|entry| match entry {
+                GenericRequestEntry::BlindRsa(request)
+                    if request.truncated_token_key_id == selected =>
+                {
+                    Some(*request)
+                }
+                _ => None,
+            })
+            .collect();
+        if requests.iter().all(Option::is_none) {
+            return StatusCode::UNPROCESSABLE_ENTITY.into_response();
+        }
+        match self.sign(parts, index, requests, now).await {
+            Ok(signatures) => {
+                let responses: Vec<Option<TokenResponse>> = signatures
+                    .into_iter()
+                    .map(|signature| signature.map(|blind_sig| TokenResponse { blind_sig }))
+                    .collect();
+                (
+                    [
+                        (header::CONTENT_TYPE, batch::RESPONSE_MEDIA_TYPE),
+                        (header::CACHE_CONTROL, "no-store"),
+                    ],
+                    Body::from(batch::generic_batch_response(&responses)),
+                )
+                    .into_response()
+            }
+            Err(status) => status.into_response(),
+        }
+    }
+
+    /// Checks the admission header, takes a signer permit, and in one blocking job commits the
+    /// code's removal and then signs each present request with the selected key. A lost or
+    /// failed response still consumes the code, which is never refunded.
+    async fn sign(
+        &self,
+        parts: &Parts,
+        index: usize,
+        requests: Vec<Option<TokenRequest>>,
+        now: u64,
+    ) -> std::result::Result<Vec<Option<[u8; 256]>>, StatusCode> {
+        let code = admission_code(parts)?;
+        let permit = self
+            .signers
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| StatusCode::TOO_MANY_REQUESTS)?;
         let keys = self.keys.clone();
         let admission = self.admission.clone();
         // Move the permit into the blocking job so that cancelling the request cannot free it
-        // before the job ends. Commit the invitation's removal before making the single signing call.
+        // before the job ends.
         let result = tokio::task::spawn_blocking(move || {
             let _permit = permit;
             let now = i64::try_from(now).map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
@@ -260,24 +341,18 @@ impl Issuer {
                 Ok(false) => return Err(StatusCode::FORBIDDEN),
                 Err(_) => return Err(StatusCode::SERVICE_UNAVAILABLE),
             }
-            keys[index]
-                .secret
-                .blind_sign(&token_request.blinded_msg)
-                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+            requests
+                .into_iter()
+                .map(|request| {
+                    request
+                        .map(|request| keys[index].secret.blind_sign(&request.blinded_msg))
+                        .transpose()
+                        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+                })
+                .collect()
         })
         .await;
-        match result {
-            Ok(Ok(signature)) => (
-                [
-                    (header::CONTENT_TYPE, "application/private-token-response"),
-                    (header::CACHE_CONTROL, "no-store"),
-                ],
-                Body::from(signature.to_vec()),
-            )
-                .into_response(),
-            Ok(Err(status)) => status.into_response(),
-            Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
-        }
+        result.map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
     }
 }
 
@@ -319,6 +394,36 @@ pub fn with_app_admission(router: Router, app: Option<Arc<AppAdmission>>) -> Rou
     }
 }
 
+/// Requires exactly one `Content-Type` header equal to `media`, ignoring case.
+fn only_media(parts: &Parts, media: &str) -> bool {
+    let mut values = parts.headers.get_all(header::CONTENT_TYPE).iter();
+    values
+        .next()
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.eq_ignore_ascii_case(media))
+        && values.next().is_none()
+}
+
+/// Reads the one `Freebird-Admission` header: 403 if absent, 400 if repeated or not the
+/// canonical 43-character encoding of 32 bytes.
+fn admission_code(parts: &Parts) -> std::result::Result<String, StatusCode> {
+    let mut values = parts.headers.get_all("freebird-admission").iter();
+    let code = values
+        .next()
+        .ok_or(StatusCode::FORBIDDEN)?
+        .to_str()
+        .map_err(|_| StatusCode::BAD_REQUEST)?
+        .to_owned();
+    let decoded = Base64UrlUnpadded::decode_vec(&code);
+    if values.next().is_some()
+        || code.len() != 43
+        || !matches!(decoded, Ok(ref bytes) if bytes.len() == 32 && Base64UrlUnpadded::encode_string(bytes) == code)
+    {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    Ok(code)
+}
+
 fn unix_now() -> Option<u64> {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -343,7 +448,7 @@ async fn key_history(State(issuer): State<Arc<Issuer>>) -> Response {
 async fn issue(State(issuer): State<Arc<Issuer>>, request: Request) -> Response {
     let (parts, body) = request.into_parts();
     // Limit the request body before checking the media type so that unsupported types are bounded too.
-    let bytes = match to_bytes(body, 4096).await {
+    let bytes = match to_bytes(body, issuer.body_limit()).await {
         Ok(bytes) => bytes,
         Err(_) => return StatusCode::PAYLOAD_TOO_LARGE.into_response(),
     };
@@ -558,6 +663,7 @@ mod tests {
             request_url: ISSUER_URL.to_owned(),
             signers: Arc::new(Semaphore::new(SIGNER_CAPACITY)),
             history: Vec::new(),
+            batch_size: 1,
         };
         assert!(empty.directory_at(0).is_err());
         let code = adm.provision(0).unwrap();
@@ -757,6 +863,122 @@ mod tests {
         )
         .await;
         assert_signed(response, &issuer.keys[0].public, active_request).await;
+    }
+
+    fn batch_body(requests: &[&Blinded]) -> Vec<u8> {
+        let requests: Vec<TokenRequest> = requests
+            .iter()
+            .map(|request| TokenRequest::from_bytes(&request.wire).unwrap())
+            .collect();
+        batch::generic_batch_request(&requests)
+    }
+
+    async fn issue_batch(issuer: &Issuer, body: Vec<u8>, code: &str) -> Response {
+        let request = Request::builder()
+            .method("POST")
+            .uri("/private-token/issue")
+            .header(header::CONTENT_TYPE, batch::REQUEST_MEDIA_TYPE)
+            .header("freebird-admission", code)
+            .body(Body::from(body))
+            .unwrap();
+        let (parts, body) = request.into_parts();
+        let bytes = to_bytes(body, issuer.body_limit()).await.unwrap();
+        issuer.issue_at(&parts, &bytes, T0).await
+    }
+
+    #[tokio::test]
+    async fn batches_issue_up_to_the_limit_for_one_admission() {
+        let _spawn_guard = crate::SPAWN_LOCK.read().await;
+        let dir = tempfile::tempdir().unwrap();
+        let adm = admission(dir.path());
+        let key = dir.path().join("pp-signing.sqlite");
+        Issuer::initialize_key(&key).unwrap();
+        let issuer = open_at(&key, adm.clone(), T0).unwrap().with_batch_size(4);
+        assert_eq!(issuer.body_limit(), 4096);
+        let public = PublicKey::from_spki(issuer.keys[0].public.to_spki()).unwrap();
+        let key_id = public.key_id();
+        let requests: Vec<Blinded> = (0..3).map(|_| blinded(&public, &key_id)).collect();
+        let code = adm.provision(T0 as i64).unwrap();
+
+        // Too many entries, or nothing issuable, is refused before the code is consumed.
+        let five: Vec<Blinded> = (0..5).map(|_| blinded(&public, &key_id)).collect();
+        let refs: Vec<&Blinded> = five.iter().collect();
+        assert_eq!(
+            issue_batch(&issuer, batch_body(&refs), &code)
+                .await
+                .status(),
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+        let mut wrong = blinded(&public, &key_id);
+        wrong.wire[2] ^= 1;
+        assert_eq!(
+            issue_batch(&issuer, batch_body(&[&wrong]), &code)
+                .await
+                .status(),
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+        assert_eq!(
+            issue_batch(&issuer, vec![0x00], &code).await.status(),
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+        assert_eq!(
+            issue_batch(&issuer, batch_body(&[&requests[0]]), "malformed")
+                .await
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+
+        // A refused entry comes back absent; the others are signed with the selected key.
+        let body = batch_body(&[&requests[0], &wrong, &requests[1], &requests[2]]);
+        let response = issue_batch(&issuer, body, &code).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers()[header::CONTENT_TYPE],
+            batch::RESPONSE_MEDIA_TYPE
+        );
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+        let bytes = to_bytes(response.into_body(), 8192).await.unwrap();
+        let responses = batch::parse_generic_batch_response(&bytes).unwrap();
+        assert_eq!(responses.len(), 4);
+        assert!(responses[1].is_none());
+        let signed = [&responses[0], &responses[2], &responses[3]];
+        for (request, response) in requests.into_iter().zip(signed) {
+            let signature = public
+                .finalize(request.state, &response.as_ref().unwrap().blind_sig)
+                .unwrap();
+            public.verify(&request.input, &signature).unwrap();
+        }
+        // The one code bought the whole batch.
+        let again = blinded(&public, &key_id);
+        assert_eq!(
+            issue_batch(&issuer, batch_body(&[&again]), &code)
+                .await
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+    }
+
+    #[tokio::test]
+    async fn batching_is_off_by_default_and_limits_the_body() {
+        let _spawn_guard = crate::SPAWN_LOCK.read().await;
+        let (_dir, issuer) = fixture();
+        let public = PublicKey::from_spki(issuer.keys[0].public.to_spki()).unwrap();
+        let request = blinded(&public, &public.key_id());
+        let code = issuer.admission.provision(T0 as i64).unwrap();
+        assert_eq!(
+            issue_batch(&issuer, batch_body(&[&request]), &code)
+                .await
+                .status(),
+            StatusCode::UNSUPPORTED_MEDIA_TYPE
+        );
+        // A batch of 64 needs more than the single-request limit.
+        let dir = tempfile::tempdir().unwrap();
+        let key = dir.path().join("pp-signing.sqlite");
+        Issuer::initialize_key(&key).unwrap();
+        let large = open_at(&key, admission(dir.path()), T0)
+            .unwrap()
+            .with_batch_size(64);
+        assert_eq!(large.body_limit(), 8 + 64 * TOKEN_REQUEST_LEN);
     }
 
     #[tokio::test]

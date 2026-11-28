@@ -77,7 +77,7 @@ def main():
             run([binary, "export-issuer-spki", issuer, key_id, tmp / "spki.der"])
             run([binary, "init-origin", origin, tmp / "spki.der", key_id])
             invitations = []
-            for index in range(2):
+            for index in range(3):
                 invitation = run([binary, "provision", issuer]).strip()
                 require(re.fullmatch(rb"[A-Za-z0-9_-]{43}", invitation), "invalid invitation")
                 secrets.append(invitation)
@@ -89,9 +89,16 @@ def main():
             require(secrets[0] != secrets[1], "invitations must differ")
             issuer_port, origin_port = port(), port()
             require(issuer_port != origin_port, "port collision")
+            config = tmp / "issuer.toml"
+            config.write_text(
+                'issuer_name = "issuer.test"\norigin_name = "origin.test"\n'
+                'batch_size = 4\npow = false\napp_admission = false\n'
+                f'issuer_state = "{issuer}"\norigin_state = "{origin}"\n'
+                f'issuer_listen = "127.0.0.1:{issuer_port}"\n')
+            (tmp / "invitation-0.batch").write_bytes(secrets[2] + b"\n")
+            os.chmod(tmp / "invitation-0.batch", 0o600)
             for label, args in (
-                ("issuer", ["serve-issuer", issuer, "issuer.test",
-                            "https://issuer.test/private-token/issue", f"127.0.0.1:{issuer_port}"]),
+                ("issuer", ["serve-issuer", "--config", config]),
                 ("origin", ["serve-origin", origin, "issuer.test", "origin.test",
                             f"127.0.0.1:{origin_port}"]),
             ):
@@ -121,10 +128,13 @@ def main():
             artifacts.mkdir(mode=0o700)
             bases = [f"http://127.0.0.1:{p}" for p in (issuer_port, origin_port)]
             phase = "Node issuance"
-            expected(["node", root / "interop/ts/issue.mjs", *bases, invitations[0], artifacts],
+            expected(["node", root / "interop/ts/issue.mjs", *bases, invitations[0], artifacts, "--batch"],
                      "@cloudflare/privacypass-ts 0.9.0\ndirectory: 200\nchallenge: 401\n"
                       f"key ID: {key_id}\nissuance: 200\n"
                       "offline verification: ok\n"
+                      "generic batch: request accepted (4 tokens, one invitation)\n"
+                      "generic batch: privacypass-ts finalization ok\n"
+                      "generic batch: redemption 4x200; replay 4x401\n"
                       "serialization: OK; finalization: OK; private artifacts: OK\n")
             token = (artifacts / "token.bin").read_bytes()
             require(len(token) == 354, "token length")
@@ -148,6 +158,7 @@ def main():
                      f"key_id={key_id} issuance=ok redemption=ok replay=rejected\n",
                      root / "interop/go")
             public.extend([f"key ID: {key_id}", "Node issuance: 200; Go verification: OK",
+                            "generic batch: privacypass-ts compatible; redemption 4x200; replay 4x401",
                            "Node redemption: 200; replay: 401",
                            "Go issuance: 200; redemption: 200; replay: 401"])
         except (RuntimeError, OSError, ValueError, subprocess.SubprocessError):

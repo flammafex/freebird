@@ -19,6 +19,8 @@ pub const DEFAULT_ORIGIN_LISTEN: &str = "127.0.0.1:8082";
 pub const DEFAULT_ISSUER_USER: &str = "freebird-issuer";
 pub const DEFAULT_ORIGIN_USER: &str = "freebird-origin";
 pub const DEFAULT_KEY_NOTICE_HOURS: u64 = 1;
+/// Signing cost is linear in the batch size, so a batch is capped to keep one request short.
+pub const MAX_BATCH_SIZE: u64 = 64;
 /// The well-known path of the Issuer directory (RFC 9578 Section 4).
 pub const DIRECTORY_PATH: &str = "/.well-known/private-token-issuer-directory";
 
@@ -33,10 +35,11 @@ pub enum Roles {
 }
 
 /// Settings that configure the local Issuer. An Origin-only file refuses them.
-const ISSUER_ONLY: [&str; 7] = [
+const ISSUER_ONLY: [&str; 8] = [
     "browser_origin",
     "pow",
     "app_admission",
+    "batch_size",
     "issuer_state",
     "issuer_listen",
     "issuer_user",
@@ -53,6 +56,8 @@ pub struct Settings {
     pub browser_origin: String,
     pub pow: bool,
     pub app_admission: bool,
+    /// The most tokens one admission can buy in a generic batch; 1 turns batching off.
+    pub batch_size: u64,
     pub issuer_state: String,
     pub origin_state: String,
     pub issuer_listen: String,
@@ -82,6 +87,7 @@ impl Settings {
             browser_origin: String::new(),
             pow: false,
             app_admission: false,
+            batch_size: 1,
             issuer_state: DEFAULT_ISSUER_STATE.to_owned(),
             origin_state: DEFAULT_ORIGIN_STATE.to_owned(),
             issuer_listen: DEFAULT_ISSUER_LISTEN.to_owned(),
@@ -129,6 +135,9 @@ browser_origin = "{browser_origin}"
 # `setup` creates. Setting one to false turns it off even if its state exists.
 pow = {pow}
 app_admission = {app_admission}
+# The most tokens that one admission can buy in a single generic batch request, following
+# draft-ietf-privacypass-batched-tokens-10 (experimental). 1 turns batching off.
+batch_size = {batch_size}
 
 # Local state and loopback listeners. Each state directory belongs to one role.
 # Relative paths are resolved against the directory that contains this file.
@@ -160,6 +169,7 @@ backup_dir = "{backup_dir}"
             browser_origin = self.browser_origin,
             pow = self.pow,
             app_admission = self.app_admission,
+            batch_size = self.batch_size,
             issuer_state = self.issuer_state,
             origin_state = self.origin_state,
             issuer_listen = self.issuer_listen,
@@ -230,6 +240,7 @@ pub struct Config {
     pub browser_origin: Option<BrowserOrigin>,
     pub pow: bool,
     pub app_admission: bool,
+    pub batch_size: usize,
     pub issuer_state: PathBuf,
     pub origin_state: PathBuf,
     pub issuer_listen: SocketAddr,
@@ -292,6 +303,7 @@ impl Config {
                 ("browser_origin", Value::Text(v)) => settings.browser_origin = v,
                 ("pow", Value::Flag(v)) => settings.pow = v,
                 ("app_admission", Value::Flag(v)) => settings.app_admission = v,
+                ("batch_size", Value::Number(v)) => settings.batch_size = v,
                 ("issuer_state", Value::Text(v)) => settings.issuer_state = v,
                 ("origin_state", Value::Text(v)) => settings.origin_state = v,
                 ("issuer_listen", Value::Text(v)) => settings.issuer_listen = v,
@@ -309,7 +321,7 @@ impl Config {
                     | "app_admission" | "issuer_state" | "origin_state" | "issuer_listen"
                     | "origin_listen" | "issuer_user" | "origin_user" | "follow_issuer"
                     | "issuer_directory" | "key_notice_hours" | "issuer_ca" | "issuer_address"
-                    | "backup_dir",
+                    | "backup_dir" | "batch_size",
                     _,
                 ) => return Err(wrong()),
                 _ => bail!("line {number}: unknown key `{key}`"),
@@ -366,6 +378,10 @@ impl Config {
             (1..=720).contains(&settings.key_notice_hours),
             "`key_notice_hours` must be between 1 and 720"
         );
+        ensure!(
+            (1..=MAX_BATCH_SIZE).contains(&settings.batch_size),
+            "`batch_size` must be between 1 and {MAX_BATCH_SIZE}"
+        );
         let issuer_directory = match (settings.issuer_directory.as_str(), both) {
             ("", true) => format!("http://{issuer_listen}{DIRECTORY_PATH}"),
             ("", false) => format!("https://{}{DIRECTORY_PATH}", settings.issuer_name),
@@ -415,6 +431,7 @@ impl Config {
             browser_origin,
             pow: settings.pow,
             app_admission: settings.app_admission,
+            batch_size: usize::try_from(settings.batch_size)?,
             issuer_state,
             origin_state,
             issuer_listen,
@@ -673,6 +690,19 @@ pub fn render_nginx(config: &Config, source: &str) -> Result<String> {
         text = replace(&text, APP_ZONE, "", 1)?;
         text = remove_block(&text, APP_LOCATION, BLOCK_END)?;
         issuer_upstreams -= 1;
+    }
+    // A generic batch of `batch_size` requests needs a larger issuance body than one request.
+    let batch_body = 8 + config.batch_size * freebird_common::privacy_pass::TOKEN_REQUEST_LEN;
+    if !origin_only && batch_body > 4096 {
+        text = replace(
+            &text,
+            "        client_max_body_size 4k;\n",
+            &format!(
+                "        client_max_body_size {}k;\n",
+                batch_body.div_ceil(1024)
+            ),
+            1,
+        )?;
     }
     // Give each TLS server block its own port before the names that identify the blocks change.
     let mut blocks: Vec<String> = text.split("\nserver {\n").map(str::to_owned).collect();
@@ -1019,6 +1049,12 @@ mod tests {
             text.contains("location ^~ /freebird/pow/ {") && text.contains("zone=freebird_pow")
         );
         assert!(!text.contains("/freebird/app/admission"));
+        assert!(text.contains("        client_max_body_size 4k;\n"));
+        settings.batch_size = 64;
+        let config = Config::from_settings(&settings, Path::new("/")).unwrap();
+        let text = render_nginx(&config, "freebird.conf").unwrap();
+        assert!(text.contains("        client_max_body_size 17k;\n"));
+        assert!(!text.contains("        client_max_body_size 4k;\n"));
     }
 
     #[test]
@@ -1045,6 +1081,7 @@ mod tests {
         for key in ISSUER_ONLY {
             let value = match key {
                 "pow" | "app_admission" => "false",
+                "batch_size" => "1",
                 "issuer_listen" => "\"127.0.0.1:9000\"",
                 "browser_origin" => "\"\"",
                 _ => "\"freebird-x\"",

@@ -250,6 +250,9 @@ off. To change methods later, stop the Issuer and edit the file:
   `runuser -u freebird-issuer -- "$bin" init-issuer-app-admission "$issuer"`,
   then setting `app_admission = true`.
 - **Allow or change the browser page** by setting `browser_origin`.
+- **Let one admission buy several tokens** by setting `batch_size` above 1.
+  The Issuer then accepts experimental generic batches. Each app's daily cap
+  then counts batches, not tokens.
 
 The Issuer refuses to start if the file enables a method whose state is
 missing. Render the nginx file again, run `nginx -t`, reload nginx, and start

@@ -8,11 +8,16 @@ stored as continuous lowercase hex with RFC line wrapping removed.
 | --- | --- | --- | --- |
 | `rfc9577-a1.json` | [RFC 9577 Appendix A.1](https://www.rfc-editor.org/rfc/rfc9577#appendix-A.1) | `cbd637959c3ed5b260fb38db525f39c3d228c90ff48af46b80dc1dbc9b3707b4` | `1c4c53541963640352dbf941ed913fad46a488b2ef62d9011233902e80cfe492` |
 | `rfc9578-a2.json` | [RFC 9578 Appendix A.2](https://www.rfc-editor.org/rfc/rfc9578#appendix-A.2) | `bc3cb0d503f6998813ea6c9815031865beb255e00cb194d725a5c4012c3f2c83` | `94e26faf369c979f0aa5997784318c51318f1e23b0c874a9a2d183ff47f7e3ef` |
+| `batched-tokens-10-a4.json` | [draft-ietf-privacypass-batched-tokens-10 Appendix A.4](https://www.ietf.org/archive/id/draft-ietf-privacypass-batched-tokens-10.txt) | `8074420c610653ef6bbf53d3a8d8845a3d2ff11a30e204ca88a9155310c4e82a` | `e9cc95f53f0f3ad770d36d4b144153f0e27515370d9409b889193da8ecac9324` |
 
 Use the published private keys in the RFC 9578 fixture only for
 **conformance tests**. Never use them in a deployment. Use the reserved
 greasing vector in the RFC 9577 fixture to test that the parser handles an
 unsupported type. It is not a valid type-2 token.
+
+The batched-tokens fixture comes from an Internet-Draft, not an RFC, and its
+wire format may change in a later revision. Its extraction checked every
+vector's length prefixes and the type-2 token sizes.
 
 The automated extraction checked five type-2 vectors for requests of 259
 bytes, responses of 256 bytes, and tokens of 354 bytes. It also checked the

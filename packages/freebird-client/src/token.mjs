@@ -8,6 +8,7 @@ import {
   parseJSON, parsePrivateTokenChallenge, transportAllowed,
 } from './protocol.mjs';
 import { configure, discard, readBytes, readText, refusal, send } from './transport.mjs';
+import { encodeBatchRequests, parseBatchResponse } from './batch.mjs';
 
 const DIRECTORY_ACCEPT = 'application/private-token-issuer-directory, application/json';
 const DIRECTORY_LIMIT = 65536;
@@ -27,6 +28,17 @@ export { authorizationHeader };
  * On success, the promise resolves to a token encoded as padded base64url.
  */
 export async function obtainToken(challengeHeader, options = {}) {
+  return (await obtain(challengeHeader, options, false))[0];
+}
+
+export async function obtainTokens(challengeHeader, options = {}) {
+  if (!Number.isInteger(options.count) || options.count < 2 || options.count > 64) {
+    throw new TypeError('count must be an integer from 2 to 64.');
+  }
+  return obtain(challengeHeader, options, true);
+}
+
+async function obtain(challengeHeader, options, batch) {
   const config = configure(options);
   const { admission } = options;
   if (typeof admission !== 'string' && typeof admission !== 'function') {
@@ -49,15 +61,20 @@ export async function obtainToken(challengeHeader, options = {}) {
   if (!isAdmissionCode(code)) throw protocolError('admission', 'The admission code is malformed.');
   notify(config, 'admitted');
 
-  const client = new publicVerif.Client(publicVerif.BlindRSAMode.PSS);
+  const clients = Array.from({ length: batch ? options.count : 1 },
+    () => new publicVerif.Client(publicVerif.BlindRSAMode.PSS));
+  const responseType = batch ? 'application/private-token-generic-batch-response'
+    : 'application/private-token-response';
   let issued;
   try {
-    const body = await tokenRequestBytes(client, challenge, spki);
+    const requests = await Promise.all(clients.map(client => tokenRequestBytes(client, challenge, spki)));
+    const body = batch ? encodeBatchRequests(requests) : requests[0];
     issued = await send('issuance', directory.requestURL, {
       method: 'POST',
       headers: {
-        'Content-Type': 'application/private-token-request',
-        Accept: 'application/private-token-response',
+        'Content-Type': batch ? 'application/private-token-generic-batch-request'
+          : 'application/private-token-request',
+        Accept: responseType,
         'Freebird-Admission': code,
       },
       body,
@@ -68,20 +85,30 @@ export async function obtainToken(challengeHeader, options = {}) {
   }
   if (issued.status !== 200) throw await refusal('issuance', issued);
 
-  const responseBytes = await readBytes('issuance', issued, TOKEN_RESPONSE_LENGTH);
-  if (responseBytes.length !== TOKEN_RESPONSE_LENGTH) {
+  if (batch && issued.headers.get('content-type')?.split(';')[0].trim() !== responseType) {
+    await discard(issued);
+    throw protocolError('issuance', 'Invalid generic batch response media type.');
+  }
+  const responseBytes = await readBytes('issuance', issued, batch ? 64 * 259 + 8 : TOKEN_RESPONSE_LENGTH);
+  if (!batch && responseBytes.length !== TOKEN_RESPONSE_LENGTH) {
     throw protocolError('issuance', 'Invalid type-2 token response length.');
   }
-  let token;
-  try {
-    token = await client.finalize(publicVerif.TokenResponse.deserialize(Uint8Array.from(responseBytes)));
-  } catch {
-    throw protocolError('issuance', 'The token response could not be verified.');
+  const responses = batch ? parseBatchResponse(responseBytes, clients.length) : [responseBytes];
+  const tokens = [];
+  for (const [i, response] of responses.entries()) {
+    if (response === null) continue;
+    let token;
+    try {
+      token = await clients[i].finalize(publicVerif.TokenResponse.deserialize(Uint8Array.from(response)));
+    } catch {
+      throw protocolError('issuance', 'The token response could not be verified.');
+    }
+    const serialized = token.serialize();
+    if (serialized.length !== TOKEN_LENGTH) throw protocolError('issuance', 'Invalid type-2 token length.');
+    tokens.push(encodePaddedBase64url(serialized));
   }
-  const serialized = token.serialize();
-  if (serialized.length !== TOKEN_LENGTH) throw protocolError('issuance', 'Invalid type-2 token length.');
   notify(config, 'issued');
-  return encodePaddedBase64url(serialized);
+  return tokens;
 }
 
 /**

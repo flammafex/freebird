@@ -1,28 +1,19 @@
-# Freebird plans to add batched issuance after standardization
+# Freebird's roadmap follows what its applications need
 
 Freebird is experimental. The independent cryptographic review described in [SECURITY.md](https://github.com/flammafex/freebird/blob/main/SECURITY.md) is the sole release blocker. None of these features is a release gate.
 
-## Generic batch support depends on publication of the RFC
+## Freebird implements selected Internet-Drafts as experimental options
 
-Freebird plans to implement generic batching after [draft-ietf-privacypass-batched-tokens](https://datatracker.ietf.org/doc/draft-ietf-privacypass-batched-tokens/) is published as an RFC.
-Draft-10 from November 2026 is in IESG evaluation. Freebird does not implement the draft because the wire format may change.
+Freebird implements Privacy Pass drafts that its applications need, ahead of their publication as RFCs. Each draft keeps its own code path and settings, leaves the type-2 path unchanged, and pins one draft revision, so a later revision is a contained change. The independent review covers each draft that Freebird ships.
 
-Generic batching applies to type `0x0002` tokens. It combines ordinary RFC 9578 requests in one HTTP request with media type `application/private-token-generic-batch-request`.
-The Issuer returns one response per accepted entry and omits refused entries. Batching adds no cryptography, and signing cost stays linear.
-Amortized batching applies only to VOPRF token types and is outside Freebird's scope because Freebird does not implement type 1.
+**Generic batched issuance** from [draft-ietf-privacypass-batched-tokens-10](https://datatracker.ietf.org/doc/draft-ietf-privacypass-batched-tokens/) is implemented for type `0x0002`. The operator sets `batch_size`, and one admission buys up to that many tokens in one request. Freebird's signer reproduces the draft's Appendix A.4 type-2 responses byte for byte, and the pinned `@cloudflare/privacypass-ts` 0.9.0 obtains and redeems a batch from a live Freebird Issuer. Remaining work: libFuzzer targets for the batch codecs, and a demo that obtains several tokens per solved puzzle.
 
-One invitation or solved proof-of-work challenge would permit at most **N** signing attempts, where the operator sets the fixed batch size N.
-The Issuer would commit admission consumption before any signing and reject batches that exceed N or mix key IDs.
-A failed or lost response would consume the admission, and the Issuer would not refund it.
+The planned drafts, in order:
 
-The Origin needs no changes because it records spends per key, challenge, and nonce. Each token from a batch can redeem once before the challenge closes five minutes past the end of its hour.
-Tokens from a batch cannot be stockpiled past that window.
+1. **Public-metadata issuance**, with the CFRG's partially blind RSA, binds public information such as a ballot, denomination, or period into the signature. It would give Prestige per-ballot eligibility and Scarcity denominations under one key.
+2. **The expiration extension** would give tokens a lifetime independent of key rotation, which long-lived scoped tokens need.
 
-The Issuer can observe which requests arrive together and how many the batch contains. A fixed batch size prevents client-selected sizes from distinguishing clients. Document this privacy limit when adding batching.
-
-Validate batching before releasing it. Apply the same fuzzing approach as for the non-batch wire codecs to both batch request and response codecs.
-Test interoperability with the pinned `@cloudflare/privacypass-ts` and the Rust `privacypass` crate, which both implement generic batching.
-Extend the browser demo to yield N tokens per solved proof-of-work challenge and include batching in the independent review.
+Later candidates are the reverse-flow drafts, for exchanging spent tokens for new ones, and anonymous credit tokens, for balances.
 
 ## Application servers can request one-use codes
 

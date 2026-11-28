@@ -129,6 +129,28 @@ puzzle stays off unless `pow = true`, so the page can use app-admission codes
 alone. Allow `connect-src` to the Issuer in the page's Content Security
 Policy. The [browser demo](demo.md) uses the same package.
 
+## Obtain several tokens for one admission code.
+
+When the Issuer sets `batch_size` above 1, `obtainTokens` in the browser
+package turns one admission code into several tokens for the same challenge.
+This uses the experimental generic batching from
+draft-ietf-privacypass-batched-tokens-10:
+
+```js
+import { obtainTokens, authorizationHeader }
+  from '../path/to/freebird/packages/freebird-client/src/index.mjs';
+
+const tokens = await obtainTokens(challengeHeader, {
+  issuer: 'https://issuer.example.org', admission: code, count: 4,
+});
+// Spend each token once, for example with authorizationHeader(tokens[i]).
+```
+
+All the tokens answer the same challenge, so they work only at the same
+Origin and scope, and only until five minutes after the end of the hour.
+Request exactly `batch_size` tokens so that the batch size does not
+distinguish your users. Each app's daily cap counts batches, not tokens.
+
 ## Verify old tokens offline from the published key history.
 
 An application that publishes spent tokens, such as a voting record, can let

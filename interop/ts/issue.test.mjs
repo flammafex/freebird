@@ -1,5 +1,24 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { readFile } from 'node:fs/promises';
+import { genericBatched } from '@cloudflare/privacypass-ts';
+import { encodeBatchRequests, batchPayload, parseBatchResponse } from '../../packages/freebird-client/src/batch.mjs';
+
+test('privacypass-ts generic batching equals draft -10 type-2 vectors 2 and 4', async () => {
+  const fixture = JSON.parse(await readFile(new URL('../../common/test-fixtures/privacy-pass/batched-tokens-10-a4.json', import.meta.url)));
+  for (const v of fixture.vectors.filter(v => [2, 4].includes(v.vector))) {
+    const request = Uint8Array.from(Buffer.from(v.token_request, 'hex'));
+    const parsed = genericBatched.BatchedTokenRequest.deserialize(request);
+    assert.deepEqual(parsed.serialize(), request);
+    const payload = batchPayload(request);
+    assert.deepEqual(encodeBatchRequests(Array.from({ length: payload.length / 259 },
+      (_, i) => payload.slice(i * 259, (i + 1) * 259))), request);
+    const response = Uint8Array.from(Buffer.from(v.token_response, 'hex'));
+    const responses = genericBatched.GenericBatchTokenResponse.deserialize(response);
+    assert.deepEqual(responses.serialize(), response);
+    assert.equal(parseBatchResponse(response, parsed.tokenRequests.length).length, responses.tokenResponses.length);
+  }
+});
 import { TokenChallenge, publicVerif } from '@cloudflare/privacypass-ts';
 import { decode, loopbackBase, parseChallenge, usableKeys } from './issue.mjs';
 

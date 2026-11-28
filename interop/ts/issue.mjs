@@ -4,7 +4,7 @@ import { createHash } from 'node:crypto';
 import { open, stat, readFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { publicVerif, TokenChallenge } from '@cloudflare/privacypass-ts';
+import { publicVerif, TokenChallenge, genericBatched } from '@cloudflare/privacypass-ts';
 import { verifyKeyHistory, verifyTokenOffline } from '../../packages/freebird-server/src/index.mjs';
 
 export function loopbackBase(value) {
@@ -80,7 +80,7 @@ async function request(base, path, limit, headers = {}, payload) {
 
 export async function main(args) {
   assert.ok(Number(process.versions.node.split('.')[0]) >= 20);
-  assert.equal(args.length, 4);
+  assert.ok(args.length === 4 || (args.length === 5 && args[4] === '--batch'));
   const [issuerArg, originArg, invitationFile, outputDir] = args;
   const issuer = loopbackBase(issuerArg);
   const origin = loopbackBase(originArg);
@@ -153,6 +153,38 @@ export async function main(args) {
   const history = verifyKeyHistory(JSON.parse(historyResponse.body), { issuerName: challenge.issuerName });
   verifyTokenOffline(raw, history, { at: Date.now() / 1000 });
   console.log('offline verification: ok');
+  // Other harnesses use batch-off Issuers and supply only the ordinary invitation.
+  if (args[4] === '--batch') {
+    const batchClients = Array.from({ length: 4 },
+      () => new publicVerif.Client(publicVerif.BlindRSAMode.PSS));
+    const batchRequests = await Promise.all(batchClients.map(c => c.createTokenRequest(challenge, spki)));
+    const batchBody = new genericBatched.BatchedTokenRequest(
+      batchRequests.map(r => new genericBatched.TokenRequest(r))).serialize();
+    const batchInvitation = (await readFile(`${invitationFile}.batch`, 'utf8')).trim();
+    const batchResponse = await request(issuer, '/private-token/issue', 2048, {
+      'Content-Type': 'application/private-token-generic-batch-request',
+      Accept: 'application/private-token-generic-batch-response',
+      'Freebird-Admission': batchInvitation,
+    }, batchBody);
+    assert.equal(batchResponse.status, 200);
+    assert.equal(batchResponse.headers['content-type'], 'application/private-token-generic-batch-response');
+    assert.equal(batchResponse.headers['cache-control'], 'no-store');
+    console.log('generic batch: request accepted (4 tokens, one invitation)');
+    const batchParsed = genericBatched.GenericBatchTokenResponse.deserialize(Uint8Array.from(batchResponse.body));
+    assert.equal(batchParsed.tokenResponses.length, 4);
+    const batchTokens = await Promise.all(batchParsed.tokenResponses.map((r, i) =>
+      batchClients[i].finalize(r.tokenResponse)));
+    console.log('generic batch: privacypass-ts finalization ok');
+    for (const batchToken of batchTokens) {
+      const authorization = `PrivateToken token="${Buffer.from(batchToken.serialize()).toString('base64')
+        .replaceAll('+', '-').replaceAll('/', '_')}"`;
+      for (const status of [200, 401]) {
+        const redeemed = await request(origin, '/private-token/protected', 4096, { Authorization: authorization });
+        assert.equal(redeemed.status, status);
+      }
+    }
+    console.log('generic batch: redemption 4x200; replay 4x401');
+  }
   for (const [name, data] of [['spki.der', spki], ['challenge.bin', bytes],
     ['request.bin', serialized], ['token.bin', raw]]) {
     const destination = await open(join(outputDir, name), 'wx', 0o600);

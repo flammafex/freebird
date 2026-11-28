@@ -7,6 +7,8 @@ secrets, but the test prints only fixed statuses.
 """
 from http.client import HTTPConnection
 import hashlib
+import base64
+import json
 import os
 from pathlib import Path
 import re
@@ -23,7 +25,7 @@ DEFAULTS = {"browser_origin": "", "pow": False, "app_admission": False,
             "issuer_listen": "127.0.0.1:8081", "origin_listen": "127.0.0.1:8082"}
 KEYS = {"issuer_name", "origin_name", "browser_origin", "pow", "app_admission", "issuer_state",
         "origin_state", "issuer_listen", "origin_listen", "issuer_user", "origin_user",
-        "follow_issuer", "issuer_directory", "key_notice_hours", "backup_dir"}
+        "follow_issuer", "issuer_directory", "key_notice_hours", "backup_dir", "batch_size"}
 
 
 def require(condition, message):
@@ -176,7 +178,7 @@ def main():
             parsed = tomllib.loads(config.read_text())
             require(set(parsed) <= KEYS, "setup wrote unexpected config keys")
             expected = {"issuer_name": "issuer.test", "origin_name": "origin.test",
-                        "browser_origin": "", "pow": True, "app_admission": False,
+                        "browser_origin": "", "pow": True, "app_admission": False, "batch_size": 1,
                         "issuer_state": "issuer-state", "origin_state": "origin-state",
                         "follow_issuer": True, "issuer_directory": "", "key_notice_hours": 1,
                         "backup_dir": ""}
@@ -331,6 +333,8 @@ def main():
                 tls_text = set_key(tls_config.read_text(), "issuer_listen",
                                    f"127.0.0.1:{nginx_issuer}")
                 tls_text = set_key(tls_text, "origin_listen", f"127.0.0.1:{nginx_origin}")
+                tls_text = re.sub(r"^batch_size *=.*$", "batch_size = 16", tls_text,
+                                  flags=re.MULTILINE)
                 tls_config.write_text(tls_text)
                 tls_issuer_dir = tls_dir / "issuer-state"
                 ca, cert, key = tmp / "ca.pem", tmp / "leaf.pem", tmp / "leaf.key"
@@ -347,6 +351,7 @@ def main():
                      "-days", "1", "-extfile", tmp / "extensions"])
                 phase = "nginx TLS rendering"
                 conf = run([binary, "render-nginx", tls_config]).decode()
+                require("client_max_body_size 5k;" in conf, "batch issuance body limit missing")
                 for host in ("issuer", "origin"):
                     conf = substitute(conf, f"/etc/letsencrypt/live/{host}.test/fullchain.pem",
                                       str(cert), 1)
@@ -375,6 +380,13 @@ def main():
                 require(re.fullmatch(rb"[A-Za-z0-9_-]{43}", tls_invitation) is not None,
                         "invalid invitation output")
                 secrets.append(tls_invitation)
+                batch_invitations = []
+                for _ in range(2):
+                    code = run([binary, "provision", tls_issuer_dir]).strip()
+                    require(re.fullmatch(rb"[A-Za-z0-9_-]{43}", code) is not None,
+                            "invalid batch invitation output")
+                    secrets.append(code)
+                    batch_invitations.append(code)
                 start([binary, "serve-issuer", "--config", tls_config], "issuer-tls")
                 start([binary, "serve-origin", "--config", tls_config], "origin-tls")
                 start([nginx, "-p", str(tmp) + "/", "-c", nginx_conf], "nginx")
@@ -383,6 +395,53 @@ def main():
                               f"https://issuer.test:{tls}", f"https://origin.test:{tls}"],
                              data=tls_invitation + b"\n")
                 require(output == EXPECTED, "TLS reference client status mismatch")
+                phase = "nginx TLS generic batching"
+
+                def tls_request(path, body=None, code=None):
+                    args = ["curl", "--silent", "--show-error", "--noproxy", "*",
+                            "--cacert", ca, "--resolve", f"issuer.test:{tls}:127.0.0.1",
+                            "--max-time", "30", "-w", "\n%{http_code}\n%{content_type}"]
+                    if body is not None:
+                        args += ["-H", "Content-Type: application/private-token-generic-batch-request",
+                                 "-H", "Freebird-Admission: " + code.decode(),
+                                 "--data-binary", "@-"]
+                    response = run([*args, f"https://issuer.test:{tls}{path}"], data=body)
+                    payload, status, content_type = response.rsplit(b"\n", 2)
+                    return payload, status, content_type.split(b";", 1)[0]
+
+                directory, status, _ = tls_request("/.well-known/private-token-issuer-directory")
+                require(status == b"200", "batch directory status mismatch")
+                encoded = json.loads(directory)["token-keys"][0]["token-key"]
+                spki = base64.urlsafe_b64decode(encoded + "=" * (-len(encoded) % 4))
+                truncated_id = hashlib.sha256(spki).digest()[-1:]
+
+                def batch(count):
+                    entries = b"".join(b"\x00\x02" + truncated_id + b"\x00" + os.urandom(255)
+                                       for _ in range(count))
+                    # These request lengths fit RFC 9000's two-byte QUIC varint.
+                    return (len(entries) | 0x4000).to_bytes(2, "big") + entries
+
+                def check_batch(response):
+                    payload, status, content_type = response
+                    require(status == b"200" and content_type ==
+                            b"application/private-token-generic-batch-response",
+                            "batch response status or content type mismatch")
+                    require(bool(payload), "empty batch response")
+                    width = 1 << (payload[0] >> 6)
+                    require(len(payload) >= width, "truncated batch response length")
+                    length = int.from_bytes(payload[:width], "big") & ((1 << (width * 8 - 2)) - 1)
+                    entries = payload[width:]
+                    require(length == len(entries) == 16 * 259, "batch response length mismatch")
+                    require(all(entries[i:i + 3] == b"\x01\x00\x02"
+                                for i in range(0, len(entries), 259)),
+                            "batch response missing a present type-2 entry")
+
+                check_batch(tls_request("/private-token/issue", batch(16), batch_invitations[0]))
+                _, status, _ = tls_request("/private-token/issue", batch(17), batch_invitations[1])
+                require(status == b"413", "oversized batch status mismatch: " +
+                        (status.decode() if status.isdigit() else "invalid status"))
+                check_batch(tls_request("/private-token/issue", batch(16), batch_invitations[1]))
+                print("setup nginx TLS generic batching: passed")
                 stop()
                 print("setup nginx TLS services: passed")
         except (RuntimeError, OSError, subprocess.SubprocessError) as error:
