@@ -6,6 +6,7 @@ Independent cryptographic review blocks release publishing. The unreleased imple
 
 - **Publicly verifiable Privacy Pass tokens** use the experimental RFC 9578 profile with one-use admission and durable redemption on a single instance.
 - **Breaking Origin schema change:** Origin stores now use schema v3; v1/v2 Origin stores must be reinitialized (no migration).
+- **Metadata key following:** the follower and `setup-origin` handle the 0xDA7A series when `public_metadata` is enabled before setup.
 - **Independent RFC vectors** check protocol values, and round-trip tests exercise the routers and loopback HTTP.
 - **Offline key staging** prepares Issuer candidates and exports public SPKI without overwriting files.
 - **Offline rotation** installs the Origin key first and schedules the Issuer at the same hour for one instance per role. Compare key status to confirm that the roles agree.

@@ -534,7 +534,7 @@ async fn serve_origin(
     let metadata_on =
         public_metadata.unwrap_or_else(|| status.keys.iter().any(|key| key.token_type == 55930));
     let origin = Arc::new(origin.with_public_metadata(metadata_on, now)
-        .map_err(|_| "public_metadata requires an active metadata Origin key; install the Issuer metadata key first")?);
+        .map_err(|_| "public_metadata requires an active metadata Origin key; set public_metadata before running setup")?);
     if let Some(follower) = follower {
         tokio::spawn(follower.run(origin.clone()));
     }
@@ -1004,6 +1004,25 @@ fn follower_for(config: &Config) -> Result<Follower> {
     .map_err(leak)
 }
 
+async fn remote_announcements(config: &Config) -> Result<Vec<follow::Announced>> {
+    let body = follower_for(config)?
+        .fetch()
+        .await
+        .map_err(|error| leak_with("cannot read the Issuer directory", error))?;
+    follow::parse_directory(&body, &config.issuer_name)
+        .map_err(|error| leak_with("the Issuer directory is not usable", error))
+}
+
+fn current_announced(
+    announced: &[follow::Announced],
+    token_type: u16,
+    now: u64,
+) -> Option<&follow::Announced> {
+    announced
+        .iter()
+        .find(|key| key.token_type == token_type && key.not_before.is_none_or(|at| at <= now))
+}
+
 /// Initializes an Origin from the current key in a remote Issuer's directory.
 async fn setup_origin(path: &Path, config: &Config, created: bool) -> Result<()> {
     let origin = config.origin_state.as_path();
@@ -1021,20 +1040,19 @@ async fn setup_origin(path: &Path, config: &Config, created: bool) -> Result<()>
         None
     };
     // Read the directory before creating anything, so that an unreachable Issuer leaves no state.
-    let body = follower_for(config)?
-        .fetch()
-        .await
-        .map_err(|error| leak_with("cannot read the Issuer directory", error))?;
-    let announced = follow::parse_directory(&body, &config.issuer_name)
-        .map_err(|error| leak_with("the Issuer directory is not usable", error))?;
+    let announced = remote_announcements(config).await?;
     let now = unix_now()?;
-    let current = announced
-        .iter()
-        .find(|key| key.not_before.is_none_or(|at| at <= now))
+    let current = current_announced(&announced, 2, now)
         .ok_or("the Issuer directory has no key that is usable now")?;
+    let metadata = if config.public_metadata {
+        Some(current_announced(&announced, 55930, now)
+            .ok_or("public_metadata requires a current 0xDA7A metadata key in the Issuer directory; nothing created")?)
+    } else {
+        None
+    };
     let upcoming = announced
         .iter()
-        .filter(|key| key.not_before.is_some_and(|at| at > now))
+        .filter(|key| key.token_type == 2 && key.not_before.is_some_and(|at| at > now))
         .min_by_key(|key| key.not_before);
     state_parent(origin, owner)?;
     fresh_directory(origin)?;
@@ -1050,6 +1068,24 @@ async fn setup_origin(path: &Path, config: &Config, created: bool) -> Result<()>
             "origin initialization failed; partial state retained",
         )
     })?;
+    if let Some(key) = metadata {
+        // Remote type-2 genesis is installed at hour 0. Use the same convention
+        // for metadata because the current directory key has no activation time.
+        Origin::install_first_key(
+            origin.join("origin.sqlite"),
+            55930,
+            &key.spki,
+            key.key_id,
+            0,
+            now,
+        )
+        .map_err(|error| {
+            leak_with(
+                "metadata Origin initialization failed; partial state retained",
+                error,
+            )
+        })?;
+    }
     // Pin both names now so that a later change to the file is refused at startup.
     drop(
         Origin::open(
@@ -1609,5 +1645,85 @@ mod tests {
         for value in ["", "-1", "+1", "1e3", " 1", "0x10"] {
             assert!(parse_seconds(value).is_err());
         }
+    }
+
+    #[tokio::test]
+    async fn remote_setup_requires_metadata_before_creating_state_and_installs_both_series() {
+        use super::*;
+        use axum::{routing::get, Router};
+        use base64ct::{Base64Url, Encoding};
+        use std::sync::Mutex;
+        let dir = tempfile::tempdir().unwrap();
+        let ordinary = freebird_crypto::privacy_pass::SecretKey::generate()
+            .unwrap()
+            .public_key()
+            .unwrap();
+        let metadata =
+            freebird_crypto::public_metadata::MetadataSecretKey::from_pkcs8(include_bytes!(
+                "../../common/test-fixtures/privacy-pass/partially-blind-rsa-02-test-key.pk8"
+            ))
+            .unwrap()
+            .public_key()
+            .unwrap();
+        let entry = |token_type, spki: &[u8]| {
+            serde_json::json!({
+                "token-type": token_type, "token-key": Base64Url::encode_string(spki),
+            })
+        };
+        let document = |keys| {
+            serde_json::json!({
+                "issuer-request-uri": "https://issuer.test/private-token/issue", "token-keys": keys,
+            })
+            .to_string()
+        };
+        let body = Arc::new(Mutex::new(document(vec![entry(2, ordinary.to_spki())])));
+        let served = body.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let router = Router::new().route(
+            config::DIRECTORY_PATH,
+            get(move || {
+                let body = served.lock().unwrap().clone();
+                async move {
+                    (
+                        [(
+                            axum::http::header::CONTENT_TYPE,
+                            "application/private-token-issuer-directory",
+                        )],
+                        body,
+                    )
+                }
+            }),
+        );
+        tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let mut settings = Settings::origin_only("issuer.test", "origin.test");
+        settings.origin_state = dir.path().join("origin").to_str().unwrap().to_owned();
+        settings.issuer_directory = format!("http://{address}{}", config::DIRECTORY_PATH);
+        settings.public_metadata = true;
+        if running_as_root() {
+            settings.origin_user = "root".to_owned();
+        }
+        let config = Config::from_settings(&settings, dir.path()).unwrap();
+        let path = dir.path().join("freebird.conf");
+        assert!(setup_origin(&path, &config, false)
+            .await
+            .unwrap_err()
+            .contains("requires a current 0xDA7A"));
+        assert!(!config.origin_state.exists());
+        // Put metadata first to ensure the type-2 bootstrap does not select it.
+        *body.lock().unwrap() = document(vec![
+            entry(55930, metadata.to_spki()),
+            entry(2, ordinary.to_spki()),
+        ]);
+        setup_origin(&path, &config, false).await.unwrap();
+        let status = Origin::status(
+            config.origin_state.join("origin.sqlite"),
+            unix_now().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(status.keys.len(), 2);
+        assert_eq!(status.keys[0].key_id, ordinary.key_id());
+        assert_eq!(status.keys[1].key_id, metadata.key_id());
+        assert_eq!(status.keys[1].activation_hour, 0);
     }
 }

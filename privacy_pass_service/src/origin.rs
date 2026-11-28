@@ -1003,6 +1003,29 @@ fn derive(keys: &[StoredKey], hour: u64) -> Vec<OriginKeyRecord> {
 }
 
 impl Origin {
+    pub fn public_metadata_enabled(&self) -> bool {
+        self.public_metadata
+    }
+
+    /// Install a typed key, reading the clock under the request lock.
+    pub fn install_key_typed_live(
+        &self,
+        token_type: u16,
+        spki: &[u8],
+        key_id: [u8; 32],
+        at: u64,
+    ) -> Result<()> {
+        self.change_keys(system_now, |tx, now| {
+            install_typed_in(tx, spki, key_id, at, now, token_type, false)
+        })
+    }
+
+    /// Retire a typed key, reading the clock under the request lock.
+    pub fn retire_key_typed_live(&self, token_type: u16, key_id: [u8; 32]) -> Result<()> {
+        self.change_keys(system_now, |tx, now| {
+            retire_typed_in(tx, key_id, now, token_type)
+        })
+    }
     /// Enable metadata-scoped requests only when a metadata key is active.
     pub fn with_public_metadata(mut self, enabled: bool, now: u64) -> Result<Self> {
         if enabled {
@@ -1012,7 +1035,7 @@ impl Origin {
                 .map_err(|_| anyhow::anyhow!("store poisoned"))?;
             ensure!(
                 advertising(&store.metadata_keys, now / HOUR).is_some(),
-                "public_metadata requires an active metadata Origin key"
+                "public_metadata requires an active metadata Origin key; set public_metadata before running setup"
             );
         }
         self.public_metadata = enabled;

@@ -13,6 +13,7 @@ use crate::origin::{Origin, OriginKeyState, OriginStatus};
 use anyhow::{bail, ensure, Context, Result};
 use base64ct::{Base64Url, Encoding};
 use freebird_crypto::privacy_pass::PublicKey;
+use freebird_crypto::public_metadata::MetadataPublicKey;
 use std::{
     net::{IpAddr, SocketAddr},
     sync::Arc,
@@ -31,13 +32,14 @@ const FIRST_RETRY: Duration = Duration::from_secs(15);
 const TIMEOUT: Duration = Duration::from_secs(10);
 const BODY_LIMIT: usize = 64 * 1024;
 const MAX_ENTRIES: usize = 16;
-/// Each check makes at most this many changes, such as one retirement and then one installation.
+/// Each series makes at most this many changes per check, such as retirement then installation.
 const MAX_STEPS: usize = 3;
 const MEDIA_TYPE: &str = "application/private-token-issuer-directory";
 
-/// One type-2 key from the Issuer's directory.
+/// One supported key from the Issuer's directory.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Announced {
+    pub token_type: u16,
     pub key_id: [u8; 32],
     pub spki: Vec<u8>,
     /// The key's start time in Unix seconds. The Issuer's current key has none.
@@ -45,7 +47,7 @@ pub struct Announced {
 }
 
 /// Parses a directory strictly. Entries of other token types are skipped; any malformed
-/// type-2 entry, repeated key, or `issuer-request-uri` for another Issuer rejects the document.
+/// supported entry, repeated key, or `issuer-request-uri` for another Issuer rejects the document.
 pub fn parse_directory(body: &[u8], issuer_name: &str) -> Result<Vec<Announced>> {
     let document: serde_json::Value =
         serde_json::from_slice(body).context("directory is not JSON")?;
@@ -74,11 +76,12 @@ pub fn parse_directory(body: &[u8], issuer_name: &str) -> Result<Vec<Announced>>
     let mut announced: Vec<Announced> = Vec::new();
     for entry in entries {
         let entry = entry.as_object().context("token key is not an object")?;
-        match entry.get("token-type").and_then(|value| value.as_u64()) {
-            Some(2) => {}
+        let token_type = match entry.get("token-type").and_then(|value| value.as_u64()) {
+            Some(2) => 2,
+            Some(55930) => 55930,
             Some(_) => continue,
             None => bail!("token key has no numeric token-type"),
-        }
+        };
         let encoded = entry
             .get("token-key")
             .and_then(|value| value.as_str())
@@ -88,11 +91,23 @@ pub fn parse_directory(body: &[u8], issuer_name: &str) -> Result<Vec<Announced>>
             Base64Url::encode_string(&spki) == encoded,
             "token-key is not canonical padded base64url"
         );
-        let key = PublicKey::from_spki(&spki).context("token-key is not a type-2 public key")?;
-        ensure!(
-            key.to_spki() == spki.as_slice(),
-            "token-key is not canonical SPKI"
-        );
+        let key_id = if token_type == 2 {
+            let key =
+                PublicKey::from_spki(&spki).context("token-key is not a type-2 public key")?;
+            ensure!(
+                key.to_spki() == spki.as_slice(),
+                "token-key is not canonical SPKI"
+            );
+            key.key_id()
+        } else {
+            let key = MetadataPublicKey::from_spki(&spki)
+                .context("token-key is not a metadata public key")?;
+            ensure!(
+                key.to_spki() == spki.as_slice(),
+                "token-key is not canonical SPKI"
+            );
+            key.key_id()
+        };
         let not_before = match entry.get("not-before") {
             None => None,
             Some(value) => Some(
@@ -101,18 +116,21 @@ pub fn parse_directory(body: &[u8], issuer_name: &str) -> Result<Vec<Announced>>
                     .context("not-before must be a non-negative whole number")?,
             ),
         };
-        let key_id = key.key_id();
         ensure!(
             announced.iter().all(|other| other.key_id != key_id),
             "directory repeats a token key"
         );
         announced.push(Announced {
+            token_type,
             key_id,
             spki,
             not_before,
         });
     }
-    ensure!(!announced.is_empty(), "directory has no type-2 token key");
+    ensure!(
+        !announced.is_empty(),
+        "directory has no supported token key"
+    );
     Ok(announced)
 }
 
@@ -144,12 +162,40 @@ pub fn hex(id: &[u8; 32]) -> String {
 /// Decides the next change from the directory and this Origin's committed schedule.
 /// `notice` is the minimum number of seconds between first sight of a key and its start.
 pub fn plan(announced: &[Announced], status: &OriginStatus, notice: u64) -> Plan {
+    plan_typed(announced, status, notice, 2)
+}
+
+/// Plan one series independently; an empty series requires explicit bootstrapping.
+pub fn plan_typed(
+    announced: &[Announced],
+    status: &OriginStatus,
+    notice: u64,
+    token_type: u16,
+) -> Plan {
+    let announced: Vec<_> = announced
+        .iter()
+        .filter(|key| key.token_type == token_type)
+        .cloned()
+        .collect();
+    let status = OriginStatus {
+        now: status.now,
+        high_water: status.high_water,
+        keys: status
+            .keys
+            .iter()
+            .filter(|key| key.token_type == token_type)
+            .cloned()
+            .collect(),
+    };
     let now = status.now;
     let mut notices = Vec::new();
     let idle = |notices| Plan {
         step: Step::Idle,
         notices,
     };
+    if status.keys.is_empty() {
+        return idle(vec![format!("token type {token_type} series has no keys; set public_metadata before running setup; continuing to follow the other series")]);
+    }
     // Retire first, because a new key can be installed only after the old one is retired.
     for key in &status.keys {
         if key.state == OriginKeyState::Verifying
@@ -353,41 +399,56 @@ impl Follower {
         Ok(body)
     }
 
-    /// Runs one check: fetch, then plan and apply up to `MAX_STEPS` changes. Returns the
+    /// Runs one check: fetch, then plan and apply up to `MAX_STEPS` changes per series. Returns the
     /// log lines for changes made and the notices that remain.
     pub async fn check(&self, origin: &Arc<Origin>) -> Result<(Vec<String>, Vec<String>)> {
         let body = self.fetch().await?;
         let announced = parse_directory(&body, &self.issuer_name)?;
         let mut changes = Vec::new();
-        for _ in 0..MAX_STEPS {
-            let live = origin.clone();
-            let status = tokio::task::spawn_blocking(move || live.status_live(now_seconds()?))
-                .await
-                .context("key status task failed")??;
-            let plan = plan(&announced, &status, self.notice);
-            let live = origin.clone();
-            match plan.step {
-                Step::Idle => return Ok((changes, plan.notices)),
-                Step::Retire(key_id) => {
-                    tokio::task::spawn_blocking(move || live.retire_key_live(key_id))
+        let mut notices = Vec::new();
+        let types: &[u16] = if origin.public_metadata_enabled() {
+            &[2, 55930]
+        } else {
+            &[2]
+        };
+        for &token_type in types {
+            for _ in 0..MAX_STEPS {
+                let live = origin.clone();
+                let status = tokio::task::spawn_blocking(move || live.status_live(now_seconds()?))
+                    .await
+                    .context("key status task failed")??;
+                let plan = plan_typed(&announced, &status, self.notice, token_type);
+                let live = origin.clone();
+                match plan.step {
+                    Step::Idle => {
+                        notices.extend(plan.notices);
+                        break;
+                    }
+                    Step::Retire(key_id) => {
+                        tokio::task::spawn_blocking(move || {
+                            live.retire_key_typed_live(token_type, key_id)
+                        })
                         .await
                         .context("retirement task failed")?
                         .with_context(|| format!("retiring key {} failed", hex(&key_id)))?;
-                    changes.push(format!("retired superseded key {}", hex(&key_id)));
-                }
-                Step::Install { key_id, spki, at } => {
-                    tokio::task::spawn_blocking(move || live.install_key_live(&spki, key_id, at))
+                        changes.push(format!("retired superseded key {}", hex(&key_id)));
+                    }
+                    Step::Install { key_id, spki, at } => {
+                        tokio::task::spawn_blocking(move || {
+                            live.install_key_typed_live(token_type, &spki, key_id, at)
+                        })
                         .await
                         .context("installation task failed")?
                         .with_context(|| format!("installing key {} failed", hex(&key_id)))?;
-                    changes.push(format!(
-                        "installed key {} announced by the Issuer to start at {at}",
-                        hex(&key_id)
-                    ));
+                        changes.push(format!(
+                            "installed key {} announced by the Issuer to start at {at}",
+                            hex(&key_id)
+                        ));
+                    }
                 }
             }
         }
-        Ok((changes, Vec::new()))
+        Ok((changes, notices))
     }
 
     /// Checks at startup and then every `POLL`, sooner after a failure. Changes are always
@@ -455,6 +516,7 @@ mod tests {
 
     fn announced(key: &PublicKey, not_before: Option<u64>) -> Announced {
         Announced {
+            token_type: 2,
             key_id: key.key_id(),
             spki: key.to_spki().to_vec(),
             not_before,
@@ -484,6 +546,198 @@ mod tests {
             high_water: 0,
             keys,
         }
+    }
+
+    fn metadata_public(second: bool) -> MetadataPublicKey {
+        let der: &[u8] = if second {
+            include_bytes!(
+                "../../common/test-fixtures/privacy-pass/freebird-test-metadata-key-1.pk8"
+            )
+        } else {
+            include_bytes!(
+                "../../common/test-fixtures/privacy-pass/partially-blind-rsa-02-test-key.pk8"
+            )
+        };
+        freebird_crypto::public_metadata::MetadataSecretKey::from_pkcs8(der)
+            .unwrap()
+            .public_key()
+            .unwrap()
+    }
+
+    fn metadata_entry(key: &MetadataPublicKey, at: Option<u64>) -> serde_json::Value {
+        let mut entry = serde_json::json!({
+            "token-type": 55930,
+            "token-key": Base64Url::encode_string(key.to_spki()),
+        });
+        if let Some(at) = at {
+            entry["not-before"] = at.into();
+        }
+        entry
+    }
+
+    #[test]
+    fn typed_directories_validate_both_series_and_global_duplicates() {
+        let ordinary = key();
+        let metadata = metadata_public(false);
+        let body = directory(vec![
+            entry(&ordinary, None),
+            metadata_entry(&metadata, None),
+            serde_json::json!({"token-type": 99}),
+        ]);
+        let keys = parse_directory(&body, "issuer.test").unwrap();
+        assert_eq!(
+            keys.iter().map(|key| key.token_type).collect::<Vec<_>>(),
+            vec![2, 55930]
+        );
+        let mut malformed = metadata_entry(&metadata, None);
+        malformed["token-key"] = Base64Url::encode_string(&[0]).into();
+        assert!(parse_directory(
+            &directory(vec![entry(&ordinary, None), malformed]),
+            "issuer.test"
+        )
+        .is_err());
+        let mut noncanonical = metadata.to_spki().to_vec();
+        noncanonical.push(0);
+        let mut malformed = metadata_entry(&metadata, None);
+        malformed["token-key"] = Base64Url::encode_string(&noncanonical).into();
+        assert!(parse_directory(
+            &directory(vec![entry(&ordinary, None), malformed]),
+            "issuer.test"
+        )
+        .is_err());
+        let mut duplicate = metadata_entry(&metadata, None);
+        duplicate["token-type"] = 2.into();
+        assert!(parse_directory(
+            &directory(vec![duplicate, metadata_entry(&metadata, None)]),
+            "issuer.test"
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn typed_plans_are_independent_and_never_bootstrap_active_metadata() {
+        use OriginKeyState::*;
+        let (ordinary, metadata, next_ordinary, next_metadata, pending) =
+            (key(), key(), key(), key(), key());
+        let now = S - 2 * HOUR;
+        let mut metadata_record = record(&metadata, 0, Advertising, None);
+        metadata_record.token_type = 55930;
+        let mut metadata_next = announced(&next_metadata, Some(S));
+        metadata_next.token_type = 55930;
+        let announcements = vec![announced(&next_ordinary, Some(S)), metadata_next.clone()];
+        let status = status(
+            now,
+            vec![
+                record(&ordinary, 0, Advertising, None),
+                record(&pending, S / HOUR - 1, Installed, None),
+                metadata_record.clone(),
+            ],
+        );
+        assert_eq!(plan(&announcements, &status, HOUR).step, Step::Idle);
+        assert!(
+            matches!(plan_typed(&announcements, &status, HOUR, 55930).step, Step::Install { key_id, .. } if key_id == next_metadata.key_id())
+        );
+        let mut status = status;
+        status.keys[1].token_type = 55930;
+        assert!(
+            matches!(plan(&announcements, &status, HOUR).step, Step::Install { key_id, .. } if key_id == next_ordinary.key_id())
+        );
+        assert_eq!(
+            plan_typed(&announcements, &status, HOUR, 55930).step,
+            Step::Idle
+        );
+        status.keys.retain(|key| key.key_id != pending.key_id());
+        for at in [None, Some(now - HOUR)] {
+            metadata_next.not_before = at;
+            let plan = plan_typed(&[metadata_next.clone()], &status, HOUR, 55930);
+            assert_eq!(plan.step, Step::Idle);
+            assert!(plan
+                .notices
+                .iter()
+                .any(|line| line.contains("not installed")));
+        }
+        status.keys.retain(|key| key.token_type == 2);
+        let empty = plan_typed(&announcements, &status, HOUR, 55930);
+        assert_eq!(empty.step, Step::Idle);
+        assert!(empty.notices[0].contains("set public_metadata before running setup"));
+    }
+
+    #[tokio::test]
+    async fn metadata_following_is_opt_in_and_live_apply_installs_and_retires() {
+        let _spawn_guard = crate::SPAWN_LOCK.read().await;
+        let dir = tempfile::tempdir().unwrap();
+        let (db, context) = (dir.path().join("origin.sqlite"), dir.path().join("context"));
+        let ordinary = key();
+        let first = metadata_public(false);
+        let second = metadata_public(true);
+        let now = now_seconds().unwrap();
+        let at = (now / HOUR + 3) * HOUR;
+        Origin::initialize(&db, &context, ordinary.to_spki(), ordinary.key_id()).unwrap();
+        Origin::install_first_key(&db, 55930, first.to_spki(), first.key_id(), 0, 0).unwrap();
+        let origin = Arc::new(Origin::open(&db, &context, "issuer.test", "origin.test").unwrap());
+        let body = directory(vec![
+            entry(&ordinary, None),
+            metadata_entry(&second, Some(at)),
+            metadata_entry(&first, None),
+        ]);
+        let url = serve(body, MEDIA_TYPE).await;
+        let follower = Follower::new(&url, "issuer.test", HOUR, None, None).unwrap();
+        assert_eq!(follower.check(&origin).await.unwrap(), (vec![], vec![]));
+        assert_eq!(origin.status_live(now).unwrap().keys.len(), 2);
+        let origin = Arc::new(
+            Arc::try_unwrap(origin)
+                .ok()
+                .unwrap()
+                .with_public_metadata(true, now)
+                .unwrap(),
+        );
+        let (changes, notices) = follower.check(&origin).await.unwrap();
+        assert_eq!(changes.len(), 1);
+        assert!(notices.is_empty());
+        assert_eq!(origin.status_live(now).unwrap().keys.len(), 3);
+        drop(origin);
+        // Recreate the same fixture schedule with a successor already active,
+        // avoiding a wall-clock wait while still exercising check's live apply path.
+        let dir = tempfile::tempdir().unwrap();
+        let (db, context) = (dir.path().join("origin.sqlite"), dir.path().join("context"));
+        Origin::initialize(&db, &context, ordinary.to_spki(), ordinary.key_id()).unwrap();
+        Origin::install_first_key(&db, 55930, first.to_spki(), first.key_id(), 0, 0).unwrap();
+        let activated = (now / HOUR - 1) * HOUR;
+        Origin::install_key_typed(
+            &db,
+            55930,
+            second.to_spki(),
+            second.key_id(),
+            activated,
+            activated - HOUR,
+        )
+        .unwrap();
+        let origin = Arc::new(
+            Origin::open(&db, &context, "issuer.test", "origin.test")
+                .unwrap()
+                .with_public_metadata(true, now)
+                .unwrap(),
+        );
+        let url = serve(
+            directory(vec![entry(&ordinary, None), metadata_entry(&second, None)]),
+            MEDIA_TYPE,
+        )
+        .await;
+        let follower = Follower::new(&url, "issuer.test", HOUR, None, None).unwrap();
+        let (changes, notices) = follower.check(&origin).await.unwrap();
+        assert_eq!(changes.len(), 1);
+        assert!(notices.is_empty());
+        assert_eq!(
+            origin
+                .status_live(now)
+                .unwrap()
+                .keys
+                .iter()
+                .find(|key| key.key_id == first.key_id())
+                .unwrap()
+                .state,
+            OriginKeyState::Retired
+        );
     }
 
     #[test]
