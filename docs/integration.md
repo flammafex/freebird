@@ -228,6 +228,14 @@ application gives back. On the server, `reverseFromHeaders` and
 `PrivacyPass-Reverse` header. A refunded ordinary token is usable for about
 an hour, and a refund of a fetch-ahead scoped token lasts until it expires.
 
+With `standing_tokens = true`, the application can return a standing token
+instead: `fetchWithReverse` with `reverse: { standing: '<app-name>' }`
+asks for one, and the `standing` option of `obtainToken` or
+`fetchWithToken` spends it at the Issuer in place of an admission code.
+This lets an application keep users who behaved well supplied with tokens
+without handing out further codes, and stop doing so for users who did
+not.
+
 ## Use the packages from a source checkout.
 
 Use the packages from this repository or vendor them at a fixed commit.

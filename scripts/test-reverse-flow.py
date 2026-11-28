@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise reverse issuance (refunds and batches) against a live Issuer and Origin on loopback."""
+"""Exercise reverse issuance (refunds, batches, and standing tokens) on a live loopback deployment."""
 import json
 import os
 from pathlib import Path
@@ -12,7 +12,9 @@ import time
 EXPECTED = (b"reverse: refund 200; finalization ok\n"
             b"reverse: retry identical; other request 409\n"
             b"reverse: batch of 3 redeemed; batch of 4 400\n"
-            b"reverse: forged token 403\n")
+            b"reverse: forged token 403\n"
+            b"reverse: standing token issued\n"
+            b"reverse: standing admission 200; reuse 403\n")
 
 
 def require(condition, message):
@@ -87,6 +89,7 @@ def main():
                 "issuer_listen": f"127.0.0.1:{issuer_port}",
                 "origin_listen": f"127.0.0.1:{origin_port}",
                 "app_admission": True, "reverse_max_tokens": 3,
+                "public_metadata": True, "standing_tokens": True,
             }
             for key, value in values.items():
                 literal = (str(value).lower() if isinstance(value, bool) else
@@ -115,7 +118,7 @@ def main():
 
             phase = "reverse flow"
             output = run(["node", root / "interop/ts/reverse.mjs", f"http://127.0.0.1:{issuer_port}",
-                          f"http://127.0.0.1:{origin_port}", key_file])
+                          f"http://127.0.0.1:{origin_port}", key_file, "--standing", "refunds"])
             require(output == EXPECTED, "reverse flow output mismatch")
             print("reverse flow interop: passed", flush=True)
         except RuntimeError as error:

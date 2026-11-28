@@ -1,6 +1,9 @@
 // Live reverse-flow check against a running Freebird Issuer and Origin on loopback.
 //
-// Usage: node reverse.mjs <issuer-base> <origin-base> <app-key-file>
+// Usage: node reverse.mjs <issuer-base> <origin-base> <app-key-file> [--standing <app-name>]
+//
+// With `--standing`, the script also obtains a standing token for the named application through the
+// reverse flow, and spends it at the Issuer in place of an admission code.
 //
 // The script plays the client with `@cloudflare/privacypass-ts` 0.9.0 and plays the application,
 // and nginx in front of it, with `packages/freebird-server`: it redeems a token at the Origin, then
@@ -11,8 +14,10 @@ import http from 'node:http';
 import { readFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { publicVerif, TokenChallenge } from '@cloudflare/privacypass-ts';
-import { parsePrivateTokenChallenge, checkDirectory, checkChallenge } from '../../packages/freebird-client/src/protocol.mjs';
+import { Extensions, publicVerif, TokenChallenge } from '@cloudflare/privacypass-ts';
+import {
+  parsePrivateTokenChallenge, checkDirectory, checkChallenge, scopeFromExtensions,
+} from '../../packages/freebird-client/src/protocol.mjs';
 import { requestAdmission, reverseIssue, FreebirdError } from '../../packages/freebird-server/src/index.mjs';
 import { loopbackBase } from './issue.mjs';
 
@@ -79,7 +84,8 @@ async function finalize(clients, responses) {
   return tokens;
 }
 
-export async function main([issuerArg, originArg, keyFile]) {
+export async function main([issuerArg, originArg, keyFile, ...rest]) {
+  assert.ok(rest.length === 0 || (rest.length === 2 && rest[0] === '--standing'));
   const issuer = loopbackBase(issuerArg);
   const origin = loopbackBase(originArg);
   const key = (await readFile(keyFile, 'utf8')).trim();
@@ -93,7 +99,8 @@ export async function main([issuerArg, originArg, keyFile]) {
   const directoryResponse = await get(issuer, '/.well-known/private-token-issuer-directory');
   const doc = JSON.parse(directoryResponse.body);
   const advertised = new URL(doc['issuer-request-uri']);
-  checkChallenge(challenge, spki, checkDirectory(doc, new URL('/.well-known/private-token-issuer-directory', advertised).href));
+  const directory = checkDirectory(doc, new URL('/.well-known/private-token-issuer-directory', advertised).href);
+  checkChallenge(challenge, spki, directory);
 
   // One ordinary token, bought with an app-admission code.
   const code = await requestAdmission(app);
@@ -143,6 +150,64 @@ export async function main([issuerArg, originArg, keyFile]) {
   await assert.rejects(reverseIssue({ ...app, authorization: `PrivateToken token="${padded(forged)}"`, request }),
     error => error.status === 403);
   console.log('reverse: forged token 403');
+
+  if (rest.length) {
+    await standingPhase(app, rest[1], { issuer, origin, directory, challenge, spki });
+  }
+}
+
+// The standing exchange: the Issuer's standing challenge, a standing request sent through the reverse
+// flow, and a spend of the resulting token in place of an admission code.
+async function standingPhase(app, name, { issuer, origin, directory, challenge, spki }) {
+  assert.match(name, /^[a-z0-9][a-z0-9-]{0,63}$/);
+
+  // Obtain: the challenge is checked as the client checks challenges, and its scope is the app's.
+  const standingResponse = await get(issuer, `/freebird/standing/${name}`);
+  assert.equal(standingResponse.status, 401);
+  const parsed = parsePrivateTokenChallenge(standingResponse.headers['www-authenticate']);
+  const standingChallenge = TokenChallenge.deserialize(Uint8Array.from(parsed.bytes));
+  checkChallenge(standingChallenge, parsed.spki, directory);
+  assert.equal(scopeFromExtensions(parsed.extensions), `standing:${name}`);
+
+  // A fresh ordinary token, redeemed at the Origin, authorizes the reverse request.
+  const code = await requestAdmission(app);
+  const bought = await blindRequests(challenge, spki, 1);
+  const issued = await post(issuer, '/private-token/issue', {
+    'Content-Type': 'application/private-token-request', 'Freebird-Admission': code,
+  }, bought.requests[0]);
+  assert.equal(issued.status, 200);
+  const [token] = await finalize(bought.clients, [issued.body]);
+  const authorization = `PrivateToken token="${padded(token)}"`;
+  assert.equal((await get(origin, '/private-token/protected', { Authorization: authorization })).status, 200);
+
+  const client = new publicVerif.ClientWithMetadata(publicVerif.PartiallyBlindRSAMode.PSS,
+    Extensions.deserialize(Uint8Array.from(parsed.extensions)));
+  const standingRequest = (await client.createTokenRequest(standingChallenge, parsed.spki)).serialize();
+  const header = await reverseIssue({ ...app, authorization, request: `"${padded(standingRequest)}"` });
+  const standing = await client.finalize(publicVerif.TokenResponse.deserialize(
+    Uint8Array.from(Buffer.from(header.slice(1, -1), 'base64url'))));
+  const standingAuthorization = `PrivateToken token="${padded(standing.serialize())}", extensions="${padded(parsed.extensions)}"`;
+  console.log('reverse: standing token issued');
+
+  // Spend: the standing token replaces the admission code, buys a type-2 token, and then is refused.
+  const spend = await blindRequests(challenge, spki, 1);
+  const spent = await post(issuer, '/private-token/issue', {
+    'Content-Type': 'application/private-token-request',
+    Accept: 'application/private-token-response',
+    Authorization: standingAuthorization,
+  }, spend.requests[0]);
+  assert.equal(spent.status, 200);
+  const [bought2] = await finalize(spend.clients, [spent.body]);
+  assert.equal((await get(origin, '/private-token/protected',
+    { Authorization: `PrivateToken token="${padded(bought2)}"` })).status, 200);
+  const reuse = await blindRequests(challenge, spki, 1);
+  const reused = await post(issuer, '/private-token/issue', {
+    'Content-Type': 'application/private-token-request',
+    Accept: 'application/private-token-response',
+    Authorization: standingAuthorization,
+  }, reuse.requests[0]);
+  assert.equal(reused.status, 403);
+  console.log('reverse: standing admission 200; reuse 403');
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {

@@ -102,6 +102,36 @@ const { response, tokens } = await fetchWithReverse('https://app.example/api', {
 - To present a stored token, pass `token` and the `challenge` header it was obtained for.
 - A malformed reply throws a `FreebirdError` with stage `reverse`. The request is not retried.
 
+### Standing tokens: vouch for a client once, and spend it later (experimental)
+
+An application can hand out a **standing token** instead of a refund. The client asks for it with
+`fetchWithReverse(url, { issuer, admission, reverse: { standing: '<app-name>' } })`. The client
+fetches `<issuer>/freebird/standing/<app-name>`, checks that challenge exactly as it checks an
+Origin's (the 0xDA7A series, the issuer name, and the key), and sends a standing request as its
+`PrivacyPass-Reverse` request. The application forwards it with `reverseIssue` as usual.
+`tokens` then holds at most one `{ token, extensions }` with the `standing:<app-name>` scope.
+`reverse.standing` excludes `count` (it must be 1 or unset), and it may not be combined with
+`expires`. The admission code redeems the origin token. The standing token needs no admission.
+
+To spend a standing token, pass it as `standing` instead of `admission` to `obtainToken`,
+`obtainTokens` or `fetchWithToken`. The client validates it before sending and then sends
+`Authorization: PrivateToken token="…", extensions="…"` instead of `Freebird-Admission`.
+Each standing token buys what one code buys: one type-2 token, or a batch of up to the Issuer's
+`batch_size` with `obtainTokens`. A reuse fails with an `issuance` error and status 403.
+Exactly one of `admission` and `standing` must be given. Otherwise the call throws a `TypeError`
+before any request. A standing token cannot buy a scoped (0xDA7A) token.
+
+```js
+const { tokens: [standing] } = await fetchWithReverse(url, {
+  issuer: 'https://issuer.example', admission: () => getCode(),
+  reverse: { standing: 'my-app' },
+});
+// Later, instead of an admission code:
+const token = await obtainToken(challengeHeader, { issuer: 'https://issuer.example', standing });
+```
+
+Keep standing tokens as private as admission codes: a holder can buy tokens once for each one.
+
 ## One call obtains a token and retries a challenged request
 
 Import `fetchWithToken` to request a protected resource.

@@ -167,6 +167,13 @@ if (reverse && requestWasCheap) {
 - **Trust:** the Issuer cannot see that nginx spent the token, so it trusts the application to
   send only tokens that reached it through nginx after `auth_request` succeeded.
 
+**Standing tokens:** when the Issuer runs with `standing_tokens = true`, the client's reverse
+request may be a standing request, which the application forwards with the same `reverseIssue`
+call. The Issuer then issues a standing token: a 0xDA7A token with scope `standing:<app-name>`
+and no expiry. The app key must belong to the app named in the scope. The application must give
+a standing token only to a client it has vouched for, because the token replaces an admission
+code for any number of later purchases, one per token.
+
 ## The tests run without a dependency install
 
 Run `node --test` in this directory. The tests use Node's built-ins, a mocked

@@ -259,7 +259,9 @@ off. To change methods later, stop the Issuer and edit the file:
 
 **Token refunds** (`reverse_max_tokens`, experimental) need `app_admission`
 and state that `setup` creates. Set the option before `setup` to let
-applications give tokens back through the reverse flow.
+applications give tokens back through the reverse flow. `standing_tokens = true`
+also needs `public_metadata`, and lets applications hand out standing tokens
+that users present to the Issuer instead of an admission code.
 
 **Scoped tokens** (`public_metadata = true`, experimental) cannot be turned
 on later. Set the option in the config file before running `setup`. Setup
