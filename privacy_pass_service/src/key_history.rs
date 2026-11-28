@@ -16,11 +16,11 @@ use sha2::{Digest, Sha256};
 
 const DOMAIN: &[u8] = b"freebird-key-history-v1\0";
 const SECONDS_PER_HOUR: u64 = 3600;
-const TOKEN_TYPE: u16 = 2;
 
 /// One started key, in start order.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Entry {
+    pub token_type: u16,
     pub spki: Vec<u8>,
     /// The key's start time in Unix seconds, a whole hour.
     pub not_before: u64,
@@ -30,7 +30,7 @@ pub struct Entry {
 /// length (4 bytes), then the SPKI, all big-endian.
 fn entry_bytes(entry: &Entry) -> Vec<u8> {
     let mut bytes = Vec::with_capacity(14 + entry.spki.len());
-    bytes.extend_from_slice(&TOKEN_TYPE.to_be_bytes());
+    bytes.extend_from_slice(&entry.token_type.to_be_bytes());
     bytes.extend_from_slice(&entry.not_before.to_be_bytes());
     bytes.extend_from_slice(&(entry.spki.len() as u32).to_be_bytes());
     bytes.extend_from_slice(&entry.spki);
@@ -62,12 +62,13 @@ pub fn chain(issuer_name: &str, entries: &[Entry]) -> Vec<[u8; 32]> {
 
 /// Returns the keys that have started by `now`, in start order, from the key store's records.
 /// Staged keys and scheduled keys that have not started are excluded; retired keys are kept.
-pub fn started(records: &[KeyRecord], now: u64) -> Vec<Entry> {
+pub fn started(records: &[KeyRecord], now: u64, token_type: u16) -> Vec<Entry> {
     let mut entries: Vec<Entry> = records
         .iter()
         .filter_map(|record| {
             let not_before = record.activation_hour?.checked_mul(SECONDS_PER_HOUR)?;
             (not_before <= now).then(|| Entry {
+                token_type,
                 spki: record.spki.clone(),
                 not_before,
             })
@@ -75,6 +76,14 @@ pub fn started(records: &[KeyRecord], now: u64) -> Vec<Entry> {
         .collect();
     entries.sort_by_key(|entry| entry.not_before);
     entries
+}
+
+/// Merge by start time and token type. New keys start in the future, and a
+/// metadata genesis starts at initialization hour, keeping merged history append-only.
+pub fn merge(mut a: Vec<Entry>, b: Vec<Entry>) -> Vec<Entry> {
+    a.extend(b);
+    a.sort_by_key(|entry| (entry.not_before, entry.token_type));
+    a
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -89,7 +98,7 @@ pub fn document(issuer_name: &str, entries: &[Entry]) -> String {
         .zip(&chain)
         .map(|(entry, value)| {
             json!({
-                "token-type": TOKEN_TYPE,
+                "token-type": entry.token_type,
                 "token-key": Base64Url::encode_string(&entry.spki),
                 "not-before": entry.not_before,
                 "chain": hex(value),
@@ -131,22 +140,24 @@ mod tests {
             record(b"old", Some(0), KeyState::Retired),
         ];
         let now = 25 * SECONDS_PER_HOUR;
-        let entries = started(&records, now);
+        let entries = started(&records, now, 2);
         assert_eq!(
             entries,
             vec![
                 Entry {
+                    token_type: 2,
                     spki: b"old".to_vec(),
                     not_before: 0
                 },
                 Entry {
+                    token_type: 2,
                     spki: b"current".to_vec(),
                     not_before: 20 * SECONDS_PER_HOUR
                 },
             ]
         );
         // At the next key's start, the history grows by one entry and keeps its prefix.
-        let later = started(&records, 30 * SECONDS_PER_HOUR);
+        let later = started(&records, 30 * SECONDS_PER_HOUR, 2);
         assert_eq!(later.len(), 3);
         let before = chain("issuer.test", &entries);
         let after = chain("issuer.test", &later);
@@ -157,15 +168,20 @@ mod tests {
     fn chain_binds_the_issuer_name_and_every_field() {
         let entries = vec![
             Entry {
+                token_type: 2,
                 spki: b"a".to_vec(),
                 not_before: 0,
             },
             Entry {
+                token_type: 2,
                 spki: b"b".to_vec(),
                 not_before: 3600,
             },
         ];
         let base = chain("issuer.test", &entries);
+        let mut changed_type = entries.clone();
+        changed_type[1].token_type = 0xDA7A;
+        assert_ne!(chain("issuer.test", &changed_type)[1], base[1]);
         assert_ne!(chain("other.test", &entries), base);
         let mut moved = entries.clone();
         moved[1].not_before = 7200;
@@ -193,8 +209,30 @@ mod tests {
     }
 
     #[test]
+    fn merged_history_orders_by_start_then_type() {
+        let entry = |not_before, token_type| Entry {
+            spki: vec![1],
+            not_before,
+            token_type,
+        };
+        assert_eq!(
+            merge(
+                vec![entry(3600, 2), entry(0, 2)],
+                vec![entry(3600, 0xDA7A), entry(7200, 0xDA7A)]
+            ),
+            vec![
+                entry(0, 2),
+                entry(3600, 2),
+                entry(3600, 0xDA7A),
+                entry(7200, 0xDA7A)
+            ]
+        );
+    }
+
+    #[test]
     fn document_lists_keys_chain_values_and_head() {
         let entries = vec![Entry {
+            token_type: 2,
             spki: vec![1, 2, 3],
             not_before: 0,
         }];

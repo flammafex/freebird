@@ -9,7 +9,7 @@ use freebird_privacy_pass_service::{
     control::{self, ControlListener},
     follow::{self, Follower},
     issuer::{self, Issuer},
-    key_store::{KeyState, KeyStore},
+    key_store::{KeyState, KeyStore, MetadataKeyStore},
     origin::{self, Origin, OriginKeyState},
     pow::{self, Pow},
     rotation,
@@ -29,6 +29,7 @@ const USAGE: &str = "\
 Experimental Privacy Pass (one process per role; no failover or multi-instance).
 Usage:
   freebird-privacy-pass-service init-issuer <issuer-state-dir>
+  freebird-privacy-pass-service init-issuer-public-metadata <issuer-state-dir>
   freebird-privacy-pass-service init-issuer-pow <issuer-state-dir>
   freebird-privacy-pass-service init-issuer-app-admission <issuer-state-dir>
   freebird-privacy-pass-service provision <issuer-state-dir>
@@ -81,6 +82,8 @@ describes an external endpoint; this runner does not provide TLS.
 The browser origin enables CORS for one page and never enables the puzzle.
 In the positional serve-issuer form, the puzzle is OFF unless init-issuer-pow
 created its state.
+init-issuer-public-metadata enables the optional metadata key series; key generation
+can take a minute.
 Offline key maintenance refuses while a process serves the same state: stop the
 issuer or origin first. Activation is whole-hour Unix seconds in the future;
 for manual rotation, the order is ORIGIN FIRST (install-origin-key), then
@@ -397,6 +400,7 @@ struct IssuerRun<'a> {
     browser: Option<BrowserOrigin>,
     pow: Option<bool>,
     app: Option<bool>,
+    public_metadata: Option<bool>,
     /// The most tokens per admission in a generic batch; 1 turns batching off.
     batch_size: usize,
 }
@@ -428,6 +432,20 @@ async fn serve_issuer(run: IssuerRun<'_>) -> Result<()> {
             "cannot open issuer (invalid configuration, key, or state; or no active key)",
         )
     })?;
+    let metadata_path = dir.join("issuer-metadata-keys.sqlite");
+    let metadata_exists = metadata_path
+        .try_exists()
+        .map_err(|_| "cannot inspect public metadata state")?;
+    let metadata_on = run.public_metadata.unwrap_or(metadata_exists);
+    if run.public_metadata == Some(true) && !metadata_exists {
+        return Err("config enables public_metadata but its state is missing; run init-issuer-public-metadata");
+    }
+    let issuer = if metadata_on {
+        issuer.with_metadata_keys(&metadata_path, now)
+            .map_err(|_| "cannot open public metadata issuer keys (invalid state, already owned, or no active key)")?
+    } else {
+        issuer
+    };
     let issuer = Arc::new(issuer.with_batch_size(run.batch_size));
     let clients = match run.app {
         None => app_clients(dir)?,
@@ -439,9 +457,9 @@ async fn serve_issuer(run: IssuerRun<'_>) -> Result<()> {
             app_clients(dir)?
         }
     };
-    let app = clients
-        .clone()
-        .map(|clients| Arc::new(AppAdmission::new(clients, store.clone())));
+    let app = clients.clone().map(|clients| {
+        Arc::new(AppAdmission::new(clients, store.clone()).with_scopes(metadata_on))
+    });
     let pow_on = match run.pow {
         Some(enabled) => enabled,
         None => pow::enabled(dir).map_err(|_| POW_STATE)?,
@@ -1098,6 +1116,11 @@ fn setup_both(path: &Path, config: &Config, created: bool) -> Result<()> {
         .map_err(|_| "issuer initialization failed; partial state retained")?;
     Issuer::initialize_key(issuer.join("issuer-keys.sqlite"))
         .map_err(|_| "signing key initialization failed; partial state retained")?;
+    if config.public_metadata {
+        eprintln!("Generating public metadata key; this can take a minute.");
+        MetadataKeyStore::initialize_at(issuer.join("issuer-metadata-keys.sqlite"), unix_now()?)
+            .map_err(|_| "public metadata key initialization failed; partial state retained")?;
+    }
     if config.pow {
         pow::initialize(issuer).map_err(|_| "PoW initialization failed; partial state retained")?;
     }
@@ -1205,6 +1228,15 @@ async fn run(args: &[String]) -> Result<()> {
             reject_legacy(dir)?;
             pow::initialize(dir)
                 .map_err(|_| "PoW initialization refused or failed; partial state retained")
+        }
+        [command, dir] if command == "init-issuer-public-metadata" => {
+            let dir = Path::new(dir);
+            reject_legacy(dir)?;
+            eprintln!("Generating public metadata key; this can take a minute.");
+            MetadataKeyStore::initialize_at(dir.join("issuer-metadata-keys.sqlite"), unix_now()?)
+                .map_err(|_| {
+                    "public metadata key initialization refused or failed; partial state retained"
+                })
         }
         [command, dir] if command == "stage-issuer-key" => {
             let now = unix_now()?;
@@ -1402,6 +1434,7 @@ async fn run(args: &[String]) -> Result<()> {
                 browser: config.browser_origin.clone(),
                 pow: Some(config.pow),
                 app: Some(config.app_admission),
+                public_metadata: Some(config.public_metadata),
                 batch_size: config.batch_size,
             })
             .await
@@ -1454,6 +1487,7 @@ async fn run(args: &[String]) -> Result<()> {
                 browser,
                 pow: None,
                 app: None,
+                public_metadata: None,
                 batch_size: 1,
             })
             .await

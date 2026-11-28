@@ -4,7 +4,7 @@ use crate::admission::AdmissionStore;
 use crate::app_admission::AppAdmission;
 use crate::browser::{self, BrowserOrigin};
 use crate::key_history::{self, Entry};
-use crate::key_store::{select_active, KeyStore, SigningKey};
+use crate::key_store::{select_active, KeyStore, MetadataKeyStore, MetadataSigningKey, SigningKey};
 use crate::pow::Pow;
 use anyhow::{bail, ensure, Context, Result};
 use axum::{
@@ -19,6 +19,7 @@ use axum::{
 use base64ct::{Base64Url, Base64UrlUnpadded, Encoding};
 use freebird_common::privacy_pass::{
     batch::{self, GenericRequestEntry},
+    public_metadata::{ExtendedTokenRequest, METADATA_TOKEN_TYPE},
     TokenRequest, TokenResponse, TOKEN_REQUEST_LEN,
 };
 use std::{
@@ -40,6 +41,10 @@ pub struct Issuer {
     _key_store: KeyStore,
     /// Stores activated and scheduled private keys in order of activation hour.
     keys: Arc<Vec<SigningKey>>,
+    /// The optional type `0xDA7A` key series, also locked while the issuer serves. It shares
+    /// the latch with the type-2 series.
+    metadata_store: Option<MetadataKeyStore>,
+    metadata_keys: Arc<Vec<MetadataSigningKey>>,
     /// Records the highest observed hour so that a clock rollback cannot select an older key.
     latch: AtomicU64,
     admission: Arc<AdmissionStore>,
@@ -85,7 +90,7 @@ impl Issuer {
         }
         let key_store = KeyStore::open(key_path)?;
         let keys = key_store.signing_keys(now)?;
-        let history = key_history::started(&key_store.manifest(now)?.keys, u64::MAX);
+        let history = key_history::started(&key_store.manifest(now)?.keys, u64::MAX, 2);
         let hour = now / SECONDS_PER_HOUR;
         let hours: Vec<u64> = keys.iter().map(|k| k.activation_hour).collect();
         ensure!(
@@ -95,6 +100,8 @@ impl Issuer {
         Ok(Self {
             _key_store: key_store,
             keys: Arc::new(keys),
+            metadata_store: None,
+            metadata_keys: Arc::new(Vec::new()),
             latch: AtomicU64::new(hour),
             admission,
             issuer_name,
@@ -103,6 +110,36 @@ impl Issuer {
             history,
             batch_size: 1,
         })
+    }
+
+    /// Enables the separate public-metadata key series, keeping its store locked.
+    pub fn with_metadata_keys(mut self, path: impl AsRef<Path>, now: u64) -> Result<Self> {
+        let store = MetadataKeyStore::open(path)?;
+        let keys = store.signing_keys(now)?;
+        let hour = self.latch.load(Ordering::SeqCst);
+        let hours: Vec<_> = keys.iter().map(|key| key.activation_hour).collect();
+        ensure!(
+            select_active(&hours, hour).is_some(),
+            "no active metadata issuer key at this time"
+        );
+        self.history = key_history::merge(
+            self.history,
+            key_history::started(&store.manifest(now)?.keys, u64::MAX, METADATA_TOKEN_TYPE),
+        );
+        self.metadata_keys = Arc::new(keys);
+        self.metadata_store = Some(store);
+        Ok(self)
+    }
+
+    fn selected_metadata(&self, now: u64) -> Option<usize> {
+        let hour = now / SECONDS_PER_HOUR;
+        let effective = self.latch.fetch_max(hour, Ordering::SeqCst).max(hour);
+        let hours: Vec<_> = self
+            .metadata_keys
+            .iter()
+            .map(|key| key.activation_hour)
+            .collect();
+        select_active(&hours, effective)
     }
 
     /// Updates the highest observed hour with `now` if it is later, then returns the index of the selected key.
@@ -117,7 +154,7 @@ impl Issuer {
     /// Returns the directory body at `now`: every scheduled key, then the key selected at `now`.
     pub fn directory_at(&self, now: u64) -> Result<String> {
         let index = self.selected(now).context("no active issuer key")?;
-        Ok(self.directory_for(index))
+        Ok(self.directory_for(index, now))
     }
 
     /// Lists keys in RFC 9578 Section 4 preference order. Scheduled keys come first, latest
@@ -125,7 +162,7 @@ impl Issuer {
     /// install it before it activates. The selected key comes last without `not-before`, as in
     /// the RFC's example, so a Client uses it now even if the Client's clock is slightly behind.
     /// Superseded keys are omitted. The Issuer still signs only with the selected key.
-    fn directory_for(&self, index: usize) -> String {
+    fn directory_for(&self, index: usize, now: u64) -> String {
         let entry = |key: &SigningKey, scheduled: bool| {
             let mut entry = serde_json::json!({
                 "token-type": 2,
@@ -137,12 +174,32 @@ impl Issuer {
             entry
         };
         // `keys` is sorted by activation hour, so the keys after `index` are the scheduled ones.
-        let token_keys: Vec<_> = self.keys[index + 1..]
+        let mut token_keys: Vec<_> = self.keys[index + 1..]
             .iter()
             .rev()
             .map(|key| entry(key, true))
             .chain(std::iter::once(entry(&self.keys[index], false)))
             .collect();
+        if let Some(index) = self.selected_metadata(now) {
+            let entry = |key: &MetadataSigningKey, scheduled: bool| {
+                let mut entry = serde_json::json!({
+                    "token-type": METADATA_TOKEN_TYPE,
+                    "token-key": Base64Url::encode_string(key.public.to_spki()),
+                });
+                if scheduled {
+                    entry["not-before"] =
+                        key.activation_hour.saturating_mul(SECONDS_PER_HOUR).into();
+                }
+                entry
+            };
+            token_keys.extend(
+                self.metadata_keys[index + 1..]
+                    .iter()
+                    .rev()
+                    .map(|key| entry(key, true))
+                    .chain(std::iter::once(entry(&self.metadata_keys[index], false))),
+            );
+        }
         serde_json::json!({
             "issuer-request-uri": self.request_url,
             "token-keys": token_keys,
@@ -169,11 +226,18 @@ impl Issuer {
     /// The cache lifetime for the directory and key history: at most 60 seconds, and never past
     /// the next scheduled activation, when both documents change.
     fn max_age(&self, index: usize, now: u64) -> u64 {
-        self.keys.get(index + 1).map_or(60, |next| {
-            (next.activation_hour * SECONDS_PER_HOUR)
-                .saturating_sub(now)
-                .min(60)
-        })
+        let next_type_two = self.keys.get(index + 1).map(|key| key.activation_hour);
+        let next_metadata = self
+            .selected_metadata(now)
+            .and_then(|index| self.metadata_keys.get(index + 1))
+            .map(|key| key.activation_hour);
+        next_type_two
+            .into_iter()
+            .chain(next_metadata)
+            .min()
+            .map_or(60, |hour| {
+                (hour * SECONDS_PER_HOUR).saturating_sub(now).min(60)
+            })
     }
 
     fn key_history_response_at(&self, now: u64) -> Response {
@@ -208,7 +272,7 @@ impl Issuer {
                 ),
                 (header::CACHE_CONTROL, format!("public, max-age={max_age}")),
             ],
-            self.directory_for(index),
+            self.directory_for(index, now),
         )
             .into_response()
     }
@@ -228,11 +292,57 @@ impl Issuer {
     /// Dispatches on the media type: a single RFC 9578 request, or a generic batch when enabled.
     pub async fn issue_at(&self, parts: &Parts, bytes: &[u8], now: u64) -> Response {
         if only_media(parts, REQUEST_MEDIA) {
-            self.issue_one_at(parts, bytes, now).await
+            if self.metadata_store.is_some()
+                && bytes.starts_with(&METADATA_TOKEN_TYPE.to_be_bytes())
+            {
+                self.issue_metadata_at(parts, bytes, now).await
+            } else {
+                self.issue_one_at(parts, bytes, now).await
+            }
         } else if self.batch_size > 1 && only_media(parts, batch::REQUEST_MEDIA_TYPE) {
             self.issue_batch_at(parts, bytes, now).await
         } else {
             StatusCode::UNSUPPORTED_MEDIA_TYPE.into_response()
+        }
+    }
+
+    async fn issue_metadata_at(&self, parts: &Parts, bytes: &[u8], now: u64) -> Response {
+        let extended = match ExtendedTokenRequest::from_bytes(bytes) {
+            Ok(request) => request,
+            Err(_) => return StatusCode::BAD_REQUEST.into_response(),
+        };
+        let Some(scope) = extended.extensions.freebird_scope().map(<[u8]>::to_vec) else {
+            return StatusCode::BAD_REQUEST.into_response();
+        };
+        let Some(index) = self.selected_metadata(now) else {
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        };
+        if extended.request.truncated_token_key_id != self.metadata_keys[index].public.key_id()[31]
+        {
+            return StatusCode::BAD_REQUEST.into_response();
+        }
+        let keys = self.metadata_keys.clone();
+        match self
+            .consume_and_sign(parts, now, Some(scope), move || {
+                keys[index]
+                    .secret
+                    .blind_sign(
+                        &extended.extensions.serialize(),
+                        &extended.request.blinded_msg,
+                    )
+                    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+            })
+            .await
+        {
+            Ok(signature) => (
+                [
+                    (header::CONTENT_TYPE, "application/private-token-response"),
+                    (header::CACHE_CONTROL, "no-store"),
+                ],
+                Body::from(signature.to_vec()),
+            )
+                .into_response(),
+            Err(status) => status.into_response(),
         }
     }
 
@@ -323,24 +433,8 @@ impl Issuer {
         requests: Vec<Option<TokenRequest>>,
         now: u64,
     ) -> std::result::Result<Vec<Option<[u8; 256]>>, StatusCode> {
-        let code = admission_code(parts)?;
-        let permit = self
-            .signers
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| StatusCode::TOO_MANY_REQUESTS)?;
         let keys = self.keys.clone();
-        let admission = self.admission.clone();
-        // Move the permit into the blocking job so that cancelling the request cannot free it
-        // before the job ends.
-        let result = tokio::task::spawn_blocking(move || {
-            let _permit = permit;
-            let now = i64::try_from(now).map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-            match admission.consume(&code, now) {
-                Ok(true) => {}
-                Ok(false) => return Err(StatusCode::FORBIDDEN),
-                Err(_) => return Err(StatusCode::SERVICE_UNAVAILABLE),
-            }
+        self.consume_and_sign(parts, now, None, move || {
             requests
                 .into_iter()
                 .map(|request| {
@@ -350,6 +444,39 @@ impl Issuer {
                         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
                 })
                 .collect()
+        })
+        .await
+    }
+
+    async fn consume_and_sign<T: Send + 'static>(
+        &self,
+        parts: &Parts,
+        now: u64,
+        scope: Option<Vec<u8>>,
+        sign: impl FnOnce() -> std::result::Result<T, StatusCode> + Send + 'static,
+    ) -> std::result::Result<T, StatusCode> {
+        let code = admission_code(parts)?;
+        let permit = self
+            .signers
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| StatusCode::TOO_MANY_REQUESTS)?;
+        let admission = self.admission.clone();
+        // Move the permit into the blocking job so that cancelling the request cannot free it
+        // before the job ends.
+        let result = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let now = i64::try_from(now).map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+            let consumed = match scope {
+                Some(scope) => admission.consume_scoped(&code, &scope, now),
+                None => admission.consume(&code, now),
+            };
+            match consumed {
+                Ok(true) => {}
+                Ok(false) => return Err(StatusCode::FORBIDDEN),
+                Err(_) => return Err(StatusCode::SERVICE_UNAVAILABLE),
+            }
+            sign()
         })
         .await;
         result.map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
@@ -462,8 +589,15 @@ async fn issue(State(issuer): State<Arc<Issuer>>, request: Request) -> Response 
 mod tests {
     use super::*;
     use crate::key_store::KeyStore;
+    use freebird_common::privacy_pass::{
+        extensions::{Extension, Extensions},
+        public_metadata::{metadata_token_input, MetadataTokenRequest},
+    };
     use freebird_common::privacy_pass::{token_input, token_key_id};
     use freebird_crypto::privacy_pass::{BlindState, PublicKey};
+    use freebird_crypto::public_metadata::{
+        MetadataBlindState, MetadataPublicKey, MetadataSecretKey,
+    };
     use std::fs;
 
     const T0: u64 = 1_000;
@@ -507,6 +641,225 @@ mod tests {
         Issuer::initialize_key(&key).unwrap();
         let issuer = Arc::new(open_at(&key, adm, T0).unwrap());
         (dir, issuer)
+    }
+
+    fn metadata_secret(second: bool) -> MetadataSecretKey {
+        let der: &[u8] = if second {
+            include_bytes!(
+                "../../common/test-fixtures/privacy-pass/freebird-test-metadata-key-1.pk8"
+            )
+        } else {
+            include_bytes!(
+                "../../common/test-fixtures/privacy-pass/partially-blind-rsa-02-test-key.pk8"
+            )
+        };
+        MetadataSecretKey::from_pkcs8(der).unwrap()
+    }
+
+    fn metadata_fixture(scheduled: bool) -> (tempfile::TempDir, Issuer) {
+        let dir = tempfile::tempdir().unwrap();
+        let adm = admission(dir.path());
+        let key = dir.path().join("issuer-keys.sqlite");
+        if scheduled {
+            two_key_store(&key);
+        } else {
+            Issuer::initialize_key(&key).unwrap();
+        }
+        let metadata = dir.path().join("issuer-metadata-keys.sqlite");
+        MetadataKeyStore::initialize_with_key_at(&metadata, metadata_secret(false), T0).unwrap();
+        if scheduled {
+            let store = MetadataKeyStore::open(&metadata).unwrap();
+            store.stage_key(T0, metadata_secret(true)).unwrap();
+            store.schedule_activation(S - SECONDS_PER_HOUR, T0).unwrap();
+        }
+        let issuer = open_at(&key, adm, T0)
+            .unwrap()
+            .with_metadata_keys(&metadata, T0)
+            .unwrap();
+        (dir, issuer)
+    }
+
+    fn metadata_blinded(
+        public: &MetadataPublicKey,
+        scope: &[u8],
+    ) -> (ExtendedTokenRequest, MetadataBlindState, [u8; 98]) {
+        let extensions = Extensions::scope(scope).unwrap();
+        let input = metadata_token_input(&[7; 32], &[8; 32], &public.key_id());
+        let (blinded_msg, state) = public.blind(&extensions.serialize(), &input).unwrap();
+        (
+            ExtendedTokenRequest {
+                request: MetadataTokenRequest {
+                    truncated_token_key_id: public.key_id()[31],
+                    blinded_msg,
+                },
+                extensions,
+            },
+            state,
+            input,
+        )
+    }
+
+    #[tokio::test]
+    async fn metadata_issuance_binds_scope_and_rejects_wrong_admission_scopes() {
+        let _spawn_guard = crate::SPAWN_LOCK.read().await;
+        let (_dir, issuer) = metadata_fixture(false);
+        let public = &issuer.metadata_keys[0].public;
+        let (extended, state, input) = metadata_blinded(public, b"ballot:1");
+        let wrong_scope = issuer
+            .admission
+            .provision_scoped(T0 as i64, b"ballot:2")
+            .unwrap();
+        assert_eq!(
+            issue_at_with(&issuer, extended.to_bytes(), &wrong_scope, T0)
+                .await
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        let (right_scope, _, _) = metadata_blinded(public, b"ballot:2");
+        assert_eq!(
+            issue_at_with(&issuer, right_scope.to_bytes(), &wrong_scope, T0)
+                .await
+                .status(),
+            StatusCode::OK
+        );
+        let unscoped = issuer.admission.provision(T0 as i64).unwrap();
+        assert_eq!(
+            issue_at_with(&issuer, extended.to_bytes(), &unscoped, T0)
+                .await
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        assert!(issuer.admission.consume(&unscoped, T0 as i64).unwrap());
+        let code = issuer
+            .admission
+            .provision_scoped(T0 as i64, b"ballot:1")
+            .unwrap();
+        let ordinary = blinded(&issuer.keys[0].public, &issuer.keys[0].public.key_id());
+        assert_eq!(
+            issue_at_with(&issuer, ordinary.wire, &code, T0)
+                .await
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        let response = issue_at_with(&issuer, extended.to_bytes(), &code, T0).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers()[header::CONTENT_TYPE],
+            "application/private-token-response"
+        );
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+        let response: [u8; 256] = to_bytes(response.into_body(), 256)
+            .await
+            .unwrap()
+            .as_ref()
+            .try_into()
+            .unwrap();
+        let signature = public.finalize(state, &response).unwrap();
+        public
+            .verify(&extended.extensions.serialize(), &input, &signature)
+            .unwrap();
+        assert!(public
+            .verify(
+                &Extensions::scope(b"ballot:2").unwrap().serialize(),
+                &input,
+                &signature
+            )
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn metadata_bad_requests_leave_admission_unspent() {
+        let _spawn_guard = crate::SPAWN_LOCK.read().await;
+        let (_dir, issuer) = metadata_fixture(false);
+        let (extended, _, _) = metadata_blinded(&issuer.metadata_keys[0].public, b"ballot:1");
+        let code = issuer
+            .admission
+            .provision_scoped(T0 as i64, b"ballot:1")
+            .unwrap();
+        let mut empty = extended.clone();
+        empty.extensions = Extensions::new(vec![]).unwrap();
+        let mut foreign = extended.clone();
+        foreign.extensions = Extensions::new(vec![Extension {
+            extension_type: 1,
+            data: vec![1],
+        }])
+        .unwrap();
+        let mut wrong_key = extended.clone();
+        wrong_key.request.truncated_token_key_id =
+            wrong_key.request.truncated_token_key_id.wrapping_add(1);
+        for bytes in [
+            vec![0xDA, 0x7A],
+            empty.to_bytes(),
+            foreign.to_bytes(),
+            wrong_key.to_bytes(),
+        ] {
+            assert_eq!(
+                issue_at_with(&issuer, bytes, &code, T0).await.status(),
+                StatusCode::BAD_REQUEST
+            );
+        }
+        assert_eq!(
+            issue_at_with(&issuer, extended.to_bytes(), &code, T0)
+                .await
+                .status(),
+            StatusCode::OK
+        );
+    }
+
+    #[tokio::test]
+    async fn metadata_disabled_keeps_422_and_does_not_consume_admission() {
+        let _spawn_guard = crate::SPAWN_LOCK.read().await;
+        let (_dir, issuer) = fixture();
+        let code = issuer.admission.provision(T0 as i64).unwrap();
+        assert_eq!(
+            issue_at_with(&issuer, vec![0xDA, 0x7A], &code, T0)
+                .await
+                .status(),
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+        assert!(issuer.admission.consume(&code, T0 as i64).unwrap());
+    }
+
+    #[test]
+    fn metadata_directory_history_cache_and_latch_share_the_schedule() {
+        let _spawn_guard = crate::SPAWN_LOCK.blocking_read();
+        let (dir, issuer) = metadata_fixture(true);
+        assert!(MetadataKeyStore::open(dir.path().join("issuer-metadata-keys.sqlite")).is_err());
+        let directory: serde_json::Value =
+            serde_json::from_str(&issuer.directory_at(T0).unwrap()).unwrap();
+        let keys = directory["token-keys"].as_array().unwrap();
+        assert_eq!(keys.len(), 4);
+        assert_eq!(keys[0]["token-type"], 2);
+        assert_eq!(keys[1]["token-type"], 2);
+        assert_eq!(keys[2]["token-type"], METADATA_TOKEN_TYPE);
+        assert_eq!(keys[2]["not-before"], S - SECONDS_PER_HOUR);
+        assert_eq!(keys[3]["token-type"], METADATA_TOKEN_TYPE);
+        assert!(keys[3].get("not-before").is_none());
+        let just_before = S - SECONDS_PER_HOUR - 10;
+        assert_eq!(issuer.max_age(0, just_before), 10);
+        let history: serde_json::Value = serde_json::from_str(&issuer.key_history_at(S)).unwrap();
+        let entries = history["keys"].as_array().unwrap();
+        let order: Vec<_> = entries
+            .iter()
+            .map(|entry| {
+                (
+                    entry["not-before"].as_u64().unwrap(),
+                    entry["token-type"].as_u64().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            order,
+            vec![
+                (0, 2),
+                (0, METADATA_TOKEN_TYPE as u64),
+                (S - SECONDS_PER_HOUR, METADATA_TOKEN_TYPE as u64),
+                (S, 2)
+            ]
+        );
+        assert_eq!(issuer.selected_metadata(T0), Some(1));
+        assert_eq!(issuer.selected(T0), Some(1));
+        assert_eq!(issuer.key_history_at(T0), issuer.key_history_at(S));
     }
 
     fn request(body: Vec<u8>, code: &str) -> Request {
@@ -657,6 +1010,8 @@ mod tests {
         let empty = Issuer {
             _key_store: store,
             keys: Arc::new(Vec::new()),
+            metadata_store: None,
+            metadata_keys: Arc::new(Vec::new()),
             latch: AtomicU64::new(0),
             admission: adm.clone(),
             issuer_name: "issuer.test".to_owned(),

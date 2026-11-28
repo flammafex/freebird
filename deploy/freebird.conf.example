@@ -18,6 +18,11 @@ app_admission = false
 # The most tokens that one admission can buy in a single generic batch request, following
 # draft-ietf-privacypass-batched-tokens-10 (experimental). 1 turns batching off.
 batch_size = 1
+# Scoped tokens that carry their scope as public metadata (token type 0xDA7A), following
+# draft-ietf-privacypass-public-metadata-issuance-03 (experimental). The Issuer signs them
+# with a separate key, which `setup` creates, and app admission can then request a code
+# for one scope by sending a `Freebird-Scope` header.
+public_metadata = false
 
 # Local state and loopback listeners. Each state directory belongs to one role.
 # Relative paths are resolved against the directory that contains this file.

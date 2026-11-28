@@ -3,9 +3,15 @@
 //! Rotate the generation before restarting the issuer so that invitations from the restored database
 //! cannot be used. Stop the issuer before restoring the database. Rolling back the database alone
 //! does not trigger any check that would invalidate those invitations.
+//!
+//! A scoped code entitles one type `0xDA7A` token for exactly one scope. The scope is bound into
+//! the stored hash, so the table is unchanged: a scoped code is found only when it is presented
+//! with its scope, and an unscoped code only without one. A wrong scope looks like an unknown
+//! code and leaves the code unspent.
 
 use anyhow::{ensure, Context, Result};
 use base64ct::{Base64UrlUnpadded, Encoding};
+use freebird_common::privacy_pass::extensions::valid_scope;
 use fs2::FileExt;
 use rand::{rngs::OsRng, RngCore};
 use rusqlite::{params, Connection, TransactionBehavior};
@@ -186,10 +192,20 @@ impl AdmissionStore {
     }
 
     pub fn provision(&self, now: i64) -> Result<String> {
+        self.provision_for(now, None)
+    }
+
+    /// Provisions a code that buys one type `0xDA7A` token for `scope` and nothing else.
+    pub fn provision_scoped(&self, now: i64, scope: &[u8]) -> Result<String> {
+        ensure!(valid_scope(scope), "invalid scope");
+        self.provision_for(now, Some(scope))
+    }
+
+    fn provision_for(&self, now: i64, scope: Option<&[u8]>) -> Result<String> {
         let expires_at = now.checked_add(86400).context("expiration overflow")?;
         let raw = random_secret()?;
         let mut state = self.state()?;
-        let hash = invitation_hash(&state.generation, &raw);
+        let hash = code_hash(&state.generation, &raw, scope);
         let tx = state
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -203,6 +219,19 @@ impl AdmissionStore {
     }
 
     pub fn consume(&self, code: &str, now: i64) -> Result<bool> {
+        self.consume_for(code, None, now)
+    }
+
+    /// Consumes a code provisioned for exactly `scope`. Any other code, including an unscoped
+    /// one, is reported as unknown and left unspent.
+    pub fn consume_scoped(&self, code: &str, scope: &[u8], now: i64) -> Result<bool> {
+        if !valid_scope(scope) {
+            return Ok(false);
+        }
+        self.consume_for(code, Some(scope), now)
+    }
+
+    fn consume_for(&self, code: &str, scope: Option<&[u8]>, now: i64) -> Result<bool> {
         if code.len() != 43 || !code.is_ascii() {
             return Ok(false);
         }
@@ -211,7 +240,7 @@ impl AdmissionStore {
             _ => return Ok(false),
         };
         let mut state = self.state()?;
-        let hash = invitation_hash(&state.generation, &raw);
+        let hash = code_hash(&state.generation, &raw, scope);
         let tx = state
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -257,6 +286,23 @@ fn invitation_hash(generation: &[u8; 32], raw: &[u8]) -> [u8; 32] {
         .chain_update(raw)
         .finalize()
         .into()
+}
+
+/// The stored hash for a code. An unscoped code hashes exactly 64 bytes, as before. A scoped
+/// code appends a label, the scope's one-byte length, and the scope, so the two kinds of input
+/// never coincide and a code matches only its own scope.
+fn code_hash(generation: &[u8; 32], raw: &[u8], scope: Option<&[u8]>) -> [u8; 32] {
+    match scope {
+        None => invitation_hash(generation, raw),
+        Some(scope) => Sha256::new()
+            .chain_update(generation)
+            .chain_update(raw)
+            .chain_update(b"freebird-scope-v1\0")
+            .chain_update([scope.len() as u8])
+            .chain_update(scope)
+            .finalize()
+            .into(),
+    }
 }
 
 #[cfg(test)]
@@ -494,6 +540,34 @@ mod tests {
             assert!(!store.consume(code, 0).unwrap());
         }
         assert!(store.provision(i64::MAX).is_err());
+    }
+
+    #[test]
+    fn scoped_codes_work_only_with_their_scope() {
+        let _spawn_guard = crate::SPAWN_LOCK.blocking_read();
+        let (_dir, db, generation) = setup();
+        let store = AdmissionStore::open(&db, &generation).unwrap();
+        let scoped = store.provision_scoped(0, b"ballot:1").unwrap();
+        let plain = store.provision(0).unwrap();
+        // The wrong scope, no scope, or an invalid scope leaves the code unspent.
+        assert!(!store.consume_scoped(&scoped, b"ballot:2", 0).unwrap());
+        assert!(!store.consume(&scoped, 0).unwrap());
+        assert!(!store.consume_scoped(&scoped, b"bad scope", 0).unwrap());
+        assert!(!store.consume_scoped(&plain, b"ballot:1", 0).unwrap());
+        assert_eq!(invitations(&db).len(), 2);
+        assert!(store.consume_scoped(&scoped, b"ballot:1", 0).unwrap());
+        assert!(!store.consume_scoped(&scoped, b"ballot:1", 0).unwrap());
+        assert!(store.consume(&plain, 0).unwrap());
+        // Scoped codes expire like invitations, and invalid scopes are refused.
+        let late = store.provision_scoped(10, b"pool:7").unwrap();
+        assert!(!store.consume_scoped(&late, b"pool:7", 86410).unwrap());
+        for scope in [&b""[..], b"has space", &[b'a'; 129]] {
+            assert!(store.provision_scoped(0, scope).is_err());
+        }
+        // Restore rotation invalidates scoped codes too.
+        let old = store.provision_scoped(0, b"ballot:1").unwrap();
+        store.rotate_generation_for_restore().unwrap();
+        assert!(!store.consume_scoped(&old, b"ballot:1", 0).unwrap());
     }
 
     #[test]

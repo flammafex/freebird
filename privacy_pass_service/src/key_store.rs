@@ -6,6 +6,7 @@
 
 use anyhow::{bail, ensure, Context, Result};
 use freebird_crypto::privacy_pass::{PublicKey, SecretKey};
+use freebird_crypto::public_metadata::{MetadataPublicKey, MetadataSecretKey};
 use fs2::FileExt;
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension, TransactionBehavior};
 use sha2::{Digest, Sha256};
@@ -34,6 +35,63 @@ const V1_REFUSAL: &str = "key schema v1 unsupported; no migration — initialize
 const CLOCK_BEHIND: &str = "clock is behind the key store high-water mark";
 const SECONDS_PER_HOUR: u64 = 3600;
 const ACCEPTANCE_GRACE: u64 = 300;
+
+pub trait KeyKind: Send + Sync + 'static {
+    const VERSION: i64;
+    const TOKEN_TYPE: u16;
+    type Secret;
+    type Public;
+    fn generate() -> Result<Self::Secret>;
+    fn secret_from_pkcs8(bytes: &[u8]) -> Result<Self::Secret>;
+    fn secret_to_pkcs8(secret: &Self::Secret) -> Result<Vec<u8>>;
+    fn public_of(secret: &Self::Secret) -> Result<Self::Public>;
+    fn public_from_spki(bytes: &[u8]) -> Result<Self::Public>;
+    fn spki(public: &Self::Public) -> Vec<u8>;
+    fn key_id(public: &Self::Public) -> [u8; 32];
+}
+
+pub struct BlindRsa;
+pub struct PartiallyBlindRsa;
+
+macro_rules! key_kind {
+    ($kind:ty, $secret:ty, $public:ty, $version:expr) => {
+        impl KeyKind for $kind {
+            const VERSION: i64 = $version;
+            const TOKEN_TYPE: u16 = $version;
+            type Secret = $secret;
+            type Public = $public;
+            fn generate() -> Result<Self::Secret> {
+                Ok(<$secret>::generate()?)
+            }
+            fn secret_from_pkcs8(bytes: &[u8]) -> Result<Self::Secret> {
+                Ok(<$secret>::from_pkcs8(bytes)?)
+            }
+            fn secret_to_pkcs8(secret: &Self::Secret) -> Result<Vec<u8>> {
+                Ok(secret.to_pkcs8()?)
+            }
+            fn public_of(secret: &Self::Secret) -> Result<Self::Public> {
+                Ok(secret.public_key()?)
+            }
+            fn public_from_spki(bytes: &[u8]) -> Result<Self::Public> {
+                Ok(<$public>::from_spki(bytes)?)
+            }
+            fn spki(public: &Self::Public) -> Vec<u8> {
+                public.to_spki().to_vec()
+            }
+            fn key_id(public: &Self::Public) -> [u8; 32] {
+                public.key_id()
+            }
+        }
+    };
+}
+key_kind!(BlindRsa, SecretKey, PublicKey, 2);
+// The version names the token type so neither store opens as the other.
+key_kind!(
+    PartiallyBlindRsa,
+    MetadataSecretKey,
+    MetadataPublicKey,
+    0xDA7A
+);
 /// Use the Origin's bound so that the activation time in seconds plus grace fits
 /// in a SQLite `i64`.
 const MAX_HOUR: u64 = (i64::MAX as u64 - ACCEPTANCE_GRACE) / SECONDS_PER_HOUR;
@@ -67,9 +125,9 @@ pub struct Manifest {
 }
 
 /// Omit `Debug` so that this type cannot expose private key material through debug formatting.
-pub struct SigningKey {
-    pub secret: SecretKey,
-    pub public: PublicKey,
+pub struct Signing<K: KeyKind> {
+    pub secret: K::Secret,
+    pub public: K::Public,
     pub activation_hour: u64,
 }
 
@@ -89,10 +147,16 @@ struct Snapshot {
 }
 
 /// An exclusive lock is held while the store is open, even when no requests are in progress.
-pub struct KeyStore {
+pub struct Store<K: KeyKind> {
     db: Mutex<Connection>,
     _lock: File,
+    _kind: std::marker::PhantomData<K>,
 }
+
+pub type KeyStore = Store<BlindRsa>;
+pub type MetadataKeyStore = Store<PartiallyBlindRsa>;
+pub type SigningKey = Signing<BlindRsa>;
+pub type MetadataSigningKey = Signing<PartiallyBlindRsa>;
 
 fn parent(path: &Path) -> &Path {
     path.parent()
@@ -157,7 +221,7 @@ fn require_plain_schema(db: &Connection) -> Result<()> {
 
 /// Check the schema version with a read-only connection before checking journal
 /// mode or permissions so that a v1 database in `DELETE` mode gets the v1 error.
-fn require_v2(path: &Path) -> Result<()> {
+fn require_version<K: KeyKind>(path: &Path) -> Result<()> {
     let probe = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     let legacy: i64 = probe.query_row(
         "SELECT COUNT(*) FROM pragma_table_info('metadata') WHERE name='active_key_id'",
@@ -174,11 +238,11 @@ fn require_v2(path: &Path) -> Result<()> {
     if versions.contains(&1) {
         bail!(V1_REFUSAL);
     }
-    ensure!(versions == [2], "unsupported key schema version");
+    ensure!(versions == [K::VERSION], "unsupported key schema version");
     Ok(())
 }
 
-fn parse_row(
+fn parse_row<K: KeyKind>(
     key_id: Vec<u8>,
     spki: Vec<u8>,
     pkcs8: Option<Vec<u8>>,
@@ -198,12 +262,12 @@ fn parse_row(
     let digest: [u8; 32] = Sha256::digest(&spki).into();
     ensure!(digest == key_id, "key ID does not match SPKI digest");
     // `PublicKey::from_spki` rejects encodings outside the required canonical profile.
-    let public = PublicKey::from_spki(&spki)?;
+    let public = K::public_from_spki(&spki)?;
     if let Some(pkcs8) = &pkcs8 {
         // `SecretKey::from_pkcs8` rejects private keys that are not in canonical PKCS#8 DER.
-        let secret = SecretKey::from_pkcs8(pkcs8)?;
+        let secret = K::secret_from_pkcs8(pkcs8)?;
         ensure!(
-            secret.public_key()?.to_spki() == public.to_spki(),
+            K::spki(&K::public_of(&secret)?) == K::spki(&public),
             "key material mismatch"
         );
     }
@@ -270,7 +334,7 @@ fn check_structure(rows: &[Row]) -> Result<()> {
     Ok(())
 }
 
-fn validate(db: &Connection) -> Result<Snapshot> {
+fn validate<K: KeyKind>(db: &Connection) -> Result<Snapshot> {
     let legacy: i64 = db.query_row(
         "SELECT COUNT(*) FROM pragma_table_info('metadata') WHERE name='active_key_id'",
         [],
@@ -292,7 +356,7 @@ fn validate(db: &Connection) -> Result<Snapshot> {
     ensure!(metadata.len() == 1, "expected exactly one metadata row");
     let (singleton, version, high_water) = metadata[0];
     ensure!(singleton == 1, "invalid metadata singleton");
-    ensure!(version == 2, "unsupported key schema version");
+    ensure!(version == K::VERSION, "unsupported key schema version");
     let high_water = u64::try_from(high_water).context("negative high-water mark")?;
     let raw = db
         .prepare("SELECT key_id, spki, pkcs8, activation_hour FROM keys")?
@@ -307,7 +371,7 @@ fn validate(db: &Connection) -> Result<Snapshot> {
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let mut rows = Vec::with_capacity(raw.len());
     for (key_id, spki, pkcs8, hour) in raw {
-        rows.push(parse_row(key_id, spki, pkcs8, hour)?);
+        rows.push(parse_row::<K>(key_id, spki, pkcs8, hour)?);
     }
     check_structure(&rows)?;
     Ok(Snapshot { high_water, rows })
@@ -518,11 +582,34 @@ fn ensure_retirement(
     Ok(())
 }
 
-impl KeyStore {
+impl<K: KeyKind> Store<K> {
     /// Create a store with its first key active from hour 0 and its high-water mark set to 0.
     /// The parent directory must exist. If setup fails after reserving files, those
     /// files remain so that retrying cannot replace uncertain state.
     pub fn initialize(path: impl AsRef<Path>) -> Result<()> {
+        Self::initialize_at(path, 0)
+    }
+
+    /// Start genesis at the initialization hour, preserving merged history order
+    /// when a metadata store is enabled after the type-2 store.
+    pub fn initialize_at(path: impl AsRef<Path>, now: u64) -> Result<()> {
+        Self::initialize_with_generator_at(path, K::generate, now)
+    }
+
+    /// The key must be freshly generated and unused elsewhere.
+    #[doc(hidden)]
+    pub fn initialize_with_key_at(path: impl AsRef<Path>, key: K::Secret, now: u64) -> Result<()> {
+        Self::initialize_with_generator_at(path, || Ok(key), now)
+    }
+
+    fn initialize_with_generator_at(
+        path: impl AsRef<Path>,
+        generate: impl FnOnce() -> Result<K::Secret>,
+        now: u64,
+    ) -> Result<()> {
+        let hour = now / SECONDS_PER_HOUR;
+        ensure!(hour <= MAX_HOUR, "activation hour out of range");
+        let now_db = to_i64(now, "time")?;
         let path = path.as_ref();
         let _lock = lock(path, true)?;
         let reservation = OpenOptions::new()
@@ -533,25 +620,31 @@ impl KeyStore {
             .context("reserve fresh key database")?;
         reservation.sync_all()?;
         File::open(parent(path))?.sync_all()?;
-        let key = SecretKey::generate()?;
-        let public = key.public_key()?;
+        let key = generate()?;
+        let public = K::public_of(&key)?;
         let mut db = connect(path, true)?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         require_plain_schema(&tx)?;
-        tx.execute_batch(SCHEMA)?;
+        tx.execute_batch(&SCHEMA.replace(
+            "CHECK(version=2)",
+            &format!("CHECK(version={})", K::VERSION),
+        ))?;
         tx.execute(
-            "INSERT INTO metadata (singleton, version, high_water) VALUES (1, 2, 0)",
+            &format!(
+                "INSERT INTO metadata (singleton, version, high_water) VALUES (1, {}, {now_db})",
+                K::VERSION
+            ),
             [],
         )?;
         tx.execute(
-            "INSERT INTO keys (key_id, spki, pkcs8, activation_hour) VALUES (?1, ?2, ?3, 0)",
+            &format!("INSERT INTO keys (key_id, spki, pkcs8, activation_hour) VALUES (?1, ?2, ?3, {hour})"),
             params![
-                public.key_id().as_slice(),
-                public.to_spki(),
-                key.to_pkcs8()?
+                K::key_id(&public).as_slice(),
+                K::spki(&public),
+                K::secret_to_pkcs8(&key)?
             ],
         )?;
-        validate(&tx)?;
+        validate::<K>(&tx)?;
         tx.commit()?;
         File::open(parent(path))?.sync_all()?;
         Ok(())
@@ -559,7 +652,7 @@ impl KeyStore {
 
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref();
-        require_v2(path)?;
+        require_version::<K>(path)?;
         let lock = lock(path, false)?;
         let db = connect(path, false)?;
         let integrity = db
@@ -570,10 +663,11 @@ impl KeyStore {
             integrity == ["ok"],
             "key database integrity check failed: {integrity:?}"
         );
-        validate(&db)?;
+        validate::<K>(&db)?;
         Ok(Self {
             db: Mutex::new(db),
             _lock: lock,
+            _kind: std::marker::PhantomData,
         })
     }
 
@@ -587,7 +681,7 @@ impl KeyStore {
     /// operators can diagnose clock skew. This call leaves the store unchanged.
     pub fn manifest(&self, now: u64) -> Result<Manifest> {
         let db = self.connection()?;
-        let snapshot = validate(&db)?;
+        let snapshot = validate::<K>(&db)?;
         Ok(Manifest {
             now,
             high_water: snapshot.high_water,
@@ -597,16 +691,23 @@ impl KeyStore {
 
     /// Commit a candidate only when no staged or scheduled key exists.
     pub fn stage(&self, now: u64) -> Result<[u8; 32]> {
-        self.stage_with_generator(now, || Ok(SecretKey::generate()?))
+        self.stage_with_generator(now, K::generate)
+    }
+
+    /// The key must be freshly generated and unused elsewhere.
+    #[doc(hidden)]
+    pub fn stage_key(&self, now: u64, secret: K::Secret) -> Result<[u8; 32]> {
+        let mut secret = Some(secret);
+        self.stage_with_generator(now, || secret.take().context("truncated key ID collision"))
     }
 
     fn stage_with_generator(
         &self,
         now: u64,
-        mut generate: impl FnMut() -> Result<SecretKey>,
+        mut generate: impl FnMut() -> Result<K::Secret>,
     ) -> Result<[u8; 32]> {
         let mut db = self.connection()?;
-        let before = validate(&db)?;
+        let before = validate::<K>(&db)?;
         ensure!(now >= before.high_water, CLOCK_BEHIND);
         ensure_stageable(&before, now)?;
         // Generate candidates before starting the transaction. The store lock and
@@ -616,19 +717,19 @@ impl KeyStore {
         let mut candidate = None;
         for _ in 0..16 {
             let key = generate()?;
-            let public = key.public_key()?;
-            if !suffixes.contains(&public.key_id()[31]) {
+            let public = K::public_of(&key)?;
+            if !suffixes.contains(&K::key_id(&public)[31]) {
                 candidate = Some((key, public));
                 break;
             }
         }
         let (key, public) =
             candidate.context("unable to generate a noncolliding key after 16 attempts")?;
-        let id = public.key_id();
-        let pkcs8 = key.to_pkcs8()?;
+        let id = K::key_id(&public);
+        let pkcs8 = K::secret_to_pkcs8(&key)?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         require_plain_schema(&tx)?;
-        let snapshot = validate(&tx)?;
+        let snapshot = validate::<K>(&tx)?;
         ensure!(
             snapshot == before,
             "key status changed before staging transaction"
@@ -646,10 +747,10 @@ impl KeyStore {
         )?;
         let inserted = tx.execute(
             "INSERT INTO keys (key_id, spki, pkcs8, activation_hour) VALUES (?1, ?2, ?3, NULL)",
-            params![id.as_slice(), public.to_spki(), pkcs8],
+            params![id.as_slice(), K::spki(&public), pkcs8],
         )?;
         ensure!(inserted == 1, "staging did not insert exactly one key");
-        let after = validate(&tx)?;
+        let after = validate::<K>(&tx)?;
         ensure!(
             after.rows.len() == snapshot.rows.len() + 1
                 && after.high_water == now
@@ -664,7 +765,7 @@ impl KeyStore {
     /// Export the public part of any stored key as canonical SPKI, even after retirement.
     pub fn spki(&self, key_id: [u8; 32]) -> Result<Vec<u8>> {
         let db = self.connection()?;
-        validate(&db)?;
+        validate::<K>(&db)?;
         db.query_row(
             "SELECT spki FROM keys WHERE key_id=?1",
             [key_id.as_slice()],
@@ -691,7 +792,7 @@ impl KeyStore {
         let mut db = self.connection()?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         require_plain_schema(&tx)?;
-        let before = validate(&tx)?;
+        let before = validate::<K>(&tx)?;
         ensure!(now >= before.high_water, CLOCK_BEHIND);
         let records = derive(&before, now)?;
         ensure!(
@@ -740,7 +841,7 @@ impl KeyStore {
             )?;
             ensure!(changed == 1, "activation did not update exactly one key");
         }
-        let after = validate(&tx)?;
+        let after = validate::<K>(&tx)?;
         ensure_activation(&before, &after, target, hour, now)?;
         tx.commit()?;
         Ok(target)
@@ -755,7 +856,7 @@ impl KeyStore {
         let mut db = self.connection()?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         require_plain_schema(&tx)?;
-        let before = validate(&tx)?;
+        let before = validate::<K>(&tx)?;
         ensure!(now >= before.high_water, CLOCK_BEHIND);
         let target = before
             .rows
@@ -785,7 +886,7 @@ impl KeyStore {
             "UPDATE metadata SET high_water=?1 WHERE singleton=1",
             [to_i64(now, "time")?],
         )?;
-        let after = validate(&tx)?;
+        let after = validate::<K>(&tx)?;
         ensure_retirement(&before, &after, key_id, now)?;
         tx.commit()?;
         let _ = db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
@@ -796,16 +897,16 @@ impl KeyStore {
 
     /// Return only keys that have both private material and an activation hour,
     /// in ascending order by activation hour.
-    pub fn signing_keys(&self, now: u64) -> Result<Vec<SigningKey>> {
+    pub fn signing_keys(&self, now: u64) -> Result<Vec<Signing<K>>> {
         let db = self.connection()?;
-        let snapshot = validate(&db)?;
+        let snapshot = validate::<K>(&db)?;
         ensure!(now >= snapshot.high_water, CLOCK_BEHIND);
         let mut keys = Vec::new();
         for row in &snapshot.rows {
             if let (Some(pkcs8), Some(hour)) = (&row.pkcs8, row.hour) {
-                let secret = SecretKey::from_pkcs8(pkcs8)?;
-                let public = secret.public_key()?;
-                keys.push(SigningKey {
+                let secret = K::secret_from_pkcs8(pkcs8)?;
+                let public = K::public_of(&secret)?;
+                keys.push(Signing {
                     secret,
                     public,
                     activation_hour: hour,
@@ -820,12 +921,77 @@ impl KeyStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn validate(db: &Connection) -> Result<Snapshot> {
+        super::validate::<BlindRsa>(db)
+    }
     use rusqlite::Transaction;
     use std::fs;
 
     const T0: u64 = 1_000;
     const H: u64 = 10;
     const S: u64 = H * SECONDS_PER_HOUR;
+
+    fn metadata_key(second: bool) -> MetadataSecretKey {
+        let der: &[u8] = if second {
+            include_bytes!(
+                "../../common/test-fixtures/privacy-pass/freebird-test-metadata-key-1.pk8"
+            )
+        } else {
+            include_bytes!(
+                "../../common/test-fixtures/privacy-pass/partially-blind-rsa-02-test-key.pk8"
+            )
+        };
+        MetadataSecretKey::from_pkcs8(der).unwrap()
+    }
+
+    #[test]
+    fn metadata_lifecycle() {
+        let _spawn_guard = crate::SPAWN_LOCK.blocking_read();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("metadata.sqlite");
+        let now = 2 * SECONDS_PER_HOUR + 17;
+        MetadataKeyStore::initialize_with_key_at(&path, metadata_key(false), now).unwrap();
+        assert!(KeyStore::open(&path).is_err());
+        let store = MetadataKeyStore::open(&path).unwrap();
+        let manifest = store.manifest(now).unwrap();
+        assert_eq!(manifest.high_water, now);
+        assert_eq!(manifest.keys[0].activation_hour, Some(2));
+        assert_eq!(manifest.keys[0].state, KeyState::Active);
+        let genesis = manifest.keys[0].key_id;
+        let error = store.stage_key(now, metadata_key(false)).unwrap_err();
+        assert!(error.to_string().contains("truncated key ID collision"));
+        assert_eq!(store.manifest(now).unwrap(), manifest);
+        let successor = store.stage_key(now, metadata_key(true)).unwrap();
+        assert_eq!(store.schedule_activation(S, now).unwrap(), successor);
+        drop(store);
+        let store = MetadataKeyStore::open(&path).unwrap();
+        let keys = store.signing_keys(now).unwrap();
+        assert_eq!(keys.len(), 2);
+        assert_eq!(keys[0].activation_hour, 2);
+        assert_eq!(keys[1].activation_hour, H);
+        let mut input = [7; 98];
+        input[..2].copy_from_slice(&0xDA7Au16.to_be_bytes());
+        for key in keys {
+            let (request, state) = key.public.blind(b"scope", &input).unwrap();
+            let response = key.secret.blind_sign(b"scope", &request).unwrap();
+            let signature = key.public.finalize(state, &response).unwrap();
+            key.public.verify(b"scope", &input, &signature).unwrap();
+        }
+        assert!(store.retire(genesis, S - 1).is_err());
+        store.retire(genesis, S).unwrap();
+        assert_eq!(store.signing_keys(S).unwrap().len(), 1);
+        assert_eq!(
+            state(&store.manifest(S).unwrap(), genesis),
+            KeyState::Retired
+        );
+    }
+
+    #[test]
+    fn type_two_store_refuses_metadata_kind() {
+        let _spawn_guard = crate::SPAWN_LOCK.blocking_read();
+        let (_dir, path) = fresh();
+        assert!(MetadataKeyStore::open(path).is_err());
+    }
 
     fn fresh() -> (tempfile::TempDir, PathBuf) {
         let dir = tempfile::tempdir().unwrap();

@@ -155,12 +155,19 @@ impl MetadataPublicKey {
 }
 
 impl MetadataSecretKey {
-    /// Generates a 2048-bit key from two safe primes. This can take minutes.
+    /// Generates a 2048-bit key from two safe primes. Each attempt takes seconds to minutes.
+    /// The product of two 1024-bit primes can have 2047 bits, so attempts repeat until the
+    /// modulus has its top bit set, which happens more often than not.
     pub fn generate() -> Result<Self, Error> {
-        let pair = Pair::generate(&mut DefaultRng, 2048).map_err(|_| Error::Crypto)?;
-        let key = Self(pair);
-        key.public_key()?;
-        Ok(key)
+        for _ in 0..16 {
+            let key = Self(Pair::generate(&mut DefaultRng, 2048).map_err(|_| Error::Crypto)?);
+            match key.public_key() {
+                Ok(_) => return Ok(key),
+                Err(Error::InvalidKey) => continue,
+                Err(error) => return Err(error),
+            }
+        }
+        Err(Error::Crypto)
     }
 
     /// Imports a private key only if its bytes are the canonical PKCS#8 DER encoding and both
@@ -341,6 +348,33 @@ mod tests {
         let der = vector_key(&fixtures()["vectors"][0]);
         assert_eq!(TEST_KEY, der.as_slice());
         assert!(MetadataSecretKey::from_pkcs8(TEST_KEY).is_ok());
+    }
+
+    #[test]
+    fn freebird_test_keys_load_with_distinct_truncated_ids() {
+        let keys: [&[u8]; 4] = [
+            TEST_KEY,
+            include_bytes!(
+                "../../common/test-fixtures/privacy-pass/freebird-test-metadata-key-1.pk8"
+            ),
+            include_bytes!(
+                "../../common/test-fixtures/privacy-pass/freebird-test-metadata-key-2.pk8"
+            ),
+            include_bytes!(
+                "../../common/test-fixtures/privacy-pass/freebird-test-metadata-key-3.pk8"
+            ),
+        ];
+        let mut suffixes: Vec<u8> = keys
+            .iter()
+            .map(|der| {
+                let key = MetadataSecretKey::from_pkcs8(der).unwrap();
+                assert_eq!(&key.to_pkcs8().unwrap(), der);
+                key.public_key().unwrap().key_id()[31]
+            })
+            .collect();
+        suffixes.sort_unstable();
+        suffixes.dedup();
+        assert_eq!(suffixes.len(), 4);
     }
 
     /// Safe-prime generation can take minutes, so this runs only on request:

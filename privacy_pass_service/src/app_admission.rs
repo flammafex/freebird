@@ -2,6 +2,10 @@
 //! Each application has a separate cap for each UTC day. Initializing the separate
 //! SQLite file enables application admission. If the database is rolled back, run
 //! offline recovery to revoke every application's key.
+//!
+//! When the Issuer serves type `0xDA7A`, an application can ask for a scoped code by sending
+//! one `Freebird-Scope` header. A scoped code buys one token for exactly that scope, so the
+//! application decides who is eligible for each scope, such as each ballot.
 use crate::admission::AdmissionStore;
 use anyhow::{ensure, Result};
 use axum::{
@@ -13,6 +17,7 @@ use axum::{
     Json, Router,
 };
 use base64ct::{Base64UrlUnpadded, Encoding};
+use freebird_common::privacy_pass::extensions::valid_scope;
 use fs2::FileExt;
 use rand::{rngs::OsRng, RngCore};
 use rusqlite::{
@@ -69,6 +74,8 @@ pub struct AppAdmission {
     clients: Arc<AppClients>,
     admission: Arc<AdmissionStore>,
     workers: Arc<Semaphore>,
+    /// Whether scoped codes can be requested, which requires type `0xDA7A` issuance.
+    scopes: bool,
 }
 
 /// Accepts only names that match `[a-z0-9][a-z0-9-]{0,63}`.
@@ -404,15 +411,29 @@ impl AppAdmission {
             clients,
             admission,
             workers: Arc::new(Semaphore::new(ISSUE_CAPACITY)),
+            scopes: false,
         }
     }
 
+    /// Allows scoped codes. Enable this only when the Issuer serves type `0xDA7A`.
+    pub fn with_scopes(mut self, enabled: bool) -> Self {
+        self.scopes = enabled;
+        self
+    }
+
     /// Commits the charge to the quota before provisioning a code, so a provisioning failure leaves the unit spent.
-    fn issue(&self, key_hash: &[u8; 32], now: i64) -> std::result::Result<String, Refusal> {
+    fn issue(
+        &self,
+        key_hash: &[u8; 32],
+        scope: Option<&[u8]>,
+        now: i64,
+    ) -> std::result::Result<String, Refusal> {
         self.clients.reserve(key_hash, now)?;
-        self.admission
-            .provision(now)
-            .map_err(|_| Refusal::Unavailable)
+        match scope {
+            None => self.admission.provision(now),
+            Some(scope) => self.admission.provision_scoped(now, scope),
+        }
+        .map_err(|_| Refusal::Unavailable)
     }
 }
 
@@ -455,6 +476,20 @@ fn bearer_key(headers: &HeaderMap) -> Option<[u8; 32]> {
     (Base64UrlUnpadded::encode_string(&raw) == token).then_some(raw)
 }
 
+/// Reads the optional `Freebird-Scope` header. One valid scope of 1 to 128 visible ASCII
+/// characters is accepted; a repeated, empty, or invalid header is refused, so that a mistake
+/// cannot silently yield an unscoped code.
+fn requested_scope(headers: &HeaderMap) -> std::result::Result<Option<Vec<u8>>, ()> {
+    let mut values = headers.get_all("freebird-scope").iter();
+    let Some(first) = values.next() else {
+        return Ok(None);
+    };
+    if values.next().is_some() || !valid_scope(first.as_bytes()) {
+        return Err(());
+    }
+    Ok(Some(first.as_bytes().to_vec()))
+}
+
 async fn admission(State(app): State<Arc<AppAdmission>>, request: Request) -> Response {
     let (parts, body) = request.into_parts();
     // Enforce the server-to-server requirement for an empty body with a limit of zero bytes.
@@ -465,6 +500,13 @@ async fn admission(State(app): State<Arc<AppAdmission>>, request: Request) -> Re
         return unauthorized();
     };
     let key_hash: [u8; 32] = Sha256::digest(secret).into();
+    // Refuse a scope that is malformed or not served by this Issuer before the credential
+    // lookup, because that lookup also charges the quota.
+    let scope = match requested_scope(&parts.headers) {
+        Ok(Some(_)) if !app.scopes => return no_store(StatusCode::BAD_REQUEST),
+        Ok(scope) => scope,
+        Err(()) => return no_store(StatusCode::BAD_REQUEST),
+    };
     let permit = match app.workers.clone().try_acquire_owned() {
         Ok(permit) => permit,
         Err(_) => return no_store(StatusCode::TOO_MANY_REQUESTS),
@@ -473,11 +515,17 @@ async fn admission(State(app): State<Arc<AppAdmission>>, request: Request) -> Re
     let result = tokio::task::spawn_blocking(move || {
         let _permit = permit;
         let now = now_seconds().ok_or(Refusal::Unavailable)?;
-        app.issue(&key_hash, now)
+        let code = app.issue(&key_hash, scope.as_deref(), now)?;
+        Ok((code, scope))
     })
     .await;
     match result {
-        Ok(Ok(code)) => no_store(Json(serde_json::json!({ "admission": code }))),
+        Ok(Ok((code, None))) => no_store(Json(serde_json::json!({ "admission": code }))),
+        // The scope is visible ASCII, so it is valid UTF-8.
+        Ok(Ok((code, Some(scope)))) => no_store(Json(serde_json::json!({
+            "admission": code,
+            "scope": String::from_utf8_lossy(&scope),
+        }))),
         Ok(Err(Refusal::Unauthorized)) => unauthorized(),
         Ok(Err(Refusal::Capped { retry_after })) => {
             let mut response = no_store(StatusCode::TOO_MANY_REQUESTS);
@@ -656,26 +704,26 @@ mod tests {
         let key = app.clients.add("alpha", 2).unwrap().unwrap();
         let hash = digest(&key);
         let day = NOW;
-        let first = app.issue(&hash, day + 10).unwrap();
+        let first = app.issue(&hash, None, day + 10).unwrap();
         assert_eq!(first.len(), 43);
         assert!(app.admission.consume(&first, day + 10).unwrap());
-        let second = app.issue(&hash, day + 20).unwrap();
+        let second = app.issue(&hash, None, day + 20).unwrap();
         assert_ne!(first, second);
         assert!(app.admission.consume(&second, day + 20).unwrap());
         assert_eq!(
-            app.issue(&hash, day + 30),
+            app.issue(&hash, None, day + 30),
             Err(Refusal::Capped {
                 retry_after: DAY - 30
             })
         );
         assert_eq!(
-            app.issue(&hash, day + DAY - 1),
+            app.issue(&hash, None, day + DAY - 1),
             Err(Refusal::Capped { retry_after: 1 })
         );
-        let next = app.issue(&hash, day + DAY).unwrap();
+        let next = app.issue(&hash, None, day + DAY).unwrap();
         assert!(app.admission.consume(&next, day + DAY).unwrap());
         // On day 20003, pruning removes usage from day 20000 because it is more than two days old.
-        app.issue(&hash, day + 3 * DAY).unwrap();
+        app.issue(&hash, None, day + 3 * DAY).unwrap();
         let rows: Vec<i64> = {
             let db = app.clients.db().unwrap();
             let mut statement = db.prepare("SELECT day FROM usage ORDER BY day").unwrap();
@@ -791,6 +839,67 @@ mod tests {
                 .status(),
             StatusCode::UNAUTHORIZED
         );
+    }
+
+    fn scoped_post(key: &str, scopes: &[&str]) -> Request {
+        let mut request = post(Some(&bearer(key)));
+        for scope in scopes {
+            request
+                .headers_mut()
+                .append("freebird-scope", scope.parse().unwrap());
+        }
+        request
+    }
+
+    #[tokio::test]
+    async fn scoped_codes_need_the_feature_and_one_valid_scope() {
+        let _spawn_guard = crate::SPAWN_LOCK.read().await;
+        let (_dir, plain) = fixture();
+        let key = plain.clients.add("alpha", 5).unwrap().unwrap();
+        // Without type 0xDA7A issuance, a scope is refused before the quota is charged.
+        let response = admission(State(plain.clone()), scoped_post(&key, &["ballot:1"])).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+        assert_eq!(list(&plain)[0].2, 0);
+
+        let (_dir, app) = fixture();
+        let app = Arc::new(
+            AppAdmission::new(app.clients.clone(), app.admission.clone()).with_scopes(true),
+        );
+        let key = app.clients.add("alpha", 5).unwrap().unwrap();
+        let response = admission(State(app.clone()), scoped_post(&key, &["ballot:1"])).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = to_bytes(response.into_body(), 4096).await.unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(value["scope"], "ballot:1");
+        let code = value["admission"].as_str().unwrap();
+        let now = now_seconds().unwrap();
+        assert!(!app.admission.consume(code, now).unwrap());
+        assert!(!app
+            .admission
+            .consume_scoped(code, b"ballot:2", now)
+            .unwrap());
+        assert!(app
+            .admission
+            .consume_scoped(code, b"ballot:1", now)
+            .unwrap());
+        // Repeated, empty, or invalid scopes are refused without charging the quota.
+        for scopes in [&["a", "b"][..], &[""], &["has space"]] {
+            let response = admission(State(app.clone()), scoped_post(&key, scopes)).await;
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{scopes:?}");
+        }
+        // Unknown credentials with a valid scope are 401. A malformed scope is refused before
+        // credentials are looked up, since that lookup charges the quota.
+        let response = admission(
+            State(app.clone()),
+            scoped_post(&key_for(&[9; 32]), &["ballot:1"]),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(list(&app)[0].2, 1);
+        // Unscoped requests still get unscoped codes.
+        let code = body_code(admission(State(app.clone()), post(Some(&bearer(&key)))).await).await;
+        assert!(app.admission.consume(&code, now).unwrap());
     }
 
     #[tokio::test]

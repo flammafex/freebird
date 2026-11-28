@@ -58,6 +58,8 @@ pub struct Settings {
     pub app_admission: bool,
     /// The most tokens one admission can buy in a generic batch; 1 turns batching off.
     pub batch_size: u64,
+    /// Type `0xDA7A` tokens that carry their scope as public metadata (experimental).
+    pub public_metadata: bool,
     pub issuer_state: String,
     pub origin_state: String,
     pub issuer_listen: String,
@@ -88,6 +90,7 @@ impl Settings {
             pow: false,
             app_admission: false,
             batch_size: 1,
+            public_metadata: false,
             issuer_state: DEFAULT_ISSUER_STATE.to_owned(),
             origin_state: DEFAULT_ORIGIN_STATE.to_owned(),
             issuer_listen: DEFAULT_ISSUER_LISTEN.to_owned(),
@@ -138,6 +141,11 @@ app_admission = {app_admission}
 # The most tokens that one admission can buy in a single generic batch request, following
 # draft-ietf-privacypass-batched-tokens-10 (experimental). 1 turns batching off.
 batch_size = {batch_size}
+# Scoped tokens that carry their scope as public metadata (token type 0xDA7A), following
+# draft-ietf-privacypass-public-metadata-issuance-03 (experimental). The Issuer signs them
+# with a separate key, which `setup` creates, and app admission can then request a code
+# for one scope by sending a `Freebird-Scope` header.
+public_metadata = {public_metadata}
 
 # Local state and loopback listeners. Each state directory belongs to one role.
 # Relative paths are resolved against the directory that contains this file.
@@ -170,6 +178,7 @@ backup_dir = "{backup_dir}"
             pow = self.pow,
             app_admission = self.app_admission,
             batch_size = self.batch_size,
+            public_metadata = self.public_metadata,
             issuer_state = self.issuer_state,
             origin_state = self.origin_state,
             issuer_listen = self.issuer_listen,
@@ -241,6 +250,7 @@ pub struct Config {
     pub pow: bool,
     pub app_admission: bool,
     pub batch_size: usize,
+    pub public_metadata: bool,
     pub issuer_state: PathBuf,
     pub origin_state: PathBuf,
     pub issuer_listen: SocketAddr,
@@ -304,6 +314,7 @@ impl Config {
                 ("pow", Value::Flag(v)) => settings.pow = v,
                 ("app_admission", Value::Flag(v)) => settings.app_admission = v,
                 ("batch_size", Value::Number(v)) => settings.batch_size = v,
+                ("public_metadata", Value::Flag(v)) => settings.public_metadata = v,
                 ("issuer_state", Value::Text(v)) => settings.issuer_state = v,
                 ("origin_state", Value::Text(v)) => settings.origin_state = v,
                 ("issuer_listen", Value::Text(v)) => settings.issuer_listen = v,
@@ -321,7 +332,7 @@ impl Config {
                     | "app_admission" | "issuer_state" | "origin_state" | "issuer_listen"
                     | "origin_listen" | "issuer_user" | "origin_user" | "follow_issuer"
                     | "issuer_directory" | "key_notice_hours" | "issuer_ca" | "issuer_address"
-                    | "backup_dir" | "batch_size",
+                    | "backup_dir" | "batch_size" | "public_metadata",
                     _,
                 ) => return Err(wrong()),
                 _ => bail!("line {number}: unknown key `{key}`"),
@@ -432,6 +443,7 @@ impl Config {
             pow: settings.pow,
             app_admission: settings.app_admission,
             batch_size: usize::try_from(settings.batch_size)?,
+            public_metadata: settings.public_metadata,
             issuer_state,
             origin_state,
             issuer_listen,

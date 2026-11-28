@@ -13,7 +13,7 @@ The only changes to code, manifests, or tests are in `Cargo.toml`, `src/lib.rs`,
 The blinding implementation in `src/brsa.rs`, `src/mgf1.rs`, and the published vector data are byte-identical to upstream.
 The fork adapts the derived-key trait types and access to CRT parameters in `src/pbrsa.rs` to the stable RSA API.
 Source provenance and passing vectors do not establish cryptographic equivalence, side-channel safety, or fault resistance.
-The experimental type `0xDA7A` adapter in `crypto/src/public_metadata.rs` uses the fork's partially blind RSA in `src/pbrsa.rs`, including its safe-prime checks and per-metadata key derivation. No service exposes it yet. It reproduces the draft-irtf-cfrg-partially-blind-rsa-02 vectors, which do not evaluate side channels or fault resistance, so the review must also cover this module.
+The experimental type `0xDA7A` adapter in `crypto/src/public_metadata.rs` uses the fork's partially blind RSA in `src/pbrsa.rs`, including its safe-prime checks and per-metadata key derivation. The Issuer signs with it only when `public_metadata = true`, from a separate key store (`issuer-metadata-keys.sqlite`) that the type-2 store refuses to open. Rotation, retirement, recovery catalogs, and the Origin do not handle that series yet. It reproduces the draft-irtf-cfrg-partially-blind-rsa-02 vectors, which do not evaluate side channels or fault resistance, so the review must also cover this module.
 
 Maintainers must monitor the pin, review upstream changes and advisories, and replace the fork when a suitable upstream release is available.
 Changes to the fork or its resolved backend require a fresh source diff, RFC vector and integration tests, and security review before changing the pin.
