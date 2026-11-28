@@ -92,7 +92,8 @@ pub(crate) async fn cors(
             );
             headers.insert(
                 header::ACCESS_CONTROL_ALLOW_HEADERS,
-                HeaderValue::from_static("Content-Type, Freebird-Admission"),
+                // `Authorization` carries a standing token on issuance (see standing.rs).
+                HeaderValue::from_static("Content-Type, Freebird-Admission, Authorization"),
             );
             headers.insert(
                 header::ACCESS_CONTROL_MAX_AGE,

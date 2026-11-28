@@ -27,6 +27,8 @@ public_metadata = false
 max_token_lifetime_hours = 0
 # Server-to-server reverse issuance: 0 disables it; otherwise 1..=64 tokens per redemption.
 reverse_max_tokens = 0
+# Standing tokens let an app vouch for a well-behaved client: `true` requires public_metadata and reverse_max_tokens.
+standing_tokens = false
 
 # Local state and loopback listeners. Each state directory belongs to one role.
 # Relative paths are resolved against the directory that contains this file.

@@ -12,8 +12,9 @@ use freebird_privacy_pass_service::{
     key_store::{KeyState, KeyStore, MetadataKeyStore},
     origin::{self, Origin, OriginKeyState},
     pow::{self, Pow},
-    reverse::{self, Reverse},
+    reverse::{self, Reverse, ReverseDb},
     rotation,
+    standing::Standing,
 };
 use std::{
     ffi::CString,
@@ -447,6 +448,7 @@ struct IssuerRun<'a> {
     batch_size: usize,
     max_token_lifetime_hours: u64,
     reverse_max_tokens: usize,
+    standing_tokens: bool,
 }
 
 const POW_STATE: &str =
@@ -495,11 +497,6 @@ async fn serve_issuer(run: IssuerRun<'_>) -> Result<()> {
     } else {
         issuer
     };
-    let issuer = Arc::new(
-        issuer
-            .with_batch_size(run.batch_size)
-            .with_max_token_lifetime(run.max_token_lifetime_hours),
-    );
     let clients = match run.app {
         None => app_clients(dir)?,
         Some(false) => None,
@@ -510,6 +507,31 @@ async fn serve_issuer(run: IssuerRun<'_>) -> Result<()> {
             app_clients(dir)?
         }
     };
+    // The reverse state is opened from the Issuer's schedule before the Issuer is shared, and the
+    // standing checks use the same state, so the two cannot disagree about a key's window.
+    let reverse_db = if run.reverse_max_tokens > 0 {
+        Some(Arc::new(ReverseDb::open(dir, &issuer, now).map_err(
+            |_| "cannot open reverse state (invalid or already owned)",
+        )?))
+    } else {
+        None
+    };
+    let issuer = match (&reverse_db, run.standing_tokens) {
+        (Some(db), true) => issuer.with_standing(Standing::new(
+            db.clone(),
+            clients
+                .clone()
+                .ok_or("standing tokens require app admission")?,
+            store.clone(),
+            run.name,
+        )),
+        _ => issuer,
+    };
+    let issuer = Arc::new(
+        issuer
+            .with_batch_size(run.batch_size)
+            .with_max_token_lifetime(run.max_token_lifetime_hours),
+    );
     let app = clients.clone().map(|clients| {
         Arc::new(
             AppAdmission::new(clients, store.clone())
@@ -517,21 +539,19 @@ async fn serve_issuer(run: IssuerRun<'_>) -> Result<()> {
                 .with_max_token_lifetime(run.max_token_lifetime_hours),
         )
     });
-    let reverse = if run.reverse_max_tokens > 0 {
-        Some(Arc::new(
-            Reverse::open(
-                dir,
+    let reverse = match reverse_db {
+        Some(db) => Some(Arc::new(
+            Reverse::new(
                 issuer.clone(),
                 clients
                     .clone()
                     .ok_or("reverse issuance requires app admission")?,
                 run.reverse_max_tokens,
-                now,
+                db,
             )
-            .map_err(|_| "cannot open reverse state (invalid or already owned)")?,
-        ))
-    } else {
-        None
+            .map_err(|_| "invalid reverse configuration")?,
+        )),
+        None => None,
     };
     let pow_on = match run.pow {
         Some(enabled) => enabled,
@@ -1622,6 +1642,7 @@ async fn run(args: &[String]) -> Result<()> {
                 batch_size: config.batch_size,
                 max_token_lifetime_hours: config.max_token_lifetime_hours,
                 reverse_max_tokens: config.reverse_max_tokens,
+                standing_tokens: config.standing_tokens,
             })
             .await
         }
@@ -1679,6 +1700,7 @@ async fn run(args: &[String]) -> Result<()> {
                 batch_size: 1,
                 max_token_lifetime_hours: 0,
                 reverse_max_tokens: 0,
+                standing_tokens: false,
             })
             .await
         }

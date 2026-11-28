@@ -35,8 +35,9 @@ pub enum Roles {
 }
 
 /// Settings that configure the local Issuer. An Origin-only file refuses them.
-const ISSUER_ONLY: [&str; 9] = [
+const ISSUER_ONLY: [&str; 10] = [
     "reverse_max_tokens",
+    "standing_tokens",
     "browser_origin",
     "pow",
     "app_admission",
@@ -63,6 +64,8 @@ pub struct Settings {
     pub public_metadata: bool,
     pub max_token_lifetime_hours: u64,
     pub reverse_max_tokens: u64,
+    /// Standing tokens let an app vouch for a client; they need reverse issuance (experimental).
+    pub standing_tokens: bool,
     pub issuer_state: String,
     pub origin_state: String,
     pub issuer_listen: String,
@@ -96,6 +99,7 @@ impl Settings {
             public_metadata: false,
             max_token_lifetime_hours: 0,
             reverse_max_tokens: 0,
+            standing_tokens: false,
             issuer_state: DEFAULT_ISSUER_STATE.to_owned(),
             origin_state: DEFAULT_ORIGIN_STATE.to_owned(),
             issuer_listen: DEFAULT_ISSUER_LISTEN.to_owned(),
@@ -155,6 +159,8 @@ public_metadata = {public_metadata}
 max_token_lifetime_hours = {max_token_lifetime_hours}
 # Server-to-server reverse issuance: 0 disables it; otherwise 1..=64 tokens per redemption.
 reverse_max_tokens = {reverse_max_tokens}
+# Standing tokens let an app vouch for a well-behaved client: `true` requires public_metadata and reverse_max_tokens.
+standing_tokens = {standing_tokens}
 
 # Local state and loopback listeners. Each state directory belongs to one role.
 # Relative paths are resolved against the directory that contains this file.
@@ -190,6 +196,7 @@ backup_dir = "{backup_dir}"
             public_metadata = self.public_metadata,
             max_token_lifetime_hours = self.max_token_lifetime_hours,
             reverse_max_tokens = self.reverse_max_tokens,
+            standing_tokens = self.standing_tokens,
             issuer_state = self.issuer_state,
             origin_state = self.origin_state,
             issuer_listen = self.issuer_listen,
@@ -270,6 +277,7 @@ pub struct Config {
     pub public_metadata: bool,
     pub max_token_lifetime_hours: u64,
     pub reverse_max_tokens: usize,
+    pub standing_tokens: bool,
     pub issuer_state: PathBuf,
     pub origin_state: PathBuf,
     pub issuer_listen: SocketAddr,
@@ -338,6 +346,7 @@ impl Config {
                     settings.max_token_lifetime_hours = v
                 }
                 ("reverse_max_tokens", Value::Number(v)) => settings.reverse_max_tokens = v,
+                ("standing_tokens", Value::Flag(v)) => settings.standing_tokens = v,
                 ("issuer_state", Value::Text(v)) => settings.issuer_state = v,
                 ("origin_state", Value::Text(v)) => settings.origin_state = v,
                 ("issuer_listen", Value::Text(v)) => settings.issuer_listen = v,
@@ -372,7 +381,8 @@ impl Config {
                     | "batch_size"
                     | "public_metadata"
                     | "max_token_lifetime_hours"
-                    | "reverse_max_tokens",
+                    | "reverse_max_tokens"
+                    | "standing_tokens",
                     _,
                 ) => return Err(wrong()),
                 _ => bail!("line {number}: unknown key `{key}`"),
@@ -396,6 +406,14 @@ impl Config {
         ensure!(
             settings.reverse_max_tokens == 0 || settings.app_admission,
             "`reverse_max_tokens` requires `app_admission = true`"
+        );
+        ensure!(
+            !settings.standing_tokens || settings.public_metadata,
+            "`standing_tokens` requires `public_metadata = true`"
+        );
+        ensure!(
+            !settings.standing_tokens || settings.reverse_max_tokens > 0,
+            "`standing_tokens` requires `reverse_max_tokens` above 0"
         );
         ensure!(settings.max_token_lifetime_hours == 0 || (2..=2160).contains(&settings.max_token_lifetime_hours),
             "`max_token_lifetime_hours` must be 0 (off) or between 2 and 2160; 1 hour cannot guarantee an aligned expiry at least an hour away");
@@ -500,6 +518,7 @@ impl Config {
             public_metadata: settings.public_metadata,
             max_token_lifetime_hours: settings.max_token_lifetime_hours,
             reverse_max_tokens: usize::try_from(settings.reverse_max_tokens)?,
+            standing_tokens: settings.standing_tokens,
             issuer_state,
             origin_state,
             issuer_listen,
@@ -706,6 +725,7 @@ const APP_ZONE: &str = "limit_req_zone $binary_remote_addr zone=freebird_app:10m
 const POW_LOCATION: &str = "    location ^~ /freebird/pow/ {\n";
 const APP_LOCATION: &str = "    # Application servers request admission with an empty `POST`. The endpoint does not allow CORS.\n    location = /freebird/app/admission {\n";
 const REVERSE_LOCATION: &str = "    location = /freebird/app/reverse {\n";
+const STANDING_LOCATION: &str = "    # A browser or app fetches the standing-token challenge for one application.\n    location ^~ /freebird/standing/ {\n";
 const BLOCK_END: &str = "\n    }\n";
 
 // Placeholders hold each value until every template literal is replaced, so that a configured
@@ -728,7 +748,7 @@ pub fn render_nginx(config: &Config, source: &str) -> Result<String> {
     let issuer = PublicName::parse(&config.issuer_name)?;
     let origin = PublicName::parse(&config.origin_name)?;
     let mut text = TEMPLATE.to_owned();
-    let mut issuer_upstreams = 6;
+    let mut issuer_upstreams = 7;
     let origin_only = config.roles == Roles::Origin;
     if origin_only {
         // An Origin-only host serves no Issuer, so it drops both Issuer server blocks and the
@@ -762,6 +782,10 @@ pub fn render_nginx(config: &Config, source: &str) -> Result<String> {
     }
     if !origin_only && config.reverse_max_tokens == 0 {
         text = remove_block(&text, REVERSE_LOCATION, BLOCK_END)?;
+        issuer_upstreams -= 1;
+    }
+    if !origin_only && !config.standing_tokens {
+        text = remove_block(&text, STANDING_LOCATION, BLOCK_END)?;
         issuer_upstreams -= 1;
     }
     // A generic batch of `batch_size` requests needs a larger issuance body than one request.
@@ -1098,6 +1122,8 @@ mod tests {
         settings.pow = true;
         settings.app_admission = true;
         settings.reverse_max_tokens = 1;
+        settings.public_metadata = true;
+        settings.standing_tokens = true;
         let config = Config::from_settings(&settings, Path::new("/")).unwrap();
         let rendered = render_nginx(&config, "/etc/freebird/freebird.conf").unwrap();
         assert_eq!(
@@ -1190,7 +1216,7 @@ mod tests {
         // Settings for the local Issuer are refused on an Origin-only host.
         for key in ISSUER_ONLY {
             let value = match key {
-                "pow" | "app_admission" => "false",
+                "pow" | "app_admission" | "standing_tokens" => "false",
                 "batch_size" | "reverse_max_tokens" => "1",
                 "issuer_listen" => "\"127.0.0.1:9000\"",
                 "browser_origin" => "\"\"",
@@ -1254,5 +1280,64 @@ mod tests {
         let text = render_nginx(&config, "freebird.conf").unwrap();
         assert!(text.contains("connect-src 'self' https://origin.example.org;"));
         assert!(text.contains("proxy_set_header Host issuer.example.org;\n    proxy_set_header Content-Type $http_content_type;\n    proxy_set_header Authorization $http_authorization;\n    proxy_set_header Freebird-Admission $http_freebird_admission;\n    proxy_set_header Connection close;"));
+    }
+}
+
+#[cfg(test)]
+mod standing_config_tests {
+    use super::*;
+
+    #[test]
+    fn standing_tokens_need_metadata_and_reverse_and_stay_issuer_only() {
+        let mut settings = Settings::new("issuer.test", "origin.test");
+        settings.standing_tokens = true;
+        let error = Config::from_settings(&settings, Path::new("."))
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(
+            error.contains("requires `public_metadata = true`"),
+            "{error}"
+        );
+        settings.public_metadata = true;
+        let error = Config::from_settings(&settings, Path::new("."))
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(error.contains("`reverse_max_tokens` above 0"), "{error}");
+        settings.reverse_max_tokens = 1;
+        settings.app_admission = true;
+        assert!(
+            Config::from_settings(&settings, Path::new("."))
+                .unwrap()
+                .standing_tokens
+        );
+        let origin = "roles = \"origin\"\nissuer_name = \"issuer.test\"\norigin_name = \"origin.test\"\nstanding_tokens = true\n";
+        let error = Config::parse(origin, Path::new("."))
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(error.contains("`standing_tokens`"), "{error}");
+    }
+
+    #[test]
+    fn standing_location_is_rendered_only_when_enabled() {
+        let mut settings = Settings::new("issuer.test", "origin.test");
+        settings.public_metadata = true;
+        settings.app_admission = true;
+        settings.reverse_max_tokens = 1;
+        let off = Config::from_settings(&settings, Path::new(".")).unwrap();
+        let text = render_nginx(&off, "freebird.conf").unwrap();
+        assert!(!text.contains("/freebird/standing/"));
+        assert!(!text.contains("standing-token challenge"));
+        assert!(text.contains("/freebird/app/reverse"));
+        assert_eq!(text.matches("127.0.0.1:8081").count(), 5);
+
+        settings.standing_tokens = true;
+        let on = Config::from_settings(&settings, Path::new(".")).unwrap();
+        let text = render_nginx(&on, "freebird.conf").unwrap();
+        assert!(text.contains("location ^~ /freebird/standing/ {"));
+        assert!(text.contains("# A browser or app fetches the standing-token challenge"));
+        assert_eq!(text.matches("127.0.0.1:8081").count(), 6);
     }
 }

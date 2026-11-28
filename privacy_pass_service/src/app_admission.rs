@@ -410,21 +410,30 @@ impl AppClients {
         }
     }
 
-    pub(crate) fn authorize(&self, key_hash: &[u8; 32]) -> std::result::Result<(), Refusal> {
+    /// Returns the name of the active application that holds `key_hash`.
+    pub(crate) fn authorize(&self, key_hash: &[u8; 32]) -> std::result::Result<String, Refusal> {
         let db = self.db().map_err(|_| Refusal::Unavailable)?;
         require_plain_schema(&db).map_err(|_| Refusal::Unavailable)?;
-        let valid: bool = db
+        let name: Option<String> = db
             .query_row(
-                "SELECT EXISTS(SELECT 1 FROM clients WHERE key_hash=?1 AND revoked=0)",
+                "SELECT name FROM clients WHERE key_hash=?1 AND revoked=0",
                 [key_hash.as_slice()],
                 |row| row.get(0),
             )
+            .optional()
             .map_err(|_| Refusal::Unavailable)?;
-        if valid {
-            Ok(())
-        } else {
-            Err(Refusal::Unauthorized)
-        }
+        name.ok_or(Refusal::Unauthorized)
+    }
+
+    /// Reports whether `name` is a registered, non-revoked application.
+    pub(crate) fn is_active(&self, name: &str) -> Result<bool> {
+        let db = self.db()?;
+        require_plain_schema(&db)?;
+        Ok(db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM clients WHERE name=?1 AND revoked=0)",
+            [name],
+            |row| row.get(0),
+        )?)
     }
 }
 

@@ -13,6 +13,7 @@ use anyhow::{ensure, Context, Result};
 use base64ct::{Base64UrlUnpadded, Encoding};
 use freebird_common::privacy_pass::extensions::valid_scope;
 use fs2::FileExt;
+use hmac::{Hmac, Mac};
 use rand::{rngs::OsRng, RngCore};
 use rusqlite::{params, Connection, TransactionBehavior};
 use sha2::{Digest, Sha256};
@@ -281,6 +282,18 @@ impl AdmissionStore {
         #[cfg(test)]
         tests::consume_checkpoint("after-commit");
         Ok(deleted == 1)
+    }
+
+    /// The redemption context for standing tokens of `scope`. It is keyed by the generation
+    /// secret, so recovery's generation rotation invalidates every standing token.
+    pub fn standing_context(&self, scope: &[u8]) -> Result<[u8; 32]> {
+        ensure!(valid_scope(scope), "invalid scope");
+        let state = self.state()?;
+        let mut mac = Hmac::<Sha256>::new_from_slice(&state.generation)?;
+        mac.update(b"freebird-standing-v1");
+        mac.update(&[u8::try_from(scope.len())?]);
+        mac.update(scope);
+        Ok(mac.finalize().into_bytes().into())
     }
 
     /// Rotates the generation to invalidate invitations from a restored database.

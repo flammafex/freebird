@@ -4,6 +4,7 @@ use crate::{
     app_admission::{bearer_key, AppClients, Refusal},
     issuer::Issuer,
     key_store::KeyRecord,
+    standing::{scope_for, StandingSpend, STANDING_PREFIX},
 };
 use anyhow::{ensure, Context, Result};
 use axum::{
@@ -17,6 +18,7 @@ use axum::{
 use base64ct::{Base64Url, Base64UrlUnpadded, Encoding};
 use freebird_common::privacy_pass::{
     batch::{self, GenericRequestEntry},
+    extensions::Extensions,
     parse_presented_token,
     public_metadata::ExtendedTokenRequest,
     PresentedToken, TokenRequest,
@@ -34,7 +36,14 @@ use std::{
 };
 
 const DB: &str = "reverse.sqlite";
-const SCHEMA: &str = "CREATE TABLE reverse_issued (token_id BLOB PRIMARY KEY CHECK(length(token_id)=32), request_hash BLOB NOT NULL CHECK(length(request_hash)=32), key_id BLOB NOT NULL CHECK(length(key_id)=32), prune_at INTEGER, response BLOB NOT NULL)";
+const REVERSE_TABLE: &str = "CREATE TABLE reverse_issued (token_id BLOB PRIMARY KEY CHECK(length(token_id)=32), request_hash BLOB NOT NULL CHECK(length(request_hash)=32), key_id BLOB NOT NULL CHECK(length(key_id)=32), prune_at INTEGER, response BLOB NOT NULL)";
+// Standing spends are keyed by the metadata key, so filling `prune_at` after a successor
+// appears needs the key ID, just as for reverse rows.
+const STANDING_TABLE: &str = "CREATE TABLE standing_spent (token_id BLOB PRIMARY KEY CHECK(length(token_id)=32), key_id BLOB NOT NULL CHECK(length(key_id)=32), prune_at INTEGER)";
+/// A reverse row outlives its key's successor by this long (the Origin's acceptance grace).
+const REVERSE_GRACE: u64 = 600;
+/// A standing token is accepted for a superseded key for this long after its successor starts.
+pub(crate) const STANDING_WINDOW: u64 = 24 * 3600;
 const LIMIT: usize = 32 * 1024;
 type Verified = ([u8; 32], [u8; 32], Option<u64>);
 
@@ -103,17 +112,22 @@ fn validate(db: &Connection) -> Result<()> {
         [],
         |row| row.get(0),
     )?;
-    let sql: String = db.query_row(
-        "SELECT sql FROM sqlite_schema WHERE name='reverse_issued' AND type='table'",
-        [],
-        |row| row.get(0),
-    )?;
-    ensure!(
-        objects == 0 && tables == 1 && sql == SCHEMA,
-        "invalid reverse schema"
-    );
+    ensure!(objects == 0 && tables == 2, "invalid reverse schema");
+    for (name, schema) in [
+        ("reverse_issued", REVERSE_TABLE),
+        ("standing_spent", STANDING_TABLE),
+    ] {
+        let sql: String = db.query_row(
+            "SELECT sql FROM sqlite_schema WHERE name=?1 AND type='table'",
+            [name],
+            |row| row.get(0),
+        )?;
+        ensure!(sql == schema, "invalid reverse schema");
+    }
     let bad: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM reverse_issued WHERE typeof(token_id)<>'blob' OR length(token_id)<>32 OR typeof(request_hash)<>'blob' OR length(request_hash)<>32 OR typeof(key_id)<>'blob' OR length(key_id)<>32 OR (prune_at IS NOT NULL AND (typeof(prune_at)<>'integer' OR prune_at<0)) OR typeof(response)<>'blob' OR length(response)=0)", [], |row| row.get(0))?;
     ensure!(!bad, "invalid reverse row");
+    let bad: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM standing_spent WHERE typeof(token_id)<>'blob' OR length(token_id)<>32 OR typeof(key_id)<>'blob' OR length(key_id)<>32 OR (prune_at IS NOT NULL AND (typeof(prune_at)<>'integer' OR prune_at<0)))", [], |row| row.get(0))?;
+    ensure!(!bad, "invalid standing row");
     Ok(())
 }
 
@@ -134,7 +148,8 @@ pub fn initialize(dir: &Path) -> Result<()> {
     let mut db = Connection::open(&path)?;
     configure(&db, true)?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    tx.execute_batch(SCHEMA)?;
+    tx.execute_batch(REVERSE_TABLE)?;
+    tx.execute_batch(STANDING_TABLE)?;
     tx.commit()?;
     db.close().map_err(|(_, error)| error)?;
     File::open(dir)?.sync_all()?;
@@ -146,13 +161,22 @@ struct Store {
     last_fill: u64,
 }
 
+/// The reverse and standing spend state. Its lock is held while the Issuer serves, and every
+/// write runs in one immediate transaction on the single connection.
+pub struct ReverseDb {
+    store: Arc<Mutex<Store>>,
+    /// The Issuer's key records, taken at startup. The schedule cannot change while serving.
+    pub(crate) keys: Vec<(u16, KeyRecord)>,
+    _lock: File,
+}
+
 pub struct Reverse {
     issuer: Arc<Issuer>,
     clients: Arc<AppClients>,
     keys: Vec<(u16, KeyRecord)>,
     max_tokens: usize,
-    store: Mutex<Store>,
-    _lock: File,
+    store: Arc<Mutex<Store>>,
+    _db: Arc<ReverseDb>,
 }
 
 #[derive(Deserialize)]
@@ -184,7 +208,22 @@ fn decode(value: &str) -> Option<Vec<u8>> {
     }
 }
 
-fn credential(token: &PresentedToken, bytes: &[u8], max: usize) -> Option<CredentialRequest> {
+/// Reads the CredentialRequest that matches the redeemed token. `standing` is the caller's own
+/// standing scope, which an app may request for any redeemed token; it is the only request
+/// that may differ from the token's extensions.
+fn credential(
+    token: &PresentedToken,
+    bytes: &[u8],
+    max: usize,
+    standing: Option<&[u8]>,
+) -> Option<CredentialRequest> {
+    if let Some(scope) = standing {
+        if let Ok(request) = ExtendedTokenRequest::from_bytes(bytes) {
+            if request.extensions == Extensions::scope(scope).ok()? {
+                return Some(CredentialRequest::Metadata(Box::new(request)));
+            }
+        }
+    }
     match token {
         PresentedToken::Blind(_) => {
             if let Ok(request) = TokenRequest::from_bytes(bytes) {
@@ -211,18 +250,52 @@ fn credential(token: &PresentedToken, bytes: &[u8], max: usize) -> Option<Creden
     }
 }
 
+/// Fills in `prune_at` for rows of keys that now have a successor. A row of a current key has
+/// no expiry yet, so it is kept until its key is superseded.
 fn fill_windows(db: &Connection, keys: &[(u16, KeyRecord)]) -> Result<()> {
     for (_, key) in keys {
         if let Some(end) = key.issuance_end {
             db.execute(
                 "UPDATE reverse_issued SET prune_at=?1 WHERE key_id=?2 AND prune_at IS NULL",
                 params![
-                    i64::try_from(end.checked_add(600).context("reverse window overflow")?)?,
+                    i64::try_from(
+                        end.checked_add(REVERSE_GRACE)
+                            .context("reverse window overflow")?
+                    )?,
+                    key.key_id.as_slice()
+                ],
+            )?;
+            db.execute(
+                "UPDATE standing_spent SET prune_at=?1 WHERE key_id=?2 AND prune_at IS NULL",
+                params![
+                    i64::try_from(
+                        end.checked_add(STANDING_WINDOW)
+                            .context("standing window overflow")?
+                    )?,
                     key.key_id.as_slice()
                 ],
             )?;
         }
     }
+    Ok(())
+}
+
+/// Validates the state, refreshes windows when `fill` is set, and prunes at most 256 expired
+/// rows of each table. A pruned row's window has already closed, so it can never be needed.
+fn maintain(db: &Connection, keys: &[(u16, KeyRecord)], now: u64, fill: bool) -> Result<()> {
+    validate(db)?;
+    if fill {
+        fill_windows(db, keys)?;
+    }
+    let now = i64::try_from(now)?;
+    db.execute(
+        "DELETE FROM reverse_issued WHERE token_id IN (SELECT token_id FROM reverse_issued WHERE prune_at<=?1 ORDER BY prune_at,token_id LIMIT 256)",
+        [now],
+    )?;
+    db.execute(
+        "DELETE FROM standing_spent WHERE token_id IN (SELECT token_id FROM standing_spent WHERE prune_at<=?1 ORDER BY prune_at,token_id LIMIT 256)",
+        [now],
+    )?;
     Ok(())
 }
 
@@ -235,15 +308,10 @@ fn refusal(error: Refusal) -> StatusCode {
     }
 }
 
-impl Reverse {
-    pub fn open(
-        dir: &Path,
-        issuer: Arc<Issuer>,
-        clients: Arc<AppClients>,
-        max_tokens: usize,
-        now: u64,
-    ) -> Result<Self> {
-        ensure!((1..=64).contains(&max_tokens), "invalid reverse_max_tokens");
+impl ReverseDb {
+    /// Locks and validates the state, then fills in windows from the Issuer's key records.
+    /// Run this at startup, before the Issuer is shared.
+    pub fn open(dir: &Path, issuer: &Issuer, now: u64) -> Result<Self> {
         let lock = lock(dir)?;
         let path = dir.join(DB);
         regular(&path)?;
@@ -257,12 +325,55 @@ impl Reverse {
         fill_windows(&tx, &keys)?;
         tx.commit()?;
         Ok(Self {
+            store: Arc::new(Mutex::new(Store { db, last_fill: now })),
+            keys,
+            _lock: lock,
+        })
+    }
+
+    /// Records a standing spend in a committed transaction before the token is signed, so a lost
+    /// response still uses it. Returns `false` if the token was already spent.
+    pub(crate) fn spend_standing(&self, spend: &StandingSpend, now: u64) -> Result<bool> {
+        let mut store = self
+            .store
+            .lock()
+            .map_err(|_| anyhow::anyhow!("reverse state mutex poisoned"))?;
+        let fill = now.saturating_sub(store.last_fill) >= 60;
+        let tx = store
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        maintain(&tx, &self.keys, now, fill)?;
+        let inserted = tx.execute(
+            "INSERT OR IGNORE INTO standing_spent VALUES(?1,?2,?3)",
+            params![
+                spend.token_id.as_slice(),
+                spend.key_id.as_slice(),
+                spend.prune_at
+            ],
+        )?;
+        tx.commit()?;
+        if fill {
+            store.last_fill = now;
+        }
+        Ok(inserted == 1)
+    }
+}
+
+impl Reverse {
+    pub fn new(
+        issuer: Arc<Issuer>,
+        clients: Arc<AppClients>,
+        max_tokens: usize,
+        db: Arc<ReverseDb>,
+    ) -> Result<Self> {
+        ensure!((1..=64).contains(&max_tokens), "invalid reverse_max_tokens");
+        Ok(Self {
             issuer,
             clients,
-            keys,
+            keys: db.keys.clone(),
             max_tokens,
-            store: Mutex::new(Store { db, last_fill: now }),
-            _lock: lock,
+            store: db.store.clone(),
+            _db: db,
         })
     }
 
@@ -271,6 +382,15 @@ impl Reverse {
         token: &PresentedToken,
         now: u64,
     ) -> std::result::Result<Verified, StatusCode> {
+        // A standing token is not redeemed at the Origin, so it never gates reverse issuance.
+        if let PresentedToken::Metadata(_, extensions) = token {
+            if extensions
+                .freebird_scope()
+                .is_some_and(|scope| scope.starts_with(STANDING_PREFIX))
+            {
+                return Err(StatusCode::FORBIDDEN);
+            }
+        }
         let (kind, id, bytes, expiry) = match token {
             PresentedToken::Blind(token) => {
                 (2, token.token_key_id, token.to_bytes().to_vec(), None)
@@ -349,12 +469,17 @@ impl Reverse {
         body: Body,
         now: u64,
     ) -> std::result::Result<Vec<u8>, StatusCode> {
-        self.clients.authorize(app_key).map_err(refusal)?;
+        let name = self.clients.authorize(app_key).map_err(refusal)?;
         let token =
             parse_presented_token(&body.authorization).map_err(|_| StatusCode::FORBIDDEN)?;
         let (id, key_id, prune_at) = self.verify(&token, now)?;
         let bytes = decode(&body.request).ok_or(StatusCode::BAD_REQUEST)?;
-        let request = credential(&token, &bytes, self.max_tokens).ok_or(StatusCode::BAD_REQUEST)?;
+        let standing = self
+            .issuer
+            .standing_enabled()
+            .then(|| scope_for(&name).into_bytes());
+        let request = credential(&token, &bytes, self.max_tokens, standing.as_deref())
+            .ok_or(StatusCode::BAD_REQUEST)?;
         let hash: [u8; 32] = Sha256::digest(&bytes).into();
         let mut store = self
             .store
@@ -365,15 +490,7 @@ impl Reverse {
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-        let database = || -> Result<()> {
-            validate(&tx)?;
-            if fill {
-                fill_windows(&tx, &self.keys)?;
-            }
-            tx.execute("DELETE FROM reverse_issued WHERE token_id IN (SELECT token_id FROM reverse_issued WHERE prune_at<=?1 ORDER BY prune_at,token_id LIMIT 256)", [i64::try_from(now)?])?;
-            Ok(())
-        };
-        database().map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+        maintain(&tx, &self.keys, now, fill).map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
         let existing: Option<(Vec<u8>, Vec<u8>)> = tx
             .query_row(
                 "SELECT request_hash,response FROM reverse_issued WHERE token_id=?1",
@@ -565,8 +682,15 @@ mod tests {
             .unwrap(),
         );
         initialize(dir.path()).unwrap();
-        let reverse =
-            Arc::new(Reverse::open(dir.path(), issuer.clone(), clients.clone(), max, NOW).unwrap());
+        let reverse = Arc::new(
+            Reverse::new(
+                issuer.clone(),
+                clients.clone(),
+                max,
+                Arc::new(ReverseDb::open(dir.path(), &issuer, NOW).unwrap()),
+            )
+            .unwrap(),
+        );
         Fixture {
             dir,
             issuer,
@@ -837,8 +961,15 @@ mod tests {
             )
             .unwrap(),
         );
-        let reverse =
-            Arc::new(Reverse::open(f.dir.path(), issuer, f.clients.clone(), 3, at).unwrap());
+        let reverse = Arc::new(
+            Reverse::new(
+                issuer.clone(),
+                f.clients.clone(),
+                3,
+                Arc::new(ReverseDb::open(f.dir.path(), &issuer, at).unwrap()),
+            )
+            .unwrap(),
+        );
         assert_eq!(
             reverse
                 .store
@@ -924,8 +1055,15 @@ mod tests {
             .unwrap()
             .with_max_token_lifetime(2),
         );
-        let reverse =
-            Arc::new(Reverse::open(f.dir.path(), issuer, f.clients.clone(), 3, NOW).unwrap());
+        let reverse = Arc::new(
+            Reverse::new(
+                issuer.clone(),
+                f.clients.clone(),
+                3,
+                Arc::new(ReverseDb::open(f.dir.path(), &issuer, NOW).unwrap()),
+            )
+            .unwrap(),
+        );
         let extensions = Extensions::scope_with_expiry(b"ballot:1", 3600).unwrap();
         let mut token = MetadataToken {
             nonce: [1; 32],
@@ -1021,7 +1159,7 @@ mod tests {
         let _guard = crate::SPAWN_LOCK.read().await;
         let f = fixture(10, 3);
         assert!(initialize(f.dir.path()).is_err());
-        assert!(Reverse::open(f.dir.path(), f.issuer.clone(), f.clients.clone(), 3, NOW).is_err());
+        assert!(ReverseDb::open(f.dir.path(), &f.issuer, NOW).is_err());
         {
             let store = f.reverse.store.lock().unwrap();
             for i in 0u32..300 {

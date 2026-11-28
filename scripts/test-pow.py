@@ -120,7 +120,7 @@ def main():
                             require(headers.get("access-control-allow-origin") == allowed, "preflight origin")
                             require(headers.get("access-control-allow-methods") == "GET, POST", "preflight methods")
                             require(headers.get("access-control-allow-headers") ==
-                                    "Content-Type, Freebird-Admission", "preflight headers")
+                                    "Content-Type, Freebird-Admission, Authorization", "preflight headers")
                             require(headers.get("access-control-max-age") == "600", "preflight max-age")
                         else:
                             require("access-control-allow-origin" not in headers, "other origin allowed")

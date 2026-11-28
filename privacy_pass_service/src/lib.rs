@@ -21,3 +21,4 @@ pub mod origin;
 pub mod pow;
 pub mod reverse;
 pub mod rotation;
+pub mod standing;

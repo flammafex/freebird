@@ -735,7 +735,7 @@ mod tests {
                             );
                             assert_eq!(
                                 response.headers()[header::ACCESS_CONTROL_ALLOW_HEADERS],
-                                "Content-Type, Freebird-Admission"
+                                "Content-Type, Freebird-Admission, Authorization"
                             );
                             assert_eq!(response.headers()[header::ACCESS_CONTROL_MAX_AGE], "600");
                         }

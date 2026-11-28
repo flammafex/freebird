@@ -1,6 +1,7 @@
 //! The experimental RFC 9578 issuer signs with the key whose activation hour is the latest that
 //! does not exceed the highest observed hour. The keys loaded at startup stay in memory until restart.
 use crate::admission::AdmissionStore;
+use crate::app_admission::valid_name;
 use crate::app_admission::AppAdmission;
 use crate::browser::{self, BrowserOrigin};
 use crate::key_history::{self, Entry};
@@ -9,11 +10,12 @@ use crate::key_store::{
 };
 use crate::pow::Pow;
 use crate::reverse::CredentialRequest;
+use crate::standing::{scope_for, Standing, StandingSpend, STANDING_PREFIX};
 use anyhow::{bail, ensure, Context, Result};
 use axum::{
     body::{to_bytes, Body},
-    extract::{Request, State},
-    http::{header, request::Parts, StatusCode},
+    extract::{Path as RoutePath, Request, State},
+    http::{header, request::Parts, HeaderValue, StatusCode},
     middleware,
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -22,6 +24,9 @@ use axum::{
 use base64ct::{Base64Url, Base64UrlUnpadded, Encoding};
 use freebird_common::privacy_pass::{
     batch::{self, GenericRequestEntry},
+    build_challenge_header_with_extensions,
+    extensions::Extensions,
+    parse_presented_token,
     public_metadata::{ExtendedTokenRequest, METADATA_TOKEN_TYPE},
     TokenRequest, TokenResponse, TOKEN_REQUEST_LEN,
 };
@@ -60,9 +65,21 @@ pub struct Issuer {
     /// The most tokens one admission can buy in a generic batch; 1 turns batching off.
     batch_size: usize,
     max_token_lifetime: u64,
+    /// Standing tokens, when enabled. They are checked before the request's admission code.
+    standing: Option<Arc<Standing>>,
 }
 
 impl Issuer {
+    pub(crate) fn standing_enabled(&self) -> bool {
+        self.standing.is_some()
+    }
+
+    /// Enables standing tokens as an alternative to admission codes.
+    pub fn with_standing(mut self, standing: Standing) -> Self {
+        self.standing = Some(Arc::new(standing));
+        self
+    }
+
     pub(crate) fn reverse_keys(&self, now: u64) -> Result<Vec<(u16, KeyRecord)>> {
         let mut keys: Vec<_> = self
             ._key_store
@@ -120,6 +137,9 @@ impl Issuer {
                     self.max_token_lifetime,
                     extended.extensions.freebird_metadata(),
                 ) {
+                    // A standing token never expires, so the lifetime cap does not apply to it.
+                    // `reverse` has already matched it to the caller's own standing scope.
+                    (_, Some((scope, None))) if scope.starts_with(STANDING_PREFIX) => {}
                     (0, Some((_, None))) => {}
                     (max, Some((_, Some(expires))))
                         if max > 0
@@ -224,6 +244,7 @@ impl Issuer {
             history,
             batch_size: 1,
             max_token_lifetime: 0,
+            standing: None,
         })
     }
 
@@ -411,16 +432,64 @@ impl Issuer {
 
     /// Dispatches on the media type: a single RFC 9578 request, or a generic batch when enabled.
     pub async fn issue_at(&self, parts: &Parts, bytes: &[u8], now: u64) -> Response {
+        // A standing token takes the place of an admission code only when no code is sent,
+        // so every request that carries `Freebird-Admission` follows the code path below.
+        if let Some(standing) = &self.standing {
+            if parts.headers.get("freebird-admission").is_none() {
+                if let Some(authorization) = sole_authorization(parts) {
+                    return self
+                        .issue_standing_at(standing.clone(), authorization, parts, bytes, now)
+                        .await;
+                }
+            }
+        }
         if only_media(parts, REQUEST_MEDIA) {
             if self.metadata_store.is_some()
                 && bytes.starts_with(&METADATA_TOKEN_TYPE.to_be_bytes())
             {
                 self.issue_metadata_at(parts, bytes, now).await
             } else {
-                self.issue_one_at(parts, bytes, now).await
+                self.issue_one_at(parts, bytes, now, None).await
             }
         } else if self.batch_size > 1 && only_media(parts, batch::REQUEST_MEDIA_TYPE) {
-            self.issue_batch_at(parts, bytes, now).await
+            self.issue_batch_at(parts, bytes, now, None).await
+        } else {
+            StatusCode::UNSUPPORTED_MEDIA_TYPE.into_response()
+        }
+    }
+
+    /// Issues for a standing token. It buys what an admission code buys: one type-2 request, or
+    /// a generic batch. Scoped requests are refused, because standing tokens carry no expiry and
+    /// their scope is not a code's scope.
+    async fn issue_standing_at(
+        &self,
+        standing: Arc<Standing>,
+        authorization: &HeaderValue,
+        parts: &Parts,
+        bytes: &[u8],
+        now: u64,
+    ) -> Response {
+        let Some(presented) = authorization
+            .to_str()
+            .ok()
+            .and_then(|value| parse_presented_token(value).ok())
+        else {
+            return StatusCode::FORBIDDEN.into_response();
+        };
+        let checked =
+            tokio::task::spawn_blocking(move || standing.authorize(&presented, now)).await;
+        let spend = match checked {
+            Ok(Ok(spend)) => spend,
+            Ok(Err(status)) => return status.into_response(),
+            Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+        };
+        if only_media(parts, REQUEST_MEDIA) {
+            if bytes.starts_with(&METADATA_TOKEN_TYPE.to_be_bytes()) {
+                return StatusCode::FORBIDDEN.into_response();
+            }
+            self.issue_one_at(parts, bytes, now, Some(spend)).await
+        } else if self.batch_size > 1 && only_media(parts, batch::REQUEST_MEDIA_TYPE) {
+            self.issue_batch_at(parts, bytes, now, Some(spend)).await
         } else {
             StatusCode::UNSUPPORTED_MEDIA_TYPE.into_response()
         }
@@ -476,7 +545,13 @@ impl Issuer {
     }
 
     /// Uses `now` to select a single signing key and checks that the request targets it before consuming admission.
-    async fn issue_one_at(&self, parts: &Parts, bytes: &[u8], now: u64) -> Response {
+    async fn issue_one_at(
+        &self,
+        parts: &Parts,
+        bytes: &[u8],
+        now: u64,
+        standing: Option<StandingSpend>,
+    ) -> Response {
         let token_request = match TokenRequest::from_bytes(bytes) {
             Ok(request) => request,
             Err(_) => return StatusCode::UNPROCESSABLE_ENTITY.into_response(),
@@ -488,7 +563,7 @@ impl Issuer {
             return StatusCode::UNPROCESSABLE_ENTITY.into_response();
         }
         match self
-            .sign(parts, index, vec![Some(token_request)], now)
+            .sign(parts, index, vec![Some(token_request)], now, standing)
             .await
         {
             Ok(mut signatures) => match signatures.pop().flatten() {
@@ -510,7 +585,13 @@ impl Issuer {
     /// other than the selected one, are refused and come back absent, as the draft allows.
     /// A batch larger than `batch_size`, or one with no entry to issue, is refused before the
     /// admission code is consumed.
-    async fn issue_batch_at(&self, parts: &Parts, bytes: &[u8], now: u64) -> Response {
+    async fn issue_batch_at(
+        &self,
+        parts: &Parts,
+        bytes: &[u8],
+        now: u64,
+        standing: Option<StandingSpend>,
+    ) -> Response {
         let entries = match batch::parse_generic_batch_request(bytes) {
             Ok(entries) if entries.len() <= self.batch_size => entries,
             _ => return StatusCode::UNPROCESSABLE_ENTITY.into_response(),
@@ -533,7 +614,7 @@ impl Issuer {
         if requests.iter().all(Option::is_none) {
             return StatusCode::UNPROCESSABLE_ENTITY.into_response();
         }
-        match self.sign(parts, index, requests, now).await {
+        match self.sign(parts, index, requests, now, standing).await {
             Ok(signatures) => {
                 let responses: Vec<Option<TokenResponse>> = signatures
                     .into_iter()
@@ -552,6 +633,44 @@ impl Issuer {
         }
     }
 
+    /// The challenge a browser or app uses to obtain a standing token for `name`. The response is
+    /// a 401 challenge, whose `extensions` suggest the standing scope and whose `token-key` is the
+    /// current metadata key. Unknown or revoked apps, malformed names, and a disabled feature get 404.
+    async fn standing_challenge_at(&self, name: String, now: u64) -> Response {
+        let Some(standing) = self.standing.clone() else {
+            return StatusCode::NOT_FOUND.into_response();
+        };
+        if !valid_name(&name) {
+            return StatusCode::NOT_FOUND.into_response();
+        }
+        let Some(index) = self.selected_metadata(now) else {
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        };
+        let spki = self.metadata_keys[index].public.to_spki().to_vec();
+        let Ok(extensions) = Extensions::scope(scope_for(&name).as_bytes()) else {
+            return StatusCode::NOT_FOUND.into_response();
+        };
+        let lookup = name.clone();
+        let challenge =
+            match tokio::task::spawn_blocking(move || standing.challenge_for_name(&lookup)).await {
+                Ok(Ok(Some(challenge))) => challenge,
+                Ok(Ok(None)) => return StatusCode::NOT_FOUND.into_response(),
+                _ => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+            };
+        let header = build_challenge_header_with_extensions(&challenge, &spki, &extensions, 3600);
+        match HeaderValue::from_str(&header) {
+            Ok(value) => (
+                StatusCode::UNAUTHORIZED,
+                [
+                    (header::WWW_AUTHENTICATE, value),
+                    (header::CACHE_CONTROL, HeaderValue::from_static("no-store")),
+                ],
+            )
+                .into_response(),
+            Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        }
+    }
+
     /// Checks the admission header, takes a signer permit, and in one blocking job commits the
     /// code's removal and then signs each present request with the selected key. A lost or
     /// failed response still consumes the code, which is never refunded.
@@ -561,9 +680,10 @@ impl Issuer {
         index: usize,
         requests: Vec<Option<TokenRequest>>,
         now: u64,
+        standing: Option<StandingSpend>,
     ) -> std::result::Result<Vec<Option<[u8; 256]>>, StatusCode> {
         let keys = self.keys.clone();
-        self.consume_and_sign(parts, now, None, move || {
+        let sign = move || {
             requests
                 .into_iter()
                 .map(|request| {
@@ -573,8 +693,38 @@ impl Issuer {
                         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
                 })
                 .collect()
+        };
+        match standing {
+            None => self.consume_and_sign(parts, now, None, sign).await,
+            Some(spend) => self.spend_and_sign(spend, now, sign).await,
+        }
+    }
+
+    /// Takes a signer permit, then in one blocking job records the standing spend and signs. The
+    /// spend is committed before signing, so a lost response still uses the token.
+    async fn spend_and_sign<T: Send + 'static>(
+        &self,
+        spend: StandingSpend,
+        now: u64,
+        sign: impl FnOnce() -> std::result::Result<T, StatusCode> + Send + 'static,
+    ) -> std::result::Result<T, StatusCode> {
+        let standing = self.standing.clone().ok_or(StatusCode::FORBIDDEN)?;
+        let permit = self
+            .signers
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| StatusCode::TOO_MANY_REQUESTS)?;
+        let result = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            match standing.spend(&spend, now) {
+                Ok(true) => {}
+                Ok(false) => return Err(StatusCode::FORBIDDEN),
+                Err(_) => return Err(StatusCode::SERVICE_UNAVAILABLE),
+            }
+            sign()
         })
-        .await
+        .await;
+        result.map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
     }
 
     async fn consume_and_sign<T: Send + 'static>(
@@ -623,7 +773,25 @@ pub fn router(issuer: Arc<Issuer>) -> Router {
         )
         .route("/private-token/issue", post(issue))
         .route("/freebird/key-history", get(key_history))
+        .route("/freebird/standing/:name", get(standing_challenge))
         .with_state(issuer)
+}
+
+async fn standing_challenge(
+    State(issuer): State<Arc<Issuer>>,
+    RoutePath(name): RoutePath<String>,
+) -> Response {
+    let Some(now) = unix_now() else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    issuer.standing_challenge_at(name, now).await
+}
+
+/// Returns the one `Authorization` header, or `None` if there are zero or several.
+fn sole_authorization(parts: &Parts) -> Option<&HeaderValue> {
+    let mut values = parts.headers.get_all(header::AUTHORIZATION).iter();
+    let value = values.next()?;
+    values.next().is_none().then_some(value)
 }
 
 /// Adds the optional puzzle routes and the optional browser CORS layer. The two are independent:
@@ -1245,6 +1413,7 @@ mod tests {
             history: Vec::new(),
             batch_size: 1,
             max_token_lifetime: 0,
+            standing: None,
         };
         assert!(empty.directory_at(0).is_err());
         let code = adm.provision(0).unwrap();
