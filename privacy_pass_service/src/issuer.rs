@@ -4,8 +4,11 @@ use crate::admission::AdmissionStore;
 use crate::app_admission::AppAdmission;
 use crate::browser::{self, BrowserOrigin};
 use crate::key_history::{self, Entry};
-use crate::key_store::{select_active, KeyStore, MetadataKeyStore, MetadataSigningKey, SigningKey};
+use crate::key_store::{
+    select_active, KeyRecord, KeyStore, MetadataKeyStore, MetadataSigningKey, SigningKey,
+};
 use crate::pow::Pow;
+use crate::reverse::CredentialRequest;
 use anyhow::{bail, ensure, Context, Result};
 use axum::{
     body::{to_bytes, Body},
@@ -60,6 +63,116 @@ pub struct Issuer {
 }
 
 impl Issuer {
+    pub(crate) fn reverse_keys(&self, now: u64) -> Result<Vec<(u16, KeyRecord)>> {
+        let mut keys: Vec<_> = self
+            ._key_store
+            .manifest(now)?
+            .keys
+            .into_iter()
+            .map(|key| (2, key))
+            .collect();
+        if let Some(store) = &self.metadata_store {
+            keys.extend(
+                store
+                    .manifest(now)?
+                    .keys
+                    .into_iter()
+                    .map(|key| (METADATA_TOKEN_TYPE, key)),
+            );
+        }
+        Ok(keys)
+    }
+
+    pub(crate) fn reverse_permit(
+        &self,
+    ) -> std::result::Result<tokio::sync::OwnedSemaphorePermit, StatusCode> {
+        self.signers
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| StatusCode::TOO_MANY_REQUESTS)
+    }
+
+    pub(crate) fn reverse_target(
+        &self,
+        request: &CredentialRequest,
+        now: u64,
+    ) -> std::result::Result<usize, StatusCode> {
+        match request {
+            CredentialRequest::Blind(requests, _) => {
+                let index = self.selected(now).ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+                if requests.iter().any(|request| {
+                    request.truncated_token_key_id != self.keys[index].public.key_id()[31]
+                }) {
+                    return Err(StatusCode::BAD_REQUEST);
+                }
+                Ok(index)
+            }
+            CredentialRequest::Metadata(extended) => {
+                let index = self
+                    .selected_metadata(now)
+                    .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+                if extended.request.truncated_token_key_id
+                    != self.metadata_keys[index].public.key_id()[31]
+                {
+                    return Err(StatusCode::BAD_REQUEST);
+                }
+                match (
+                    self.max_token_lifetime,
+                    extended.extensions.freebird_metadata(),
+                ) {
+                    (0, Some((_, None))) => {}
+                    (max, Some((_, Some(expires))))
+                        if max > 0
+                            && expires > now
+                            && now.checked_add(max).is_some_and(|limit| expires <= limit) => {}
+                    _ => return Err(StatusCode::BAD_REQUEST),
+                }
+                Ok(index)
+            }
+        }
+    }
+
+    pub(crate) fn reverse_sign(
+        &self,
+        request: &CredentialRequest,
+        index: usize,
+    ) -> std::result::Result<Vec<u8>, StatusCode> {
+        match request {
+            CredentialRequest::Blind(requests, batch) => {
+                let responses: Vec<_> = requests
+                    .iter()
+                    .map(|request| {
+                        self.keys[index]
+                            .secret
+                            .blind_sign(&request.blinded_msg)
+                            .map(|blind_sig| Some(TokenResponse { blind_sig }))
+                            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+                    })
+                    .collect::<std::result::Result<_, _>>()?;
+                if *batch {
+                    Ok(batch::generic_batch_response(&responses))
+                } else {
+                    Ok(responses[0]
+                        .as_ref()
+                        .ok_or(StatusCode::INTERNAL_SERVER_ERROR)?
+                        .blind_sig
+                        .to_vec())
+                }
+            }
+            CredentialRequest::Metadata(extended) => self.metadata_keys[index]
+                .secret
+                .blind_sign(
+                    &extended.extensions.serialize(),
+                    &extended.request.blinded_msg,
+                )
+                .map(|signature| signature.to_vec())
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR),
+        }
+    }
+
+    pub(crate) fn reverse_lifetime(&self) -> u64 {
+        self.max_token_lifetime
+    }
     /// Initializes a key store at a dedicated path for Privacy Pass.
     pub fn initialize_key(key_path: impl AsRef<Path>) -> Result<()> {
         KeyStore::initialize(key_path)

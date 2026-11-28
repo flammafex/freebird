@@ -26,7 +26,7 @@ DEFAULTS = {"browser_origin": "", "pow": False, "app_admission": False,
 KEYS = {"issuer_name", "origin_name", "browser_origin", "pow", "app_admission", "issuer_state",
         "origin_state", "issuer_listen", "origin_listen", "issuer_user", "origin_user",
         "follow_issuer", "issuer_directory", "key_notice_hours", "backup_dir", "batch_size",
-        "public_metadata", "max_token_lifetime_hours"}
+        "public_metadata", "max_token_lifetime_hours", "reverse_max_tokens"}
 
 
 def require(condition, message):

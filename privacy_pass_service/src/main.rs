@@ -12,6 +12,7 @@ use freebird_privacy_pass_service::{
     key_store::{KeyState, KeyStore, MetadataKeyStore},
     origin::{self, Origin, OriginKeyState},
     pow::{self, Pow},
+    reverse::{self, Reverse},
     rotation,
 };
 use std::{
@@ -445,6 +446,7 @@ struct IssuerRun<'a> {
     /// The most tokens per admission in a generic batch; 1 turns batching off.
     batch_size: usize,
     max_token_lifetime_hours: u64,
+    reverse_max_tokens: usize,
 }
 
 const POW_STATE: &str =
@@ -460,6 +462,11 @@ async fn serve_issuer(run: IssuerRun<'_>) -> Result<()> {
     }
     let now = unix_now()?;
     let dir = run.dir;
+    if run.reverse_max_tokens > 0
+        && !reverse::enabled(dir).map_err(|_| "cannot inspect reverse state")?
+    {
+        return Err("config enables reverse issuance but its state is missing; run setup with reverse_max_tokens set");
+    }
     let store = Arc::new(admission(dir)?);
     let issuer = Issuer::open(
         dir.join("issuer-keys.sqlite"),
@@ -510,6 +517,22 @@ async fn serve_issuer(run: IssuerRun<'_>) -> Result<()> {
                 .with_max_token_lifetime(run.max_token_lifetime_hours),
         )
     });
+    let reverse = if run.reverse_max_tokens > 0 {
+        Some(Arc::new(
+            Reverse::open(
+                dir,
+                issuer.clone(),
+                clients
+                    .clone()
+                    .ok_or("reverse issuance requires app admission")?,
+                run.reverse_max_tokens,
+                now,
+            )
+            .map_err(|_| "cannot open reverse state (invalid or already owned)")?,
+        ))
+    } else {
+        None
+    };
     let pow_on = match run.pow {
         Some(enabled) => enabled,
         None => pow::enabled(dir).map_err(|_| POW_STATE)?,
@@ -525,6 +548,10 @@ async fn serve_issuer(run: IssuerRun<'_>) -> Result<()> {
     let router = issuer::router_with(issuer, pow, run.browser);
     // Merge the application route after browser CORS so that server-to-server replies have no CORS headers.
     let router = issuer::with_app_admission(router, app);
+    let router = match reverse {
+        Some(reverse) => router.merge(reverse::router(reverse)),
+        None => router,
+    };
     let control = ControlListener::bind(dir).map_err(|_| "cannot bind issuer control socket")?;
     tokio::select! {
         result = serve(router, run.bind) => result,
@@ -1256,6 +1283,10 @@ fn setup_both(path: &Path, config: &Config, created: bool) -> Result<()> {
         app_admission::initialize(issuer)
             .map_err(|_| "app admission initialization failed; partial state retained")?;
     }
+    if config.reverse_max_tokens > 0 {
+        reverse::initialize(issuer)
+            .map_err(|_| "reverse initialization failed; partial state retained")?;
+    }
     // Read the genesis public key in process, so no key file is exported or copied by hand.
     let (key_id, spki) = {
         let store = keys(issuer)?;
@@ -1590,6 +1621,7 @@ async fn run(args: &[String]) -> Result<()> {
                 public_metadata: Some(config.public_metadata),
                 batch_size: config.batch_size,
                 max_token_lifetime_hours: config.max_token_lifetime_hours,
+                reverse_max_tokens: config.reverse_max_tokens,
             })
             .await
         }
@@ -1646,6 +1678,7 @@ async fn run(args: &[String]) -> Result<()> {
                 public_metadata: None,
                 batch_size: 1,
                 max_token_lifetime_hours: 0,
+                reverse_max_tokens: 0,
             })
             .await
         }

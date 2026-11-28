@@ -35,7 +35,8 @@ pub enum Roles {
 }
 
 /// Settings that configure the local Issuer. An Origin-only file refuses them.
-const ISSUER_ONLY: [&str; 8] = [
+const ISSUER_ONLY: [&str; 9] = [
+    "reverse_max_tokens",
     "browser_origin",
     "pow",
     "app_admission",
@@ -61,6 +62,7 @@ pub struct Settings {
     /// Type `0xDA7A` tokens that carry their scope as public metadata (experimental).
     pub public_metadata: bool,
     pub max_token_lifetime_hours: u64,
+    pub reverse_max_tokens: u64,
     pub issuer_state: String,
     pub origin_state: String,
     pub issuer_listen: String,
@@ -93,6 +95,7 @@ impl Settings {
             batch_size: 1,
             public_metadata: false,
             max_token_lifetime_hours: 0,
+            reverse_max_tokens: 0,
             issuer_state: DEFAULT_ISSUER_STATE.to_owned(),
             origin_state: DEFAULT_ORIGIN_STATE.to_owned(),
             issuer_listen: DEFAULT_ISSUER_LISTEN.to_owned(),
@@ -150,6 +153,8 @@ batch_size = {batch_size}
 public_metadata = {public_metadata}
 # Fetch-ahead scoped token lifetime cap: 0 disables expiry; otherwise 2..=2160 hours.
 max_token_lifetime_hours = {max_token_lifetime_hours}
+# Server-to-server reverse issuance: 0 disables it; otherwise 1..=64 tokens per redemption.
+reverse_max_tokens = {reverse_max_tokens}
 
 # Local state and loopback listeners. Each state directory belongs to one role.
 # Relative paths are resolved against the directory that contains this file.
@@ -184,6 +189,7 @@ backup_dir = "{backup_dir}"
             batch_size = self.batch_size,
             public_metadata = self.public_metadata,
             max_token_lifetime_hours = self.max_token_lifetime_hours,
+            reverse_max_tokens = self.reverse_max_tokens,
             issuer_state = self.issuer_state,
             origin_state = self.origin_state,
             issuer_listen = self.issuer_listen,
@@ -263,6 +269,7 @@ pub struct Config {
     pub batch_size: usize,
     pub public_metadata: bool,
     pub max_token_lifetime_hours: u64,
+    pub reverse_max_tokens: usize,
     pub issuer_state: PathBuf,
     pub origin_state: PathBuf,
     pub issuer_listen: SocketAddr,
@@ -330,6 +337,7 @@ impl Config {
                 ("max_token_lifetime_hours", Value::Number(v)) => {
                     settings.max_token_lifetime_hours = v
                 }
+                ("reverse_max_tokens", Value::Number(v)) => settings.reverse_max_tokens = v,
                 ("issuer_state", Value::Text(v)) => settings.issuer_state = v,
                 ("origin_state", Value::Text(v)) => settings.origin_state = v,
                 ("issuer_listen", Value::Text(v)) => settings.issuer_listen = v,
@@ -363,7 +371,8 @@ impl Config {
                     | "backup_dir"
                     | "batch_size"
                     | "public_metadata"
-                    | "max_token_lifetime_hours",
+                    | "max_token_lifetime_hours"
+                    | "reverse_max_tokens",
                     _,
                 ) => return Err(wrong()),
                 _ => bail!("line {number}: unknown key `{key}`"),
@@ -380,6 +389,14 @@ impl Config {
     }
 
     pub fn from_settings(settings: &Settings, base: &Path) -> Result<Self> {
+        ensure!(
+            settings.reverse_max_tokens <= 64,
+            "`reverse_max_tokens` must be between 0 and 64"
+        );
+        ensure!(
+            settings.reverse_max_tokens == 0 || settings.app_admission,
+            "`reverse_max_tokens` requires `app_admission = true`"
+        );
         ensure!(settings.max_token_lifetime_hours == 0 || (2..=2160).contains(&settings.max_token_lifetime_hours),
             "`max_token_lifetime_hours` must be 0 (off) or between 2 and 2160; 1 hour cannot guarantee an aligned expiry at least an hour away");
         ensure!(
@@ -482,6 +499,7 @@ impl Config {
             batch_size: usize::try_from(settings.batch_size)?,
             public_metadata: settings.public_metadata,
             max_token_lifetime_hours: settings.max_token_lifetime_hours,
+            reverse_max_tokens: usize::try_from(settings.reverse_max_tokens)?,
             issuer_state,
             origin_state,
             issuer_listen,
@@ -687,6 +705,7 @@ const POW_ZONE: &str = "limit_req_zone $binary_remote_addr zone=freebird_pow:10m
 const APP_ZONE: &str = "limit_req_zone $binary_remote_addr zone=freebird_app:10m rate=60r/m;\n";
 const POW_LOCATION: &str = "    location ^~ /freebird/pow/ {\n";
 const APP_LOCATION: &str = "    # Application servers request admission with an empty `POST`. The endpoint does not allow CORS.\n    location = /freebird/app/admission {\n";
+const REVERSE_LOCATION: &str = "    location = /freebird/app/reverse {\n";
 const BLOCK_END: &str = "\n    }\n";
 
 // Placeholders hold each value until every template literal is replaced, so that a configured
@@ -709,7 +728,7 @@ pub fn render_nginx(config: &Config, source: &str) -> Result<String> {
     let issuer = PublicName::parse(&config.issuer_name)?;
     let origin = PublicName::parse(&config.origin_name)?;
     let mut text = TEMPLATE.to_owned();
-    let mut issuer_upstreams = 5;
+    let mut issuer_upstreams = 6;
     let origin_only = config.roles == Roles::Origin;
     if origin_only {
         // An Origin-only host serves no Issuer, so it drops both Issuer server blocks and the
@@ -739,6 +758,10 @@ pub fn render_nginx(config: &Config, source: &str) -> Result<String> {
     if !origin_only && !config.app_admission {
         text = replace(&text, APP_ZONE, "", 1)?;
         text = remove_block(&text, APP_LOCATION, BLOCK_END)?;
+        issuer_upstreams -= 1;
+    }
+    if !origin_only && config.reverse_max_tokens == 0 {
+        text = remove_block(&text, REVERSE_LOCATION, BLOCK_END)?;
         issuer_upstreams -= 1;
     }
     // A generic batch of `batch_size` requests needs a larger issuance body than one request.
@@ -1074,6 +1097,7 @@ mod tests {
         let mut settings = example_settings();
         settings.pow = true;
         settings.app_admission = true;
+        settings.reverse_max_tokens = 1;
         let config = Config::from_settings(&settings, Path::new("/")).unwrap();
         let rendered = render_nginx(&config, "/etc/freebird/freebird.conf").unwrap();
         assert_eq!(
@@ -1167,7 +1191,7 @@ mod tests {
         for key in ISSUER_ONLY {
             let value = match key {
                 "pow" | "app_admission" => "false",
-                "batch_size" => "1",
+                "batch_size" | "reverse_max_tokens" => "1",
                 "issuer_listen" => "\"127.0.0.1:9000\"",
                 "browser_origin" => "\"\"",
                 _ => "\"freebird-x\"",

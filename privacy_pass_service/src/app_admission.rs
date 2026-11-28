@@ -398,11 +398,32 @@ impl AppClients {
     }
 
     /// Charges one unit against the daily cap if the key belongs to an active application with quota left.
-    fn reserve(&self, key_hash: &[u8; 32], now: i64) -> std::result::Result<(), Refusal> {
+    pub(crate) fn reserve(
+        &self,
+        key_hash: &[u8; 32],
+        now: i64,
+    ) -> std::result::Result<(), Refusal> {
         let mut db = self.db().map_err(|_| Refusal::Unavailable)?;
         match reserve_in(&mut db, key_hash, now) {
             Ok(outcome) => outcome,
             Err(_) => Err(Refusal::Unavailable),
+        }
+    }
+
+    pub(crate) fn authorize(&self, key_hash: &[u8; 32]) -> std::result::Result<(), Refusal> {
+        let db = self.db().map_err(|_| Refusal::Unavailable)?;
+        require_plain_schema(&db).map_err(|_| Refusal::Unavailable)?;
+        let valid: bool = db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM clients WHERE key_hash=?1 AND revoked=0)",
+                [key_hash.as_slice()],
+                |row| row.get(0),
+            )
+            .map_err(|_| Refusal::Unavailable)?;
+        if valid {
+            Ok(())
+        } else {
+            Err(Refusal::Unauthorized)
         }
     }
 }
@@ -482,7 +503,7 @@ fn unauthorized() -> Response {
 
 /// Accepts one `Authorization: Bearer fba_<43 base64url>` header and returns the decoded key.
 /// Any other scheme spelling, duplicate header, or noncanonical encoding returns `None`.
-fn bearer_key(headers: &HeaderMap) -> Option<[u8; 32]> {
+pub(crate) fn bearer_key(headers: &HeaderMap) -> Option<[u8; 32]> {
     let mut values = headers.get_all(header::AUTHORIZATION).iter();
     let value = values.next()?.to_str().ok()?;
     if values.next().is_some() {

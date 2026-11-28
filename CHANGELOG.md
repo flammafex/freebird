@@ -5,6 +5,7 @@
 Independent cryptographic review blocks release publishing. The unreleased implementation includes these changes and tests:
 
 - **Publicly verifiable Privacy Pass tokens** use the experimental RFC 9578 profile with one-use admission and durable redemption on a single instance.
+- **App-authorized reverse issuance:** opt-in refunds and bounded type-2 batches use durable, cached responses and key-schedule-bound replay windows.
 - **Independent RFC vectors** check protocol values, and round-trip tests exercise the routers and loopback HTTP.
 - **Offline key staging** prepares Issuer candidates and exports public SPKI without overwriting files.
 - **Offline rotation** installs the Origin key first and schedules the Issuer at the same hour for one instance per role. Compare key status to confirm that the roles agree.
