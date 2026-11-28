@@ -142,7 +142,10 @@ python3 "$repo/scripts/recovery-catalog.py" check \
   "$next_issuer/issuer-keys.sqlite" "$next_origin/origin.sqlite" "$catalog"
 ```
 
-Require a successful catalog check before invalidating credentials. A backup
+Require a successful catalog check before invalidating credentials. The
+Issuer's published key history comes from the same key store, so a stale
+store would also publish a shorter history whose head no longer extends the
+one that auditors saved. A backup
 that predates a rotation or retirement is incompatible. Do not run `init-*`,
 reinstall a retired key, or change the catalog to make the check pass. Find a
 compatible backup or consider a separate deployment with a separate trust

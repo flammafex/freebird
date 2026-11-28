@@ -289,9 +289,17 @@ zeroization or forensic erasure. Use the
 The Issuer directory lists a scheduled key first with its RFC 9578
 `not-before` time, then the key it signs with now, without `not-before`.
 Clients use the first key whose time has passed. The Issuer still signs with
-one key at a time. The runner does not provide HSM support, online Issuer
-rotation, multi-instance operation, failover, or zeroization of memory that
-holds superseded keys. Release requires independent cryptographic review.
+one key at a time. `GET /freebird/key-history` lists every key that has
+started signing, including retired keys, with a hash chain, so that old
+tokens can be verified offline:
+
+```sh
+curl -fsS http://127.0.0.1:8081/freebird/key-history
+```
+
+The runner does not provide HSM support, online Issuer rotation,
+multi-instance operation, failover, or zeroization of memory that holds
+superseded keys. Release requires independent cryptographic review.
 
 ## Unsupported schemas require a fresh state directory.
 

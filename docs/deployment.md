@@ -184,9 +184,12 @@ systemctl reload nginx
 curl --fail --silent --show-error \
   https://issuer.example.org/.well-known/private-token-issuer-directory
 curl -i https://origin.example.org/private-token/protected
+curl --fail --silent --show-error https://issuer.example.org/freebird/key-history
 ```
 
-Verify that the directory's `issuer-request-uri` is
+The key history lists the genesis key with `not-before` 0, and its `head`
+equals that entry's `chain` value. Verify that the directory's
+`issuer-request-uri` is
 `https://issuer.example.org/private-token/issue`. The protected route returns
 401 with one `WWW-Authenticate` header. nginx returns 404 for unknown paths.
 Port 80 redirects normal requests to HTTPS and does not proxy them to Freebird.
