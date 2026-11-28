@@ -99,7 +99,7 @@ The status indicates whether the Issuer returned a code:
 | 200 | `{"admission":"<43 characters>"}` contains one code that expires in 24 hours and can be used once. |
 | 401 | The key is missing, malformed, unknown, or revoked. |
 | 429 | The daily cap was reached, the Issuer is busy, or the nginx rate limit was reached. For the daily cap, `Retry-After` gives the seconds until the next UTC midnight. A busy Issuer omits `Retry-After`. |
-| 400 | The request contained a body. |
+| 400 | The request contained a body, or a `Freebird-Scope` header that is malformed, repeated, or not enabled (see below). |
 | 503 | A temporary failure prevented the request from completing. |
 
 The Issuer counts the request toward the cap before it creates the code.
@@ -114,6 +114,33 @@ template limits the route to POST, a body size of 1 KiB, and 60 requests
 per minute per client address with a burst of 20. The
 [integration flow](integration.md) uses this endpoint with protected nginx
 routes and the browser and server packages.
+
+### Request a code for one scope.
+
+When the Issuer runs with `public_metadata = true`, the application can
+add one `Freebird-Scope` header with a scope of 1 to 128 visible ASCII
+characters, such as `ballot:42`:
+
+```http
+POST /freebird/app/admission HTTP/1.1
+Host: issuer.example.org
+Authorization: Bearer fba_<43 characters>
+Freebird-Scope: ballot:42
+```
+
+The response is `{"admission":"<43 characters>","scope":"ballot:42"}`. The
+code buys one scoped token (type `0xDA7A`) for that scope and nothing
+else. It is refused for any other scope and for ordinary tokens, and a
+refusal leaves it unspent. Protect the matching route with the same scope
+in nginx, as described in the [integration guide](integration.md#set-a-scope-to-bind-a-token-to-one-resource).
+This lets the application decide who may use each scoped resource, for
+example who may vote on each ballot. Each scoped code counts toward the
+daily cap like any other code.
+
+The Issuer refuses a scope before it charges the cap: a malformed or
+repeated header returns 400, and so does any scope when `public_metadata`
+is off. The Issuer sees the scope of every code and request, so use scopes
+that many users share.
 
 ## Recovery revokes every application key.
 

@@ -75,6 +75,27 @@ The Origin binds the scope by deriving the challenge's redemption context
 from its secret, the hour, and the scope. It uses the same cryptography
 and preserves the exact bytes of unscoped challenges.
 
+### Limit who can get a token for each scope.
+
+A scope alone stops a token from moving between resources, but anyone with
+an admission code can get a token for any scope. To decide who may use
+each scope, such as who may vote on each ballot, set
+`public_metadata = true` before running `setup`. This experimental option
+uses scoped tokens (type `0xDA7A`) that carry their scope in the signature:
+
+- The application requests a code for one scope, as described in
+  [app admission](app-admission.md#request-a-code-for-one-scope), only for
+  users who are eligible for that scope.
+- The Issuer signs a scoped token only with a code for that exact scope.
+- On a scoped route, the Origin accepts only a scoped token for the
+  route's scope and refuses ordinary tokens. Unscoped routes keep using
+  ordinary tokens.
+
+The nginx configuration does not change. The browser package handles the
+new challenge and token automatically. The Issuer sees each token's scope,
+so a token is unlinkable only among the tokens for that scope. Use scopes
+that many users share.
+
 ## The application server requests an admission code for one user.
 
 Register the application once with `app-add` for
@@ -90,6 +111,9 @@ const code = await requestAdmission({
 });
 // Send `code` to that one user over your authenticated session. Never log it.
 ```
+
+With `public_metadata = true`, pass `scope: 'ballot:42'` to get a code
+that buys one token for that scope only.
 
 `requestAdmission` throws an error with `status` 429 at the daily cap.
 The error's `retryAfter` is the number of seconds until the next UTC
@@ -119,7 +143,9 @@ that the challenge names the configured Issuer and one of its published
 keys whose `not-before` time, if any, has passed. A scheduled key that the
 directory announces ahead of time does not count until it starts. It then
 obtains one admission code, gets one token, and retries the
-request once with that token. If the Origin refuses the retry,
+request once with that token. On a scoped route with `public_metadata`
+on, it obtains a scoped token and presents it with its `extensions`. If
+the Origin refuses the retry,
 `fetchWithToken` throws an error with stage `access`. It does not retry
 with the same code or log codes or tokens.
 

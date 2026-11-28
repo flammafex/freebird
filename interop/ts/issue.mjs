@@ -201,13 +201,15 @@ export async function main(args) {
   console.log('serialization: OK; finalization: OK; private artifacts: OK');
 }
 
-// Metadata-only opt-in: the second positional argument is the full scoped Origin URL,
-// and the invitation file contains a code authorized for the supplied scope.
+// Metadata-only opt-in: the second positional argument is the Origin's loopback URL, and the
+// invitation file contains a code authorized for the supplied scope. In a deployment nginx sets
+// `Freebird-Scope` on the protected route; on loopback this harness sets it in nginx's place.
 async function metadataPhase(issuer, scopedURL, invitationFile, scope) {
   const target = new URL(scopedURL);
   loopbackBase(target.origin);
   assert.ok(!target.username && !target.password && !target.hash);
-  const response = await request(target, target.pathname + target.search, 4096);
+  const scoped = { 'Freebird-Scope': scope };
+  const response = await request(target, target.pathname + target.search, 4096, scoped);
   assert.equal(response.status, 401);
   const parsed = parsePrivateTokenChallenge(response.headers['www-authenticate']);
   assert.equal(scopeFromExtensions(parsed.extensions), scope);
@@ -238,7 +240,7 @@ async function metadataPhase(issuer, scopedURL, invitationFile, scope) {
   const token = await client.finalize(publicVerif.TokenResponse.deserialize(Uint8Array.from(issued.body)));
   console.log('public metadata: issuance 200; finalization ok');
   const padded = b => Buffer.from(b).toString('base64').replaceAll('+', '-').replaceAll('/', '_');
-  const headers = { Authorization: `PrivateToken token="${padded(token.serialize())}", extensions="${padded(parsed.extensions)}"` };
+  const headers = { ...scoped, Authorization: `PrivateToken token="${padded(token.serialize())}", extensions="${padded(parsed.extensions)}"` };
   for (const status of [200, 401]) {
     const redemption = await request(target, target.pathname + target.search, 4096, headers);
     assert.equal(redemption.status, status);

@@ -332,9 +332,29 @@ fn issuer_key_status(dir: &Path) -> Result<()> {
         .manifest(now)
         .map_err(|error| surface(&error, "cannot read issuer key status"))?;
     let mut rows = Vec::with_capacity(manifest.keys.len());
-    for key in &manifest.keys {
+    issuer_rows(&manifest.keys, issuer_state, &mut rows)?;
+    // Scoped-token keys follow the type-2 lines, as at the Origin, so type-2 output is unchanged.
+    let metadata = dir.join("issuer-metadata-keys.sqlite");
+    if metadata
+        .try_exists()
+        .map_err(|_| "cannot inspect public metadata state")?
+    {
+        let manifest = MetadataKeyStore::open(&metadata)
+            .and_then(|store| store.manifest(now))
+            .map_err(|error| surface(&error, "cannot read public metadata key status"))?;
+        issuer_rows(&manifest.keys, issuer_metadata_state, &mut rows)?;
+    }
+    print_status(manifest.now, manifest.high_water, &rows)
+}
+
+fn issuer_rows(
+    keys: &[freebird_privacy_pass_service::key_store::KeyRecord],
+    state: fn(KeyState) -> &'static str,
+    rows: &mut Vec<StatusRow>,
+) -> Result<()> {
+    for key in keys {
         rows.push(StatusRow {
-            state: issuer_state(key.state),
+            state: state(key.state),
             key_id: key.key_id,
             activation: key
                 .activation_hour
@@ -344,7 +364,17 @@ fn issuer_key_status(dir: &Path) -> Result<()> {
             acceptance_deadline: key.acceptance_deadline,
         });
     }
-    print_status(manifest.now, manifest.high_water, &rows)
+    Ok(())
+}
+
+fn issuer_metadata_state(state: KeyState) -> &'static str {
+    match state {
+        KeyState::Staged => "metadata-staged",
+        KeyState::Scheduled => "metadata-scheduled",
+        KeyState::Active => "metadata-active",
+        KeyState::RetiredForIssuance => "metadata-retired-for-issuance",
+        KeyState::Retired => "metadata-retired",
+    }
 }
 
 fn origin_key_status(dir: &Path) -> Result<()> {

@@ -54,6 +54,13 @@ python3 "$repo/scripts/recovery-catalog.py" check \
   "$issuer/issuer-keys.sqlite" "$origin/origin.sqlite" "$catalog"
 ```
 
+With scoped tokens (`public_metadata = true`), the script also finds
+`issuer-metadata-keys.sqlite` next to `issuer-keys.sqlite`, and the Origin's
+scoped-token keys in `origin.sqlite`. It records and checks that key history
+the same way. A check fails if the catalog and the restored state disagree on
+whether scoped-token keys exist at either role, so a deleted file cannot
+shrink the history that the catalog protects.
+
 Keep a copy of the catalog and the record of which backup and catalog are
 current outside any whole-VPS snapshot that you might restore. Do not keep
 the only copies under `/var/lib`, `/root`, or another directory in that

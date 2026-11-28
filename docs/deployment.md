@@ -257,6 +257,13 @@ off. To change methods later, stop the Issuer and edit the file:
   The Issuer then accepts experimental generic batches. Each app's daily cap
   then counts batches, not tokens.
 
+**Scoped tokens** (`public_metadata = true`, experimental) cannot be turned
+on later. Set the option in the config file before running `setup`. Setup
+then generates a separate signing key for scoped tokens, which takes from
+a few seconds to a minute, and installs it on the Origin. Applications can
+then request codes for one scope, as described in
+[scoped tokens](integration.md#limit-who-can-get-a-token-for-each-scope).
+
 The Issuer refuses to start if the file enables a method whose state is
 missing. Render the nginx file again, run `nginx -t`, reload nginx, and start
 the Issuer.
@@ -267,9 +274,12 @@ Start a rotation with `systemctl start freebird-rotate`. The unit stops both
 services for a few seconds and runs `rotate`, which takes these steps:
 
 1. It retires any old keys that are due.
-2. It stages a new Issuer key and installs it on the Origin first.
+2. It stages a new Issuer key and installs it on the Origin first. With
+   `public_metadata = true`, it does the same for the scoped-token key,
+   which takes up to a minute longer while both services are stopped.
 3. It schedules the key on the Issuer at the first whole hour at least
-   `key_notice_hours` plus 15 minutes away.
+   `key_notice_hours` plus 15 minutes away. Both keys of a scoped-token
+   deployment start at that hour.
 4. It checks that both roles agree, then writes a cold backup and a new
    key-history catalog under `backup_dir`.
 

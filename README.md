@@ -35,6 +35,7 @@ Browser access and the puzzle are separate settings, so a browser page can use i
 Proof-of-work raises the cost of collecting admissions but does not establish that a solver is a unique person.
 
 Freebird implements generic batched issuance from draft-ietf-privacypass-batched-tokens-10 as an experimental option: one admission can buy up to `batch_size` tokens in one request.
+It also implements scoped tokens with public metadata from draft-ietf-privacypass-public-metadata-issuance-03 as an experimental option: an application can request a code for one scope, such as a ballot, and the resulting token works only at that scope.
 It does not support renewal, a non-consuming token-check endpoint, or a token expiration extension.
 It does not provide a general-purpose browser client, published binaries or packages, a published container image, a Kubernetes manifest, or a production authorization deployment.
 The [roadmap](docs/roadmap.md) lists the Internet-Drafts that Freebird implements and plans to implement next.
