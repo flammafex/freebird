@@ -123,8 +123,9 @@ def main():
             phase = "Node issuance"
             expected(["node", root / "interop/ts/issue.mjs", *bases, invitations[0], artifacts],
                      "@cloudflare/privacypass-ts 0.9.0\ndirectory: 200\nchallenge: 401\n"
-                     f"key ID: {key_id}\nissuance: 200\n"
-                     "serialization: OK; finalization: OK; private artifacts: OK\n")
+                      f"key ID: {key_id}\nissuance: 200\n"
+                      "offline verification: ok\n"
+                      "serialization: OK; finalization: OK; private artifacts: OK\n")
             token = (artifacts / "token.bin").read_bytes()
             require(len(token) == 354, "token length")
             encoded = base64.urlsafe_b64encode(token)

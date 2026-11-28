@@ -3,6 +3,7 @@
 use crate::admission::AdmissionStore;
 use crate::app_admission::AppAdmission;
 use crate::browser::{self, BrowserOrigin};
+use crate::key_history::{self, Entry};
 use crate::key_store::{select_active, KeyStore, SigningKey};
 use crate::pow::Pow;
 use anyhow::{bail, ensure, Context, Result};
@@ -39,8 +40,12 @@ pub struct Issuer {
     /// Records the highest observed hour so that a clock rollback cannot select an older key.
     latch: AtomicU64,
     admission: Arc<AdmissionStore>,
+    issuer_name: String,
     request_url: String,
     signers: Arc<Semaphore>,
+    /// Every key with a start time, in start order, including retired keys. The published
+    /// history lists the ones that have started.
+    history: Vec<Entry>,
 }
 
 impl Issuer {
@@ -75,6 +80,7 @@ impl Issuer {
         }
         let key_store = KeyStore::open(key_path)?;
         let keys = key_store.signing_keys(now)?;
+        let history = key_history::started(&key_store.manifest(now)?.keys, u64::MAX);
         let hour = now / SECONDS_PER_HOUR;
         let hours: Vec<u64> = keys.iter().map(|k| k.activation_hour).collect();
         ensure!(
@@ -86,8 +92,10 @@ impl Issuer {
             keys: Arc::new(keys),
             latch: AtomicU64::new(hour),
             admission,
+            issuer_name,
             request_url,
             signers: Arc::new(Semaphore::new(SIGNER_CAPACITY)),
+            history,
         })
     }
 
@@ -136,17 +144,56 @@ impl Issuer {
         .to_string()
     }
 
+    /// Returns the published key history at `now`: every key that has started, as of the
+    /// highest hour this process has observed, so it never shrinks when the clock steps back.
+    pub fn key_history_at(&self, now: u64) -> String {
+        let hour = self
+            .latch
+            .fetch_max(now / SECONDS_PER_HOUR, Ordering::SeqCst);
+        let effective = now.max(hour.saturating_mul(SECONDS_PER_HOUR));
+        let started: Vec<Entry> = self
+            .history
+            .iter()
+            .filter(|entry| entry.not_before <= effective)
+            .cloned()
+            .collect();
+        key_history::document(&self.issuer_name, &started)
+    }
+
+    /// The cache lifetime for the directory and key history: at most 60 seconds, and never past
+    /// the next scheduled activation, when both documents change.
+    fn max_age(&self, index: usize, now: u64) -> u64 {
+        self.keys.get(index + 1).map_or(60, |next| {
+            (next.activation_hour * SECONDS_PER_HOUR)
+                .saturating_sub(now)
+                .min(60)
+        })
+    }
+
+    fn key_history_response_at(&self, now: u64) -> Response {
+        let Some(index) = self.selected(now) else {
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        };
+        (
+            [
+                (header::CONTENT_TYPE, "application/json".to_owned()),
+                (
+                    header::CACHE_CONTROL,
+                    format!("public, max-age={}", self.max_age(index, now)),
+                ),
+            ],
+            self.key_history_at(now),
+        )
+            .into_response()
+    }
+
     /// Use the same key selection for the body and cache lifetime so that the cached directory
     /// expires by the next scheduled activation.
     fn directory_response_at(&self, now: u64) -> Response {
         let Some(index) = self.selected(now) else {
             return StatusCode::SERVICE_UNAVAILABLE.into_response();
         };
-        let max_age = self.keys.get(index + 1).map_or(60, |next| {
-            (next.activation_hour * SECONDS_PER_HOUR)
-                .saturating_sub(now)
-                .min(60)
-        });
+        let max_age = self.max_age(index, now);
         (
             [
                 (
@@ -241,6 +288,7 @@ pub fn router(issuer: Arc<Issuer>) -> Router {
             get(directory),
         )
         .route("/private-token/issue", post(issue))
+        .route("/freebird/key-history", get(key_history))
         .with_state(issuer)
 }
 
@@ -283,6 +331,13 @@ async fn directory(State(issuer): State<Arc<Issuer>>) -> Response {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
     issuer.directory_response_at(now)
+}
+
+async fn key_history(State(issuer): State<Arc<Issuer>>) -> Response {
+    let Some(now) = unix_now() else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    issuer.key_history_response_at(now)
 }
 
 async fn issue(State(issuer): State<Arc<Issuer>>, request: Request) -> Response {
@@ -499,8 +554,10 @@ mod tests {
             keys: Arc::new(Vec::new()),
             latch: AtomicU64::new(0),
             admission: adm.clone(),
+            issuer_name: "issuer.test".to_owned(),
             request_url: ISSUER_URL.to_owned(),
             signers: Arc::new(Semaphore::new(SIGNER_CAPACITY)),
+            history: Vec::new(),
         };
         assert!(empty.directory_at(0).is_err());
         let code = adm.provision(0).unwrap();
@@ -595,6 +652,47 @@ mod tests {
                 id
             );
         }
+    }
+
+    #[tokio::test]
+    async fn key_history_grows_at_activation_and_never_shrinks() {
+        let _spawn_guard = crate::SPAWN_LOCK.read().await;
+        let dir = tempfile::tempdir().unwrap();
+        let adm = admission(dir.path());
+        let key = dir.path().join("pp-signing.sqlite");
+        let (k0, k1) = two_key_store(&key);
+        let issuer = open_at(&key, adm, T0).unwrap();
+        let ids = |body: String| -> Vec<[u8; 32]> {
+            let value: serde_json::Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(value["issuer-name"], "issuer.test");
+            value["keys"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|entry| {
+                    let spki = Base64Url::decode_vec(entry["token-key"].as_str().unwrap()).unwrap();
+                    PublicKey::from_spki(&spki).unwrap().key_id()
+                })
+                .collect()
+        };
+        // Before `S`, the scheduled key is in the directory but not yet in the history.
+        assert_eq!(ids(issuer.key_history_at(T0)), vec![k0]);
+        let before: serde_json::Value = serde_json::from_str(&issuer.key_history_at(T0)).unwrap();
+        // From `S`, the history grows, keeps its first chain value, and has a new head.
+        let after: serde_json::Value = serde_json::from_str(&issuer.key_history_at(S)).unwrap();
+        assert_eq!(ids(issuer.key_history_at(S)), vec![k0, k1]);
+        assert_eq!(after["keys"][0]["chain"], before["keys"][0]["chain"]);
+        assert_eq!(after["head"], after["keys"][1]["chain"]);
+        assert_eq!(after["keys"][1]["not-before"], S);
+        // A clock step back does not remove a started key.
+        assert_eq!(ids(issuer.key_history_at(T0)), vec![k0, k1]);
+        let response = issuer.key_history_response_at(S);
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[header::CONTENT_TYPE], "application/json");
+        assert_eq!(
+            response.headers()[header::CACHE_CONTROL],
+            "public, max-age=60"
+        );
     }
 
     #[tokio::test]

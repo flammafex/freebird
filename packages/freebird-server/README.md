@@ -60,11 +60,51 @@ over HTTPS in a response that must not be cached.
 Each code can be used once and is valid for up to 24 hours. Keep application
 keys, admission codes, and tokens out of logs, URLs, and analytics.
 
-The server package has no peer dependency and performs no cryptography. The
+The server package has no peer dependency and uses Node's built-in cryptography. The
 separate [browser client](../freebird-client/README.md) uses
 `@cloudflare/privacypass-ts@0.9.0` as a peer. The client uses only the RSA path,
 but the advisory for its transitive `sjcl` dependency remains unresolved:
 [GHSA-2w8x-224x-785m](https://github.com/advisories/GHSA-2w8x-224x-785m).
+
+## Verify published key history and tokens offline
+
+```js
+import {
+  fetchKeyHistory, verifyKeyHistory, verifyTokenOffline,
+} from './packages/freebird-server/src/index.mjs';
+
+const doc = await fetchKeyHistory({ issuer: 'https://issuer.example' });
+const history = verifyKeyHistory(doc, { issuerName: 'issuer.example' });
+const signed = verifyTokenOffline(tokenBytes, history, { at: Date.now() / 1000 });
+```
+
+`fetchKeyHistory({ issuer, fetch?, allowInsecureLoopback? })` fetches
+`GET /freebird/key-history`, requires HTTP 200 and JSON, rejects redirects,
+times out after 10 seconds, and caps the streamed body at 1 MiB. It uses the
+same Issuer URL rules as `requestAdmission`; insecure loopback is for tests only.
+It returns the parsed document, not a verified history.
+
+`verifyKeyHistory(doc, { issuerName, previousHead? })` validates the identity,
+public keys, hourly activation times, hash chain and head. Save the returned
+`head` and pass it as `previousHead` next time to require prefix continuity.
+It returns `{ head, keys }`; each key has a hexadecimal `keyId`, `spki` bytes,
+`notBefore`, and `issuanceEnd` (Unix seconds, or `null` for the final key).
+The hash chain is not an authenticated signature: obtain the initial history
+from a trusted Issuer and retain your checkpoint.
+
+`verifyTokenOffline(token, history, { at? })` accepts a 354-byte `Uint8Array`
+or the canonical **padded base64url token value**, without the Authorization
+header wrapper. Pass a history returned by `verifyKeyHistory`. It checks the
+type, key ID and RSA-PSS/SHA-384 signature, returning
+`{ keyId, notBefore, issuanceEnd }`. Optional `at` is Unix seconds: it requires
+`notBefore <= at < issuanceEnd + 300`, with no upper bound for the final key.
+Omitting `at` checks only the signature. Invalid data throws.
+
+This proves that the Issuer signed the token with a published key. It does
+**not** establish which Origin challenge or scope the token was for, prove
+when it was redeemed, or prove single spending. Callers must enforce those
+properties and uniqueness themselves, for example by requiring every token
+or nullifier to appear only once in a public set.
 
 ## The tests run without a dependency install
 

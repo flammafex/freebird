@@ -1,0 +1,211 @@
+//! The Issuer publishes every key that has started signing, so that anyone can verify an old
+//! token offline after the key has left the directory.
+//!
+//! The list is derived from the key store. A started key's start time cannot change, retired
+//! keys keep their public record, and a new key must start after every existing key, so the
+//! list only ever grows. A hash chain makes a rewrite detectable: entry `i` carries
+//! `chain_i = SHA-256(chain_{i-1} || entry_i)`, starting from a value bound to the Issuer's name.
+//! Anyone who saved an earlier head can check that a later list extends it.
+//!
+//! A key's tokens can be issued from its `not-before` until the next key's `not-before`, and
+//! the Origin accepts them for 300 seconds after that.
+use crate::key_store::KeyRecord;
+use base64ct::{Base64Url, Encoding};
+use serde_json::json;
+use sha2::{Digest, Sha256};
+
+const DOMAIN: &[u8] = b"freebird-key-history-v1\0";
+const SECONDS_PER_HOUR: u64 = 3600;
+const TOKEN_TYPE: u16 = 2;
+
+/// One started key, in start order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Entry {
+    pub spki: Vec<u8>,
+    /// The key's start time in Unix seconds, a whole hour.
+    pub not_before: u64,
+}
+
+/// The canonical bytes hashed for one entry: token type (2 bytes), start time (8 bytes), SPKI
+/// length (4 bytes), then the SPKI, all big-endian.
+fn entry_bytes(entry: &Entry) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(14 + entry.spki.len());
+    bytes.extend_from_slice(&TOKEN_TYPE.to_be_bytes());
+    bytes.extend_from_slice(&entry.not_before.to_be_bytes());
+    bytes.extend_from_slice(&(entry.spki.len() as u32).to_be_bytes());
+    bytes.extend_from_slice(&entry.spki);
+    bytes
+}
+
+/// Returns the chain value after each entry. The first value also binds the Issuer's name, so
+/// two Issuers cannot share a history.
+pub fn chain(issuer_name: &str, entries: &[Entry]) -> Vec<[u8; 32]> {
+    let mut values = Vec::with_capacity(entries.len());
+    let mut previous: Option<[u8; 32]> = None;
+    for entry in entries {
+        let mut hash = Sha256::new();
+        match previous {
+            None => {
+                hash.update(DOMAIN);
+                hash.update((issuer_name.len() as u16).to_be_bytes());
+                hash.update(issuer_name.as_bytes());
+            }
+            Some(value) => hash.update(value),
+        }
+        hash.update(entry_bytes(entry));
+        let value: [u8; 32] = hash.finalize().into();
+        values.push(value);
+        previous = Some(value);
+    }
+    values
+}
+
+/// Returns the keys that have started by `now`, in start order, from the key store's records.
+/// Staged keys and scheduled keys that have not started are excluded; retired keys are kept.
+pub fn started(records: &[KeyRecord], now: u64) -> Vec<Entry> {
+    let mut entries: Vec<Entry> = records
+        .iter()
+        .filter_map(|record| {
+            let not_before = record.activation_hour?.checked_mul(SECONDS_PER_HOUR)?;
+            (not_before <= now).then(|| Entry {
+                spki: record.spki.clone(),
+                not_before,
+            })
+        })
+        .collect();
+    entries.sort_by_key(|entry| entry.not_before);
+    entries
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// Serializes the history document.
+pub fn document(issuer_name: &str, entries: &[Entry]) -> String {
+    let chain = chain(issuer_name, entries);
+    let keys: Vec<_> = entries
+        .iter()
+        .zip(&chain)
+        .map(|(entry, value)| {
+            json!({
+                "token-type": TOKEN_TYPE,
+                "token-key": Base64Url::encode_string(&entry.spki),
+                "not-before": entry.not_before,
+                "chain": hex(value),
+            })
+        })
+        .collect();
+    json!({
+        "format": "freebird-key-history-v1",
+        "issuer-name": issuer_name,
+        "keys": keys,
+        "head": chain.last().map(|value| hex(value)),
+    })
+    .to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::key_store::KeyState;
+
+    fn record(spki: &[u8], hour: Option<u64>, state: KeyState) -> KeyRecord {
+        KeyRecord {
+            key_id: Sha256::digest(spki).into(),
+            spki: spki.to_vec(),
+            activation_hour: hour,
+            has_private: state != KeyState::Retired,
+            state,
+            issuance_end: None,
+            acceptance_deadline: None,
+        }
+    }
+
+    #[test]
+    fn only_started_keys_in_start_order_including_retired() {
+        let records = vec![
+            record(b"next", Some(30), KeyState::Scheduled),
+            record(b"current", Some(20), KeyState::Active),
+            record(b"staged", None, KeyState::Staged),
+            record(b"old", Some(0), KeyState::Retired),
+        ];
+        let now = 25 * SECONDS_PER_HOUR;
+        let entries = started(&records, now);
+        assert_eq!(
+            entries,
+            vec![
+                Entry {
+                    spki: b"old".to_vec(),
+                    not_before: 0
+                },
+                Entry {
+                    spki: b"current".to_vec(),
+                    not_before: 20 * SECONDS_PER_HOUR
+                },
+            ]
+        );
+        // At the next key's start, the history grows by one entry and keeps its prefix.
+        let later = started(&records, 30 * SECONDS_PER_HOUR);
+        assert_eq!(later.len(), 3);
+        let before = chain("issuer.test", &entries);
+        let after = chain("issuer.test", &later);
+        assert_eq!(after[..2], before[..]);
+    }
+
+    #[test]
+    fn chain_binds_the_issuer_name_and_every_field() {
+        let entries = vec![
+            Entry {
+                spki: b"a".to_vec(),
+                not_before: 0,
+            },
+            Entry {
+                spki: b"b".to_vec(),
+                not_before: 3600,
+            },
+        ];
+        let base = chain("issuer.test", &entries);
+        assert_ne!(chain("other.test", &entries), base);
+        let mut moved = entries.clone();
+        moved[1].not_before = 7200;
+        assert_ne!(chain("issuer.test", &moved)[1], base[1]);
+        assert_eq!(chain("issuer.test", &moved)[0], base[0]);
+        // The first value follows the documented byte layout.
+        let mut expected = Sha256::new();
+        expected.update(b"freebird-key-history-v1\0");
+        expected.update(11u16.to_be_bytes());
+        expected.update(b"issuer.test");
+        expected.update([0, 2]);
+        expected.update(0u64.to_be_bytes());
+        expected.update(1u32.to_be_bytes());
+        expected.update(b"a");
+        assert_eq!(base[0], <[u8; 32]>::from(expected.finalize()));
+        // Fixed vector shared with the JavaScript verifier's tests.
+        assert_eq!(
+            hex(&base[0]),
+            "ac8aa195d27e89b43cc352a6c0717d6a8e038dcf602d7e047bb90c4900127609"
+        );
+        assert_eq!(
+            hex(&base[1]),
+            "b024e9cd7c41213242228f1c7bc8bcf61696a65cc135ae63ba4520f084e0142d"
+        );
+    }
+
+    #[test]
+    fn document_lists_keys_chain_values_and_head() {
+        let entries = vec![Entry {
+            spki: vec![1, 2, 3],
+            not_before: 0,
+        }];
+        let value: serde_json::Value =
+            serde_json::from_str(&document("issuer.test", &entries)).unwrap();
+        assert_eq!(value["format"], "freebird-key-history-v1");
+        assert_eq!(value["issuer-name"], "issuer.test");
+        assert_eq!(value["keys"][0]["token-key"], "AQID");
+        assert_eq!(value["keys"][0]["not-before"], 0);
+        assert_eq!(value["head"], value["keys"][0]["chain"]);
+        let empty: serde_json::Value = serde_json::from_str(&document("issuer.test", &[])).unwrap();
+        assert!(empty["head"].is_null());
+    }
+}

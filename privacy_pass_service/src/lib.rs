@@ -15,6 +15,7 @@ pub mod config;
 pub mod control;
 pub mod follow;
 pub mod issuer;
+pub mod key_history;
 pub mod key_store;
 pub mod origin;
 pub mod pow;

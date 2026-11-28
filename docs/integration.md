@@ -129,6 +129,31 @@ puzzle stays off unless `pow = true`, so the page can use app-admission codes
 alone. Allow `connect-src` to the Issuer in the page's Content Security
 Policy. The [browser demo](demo.md) uses the same package.
 
+## Verify old tokens offline from the published key history.
+
+An application that publishes spent tokens, such as a voting record, can let
+anyone check them later without asking Freebird. The Issuer serves
+`/freebird/key-history`, which lists every key that has started signing with
+a hash chain. The server package verifies the history and a token's signature
+with the matching key:
+
+```js
+import { fetchKeyHistory, verifyKeyHistory, verifyTokenOffline }
+  from '../path/to/freebird/packages/freebird-server/src/index.mjs';
+
+const history = verifyKeyHistory(
+  await fetchKeyHistory({ issuer: 'https://issuer.example.org' }),
+  { issuerName: 'issuer.example.org', previousHead: savedHead },
+);
+const signed = verifyTokenOffline(tokenBytes, history, { at: castTime });
+```
+
+`previousHead` checks that the history extends the one you saw before. `at`
+checks that the token's key could have been redeemed at that time. Offline
+verification proves only that the Issuer signed the token with a published
+key. It does not show which Origin scope the token was for or that it was
+spent once, so require each token to appear once in your published record.
+
 ## Use the packages from a source checkout.
 
 Use the packages from this repository or vendor them at a fixed commit.

@@ -2,6 +2,8 @@
 // The application server can import this module without installing any dependencies.
 // Keep the application key on the server and out of logs to prevent others from using it to request codes.
 
+export { verifyKeyHistory, verifyTokenOffline } from './history.mjs';
+
 const KEY = /^fba_([A-Za-z0-9_-]{43})$/;
 const CODE = /^[A-Za-z0-9_-]{43}$/;
 const TIMEOUT_MS = 10_000;
@@ -120,6 +122,39 @@ function issuerOrigin(value, allowInsecureLoopback) {
     throw new TypeError('The Issuer must be an HTTPS origin without a path or credentials.');
   }
   return url.origin;
+}
+
+export async function fetchKeyHistory({
+  issuer, fetch: fetchImpl = globalThis.fetch, allowInsecureLoopback = false,
+} = {}) {
+  const origin = issuerOrigin(issuer, allowInsecureLoopback === true);
+  if (typeof fetchImpl !== 'function') throw new TypeError('fetch must be a function.');
+  const response = await fetchImpl(new URL('/freebird/key-history', origin), {
+    method: 'GET', headers: { Accept: 'application/json' },
+    redirect: 'error', signal: AbortSignal.timeout(TIMEOUT_MS),
+  });
+  if (response.status !== 200
+      || response.headers.get('content-type')?.split(';')[0].trim().toLowerCase() !== 'application/json') {
+    await discard(response);
+    throw new Error('Invalid key history response.');
+  }
+  const reader = response.body?.getReader();
+  if (!reader) throw new Error('Missing key history response.');
+  const chunks = [];
+  let size = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      size += value.length;
+      if (size > 1024 * 1024) throw new Error('Key history response too large.');
+      chunks.push(value);
+    }
+  } finally {
+    await reader.cancel();
+    reader.releaseLock();
+  }
+  return JSON.parse(Buffer.concat(chunks).toString('utf8'));
 }
 
 // Require the low two bits of the final base64url character to be zero so that each 32-byte value

@@ -5,6 +5,7 @@ import { open, stat, readFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { publicVerif, TokenChallenge } from '@cloudflare/privacypass-ts';
+import { verifyKeyHistory, verifyTokenOffline } from '../../packages/freebird-server/src/index.mjs';
 
 export function loopbackBase(value) {
   // Check the URL before normalization to reject integer, hexadecimal, and shortened IPv4 forms.
@@ -144,6 +145,14 @@ export async function main(args) {
   equal(token.authInput.challengeDigest, digest);
   const raw = token.serialize();
   assert.equal(raw.length, 354);
+  // This harness alone permits numeric loopback HTTP and bypasses proxy settings.
+  const historyResponse = await request(issuer, '/freebird/key-history', 1024 * 1024,
+    { Accept: 'application/json' });
+  assert.equal(historyResponse.status, 200);
+  assert.equal(historyResponse.headers['content-type'], 'application/json');
+  const history = verifyKeyHistory(JSON.parse(historyResponse.body), { issuerName: challenge.issuerName });
+  verifyTokenOffline(raw, history, { at: Date.now() / 1000 });
+  console.log('offline verification: ok');
   for (const [name, data] of [['spki.der', spki], ['challenge.bin', bytes],
     ['request.bin', serialized], ['token.bin', raw]]) {
     const destination = await open(join(outputDir, name), 'wx', 0o600);

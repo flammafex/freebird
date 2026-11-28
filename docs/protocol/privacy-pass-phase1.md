@@ -117,6 +117,12 @@ The directory follows RFC 9578 Section 4. `token-keys` lists the scheduled key f
 A Client uses the first entry whose `not-before` is absent or in the past, which is the selected key. Omitting `not-before` from the selected key keeps it usable for a Client whose clock is slightly behind.
 Superseded keys leave the directory when their successor activates. The directory cache lifetime is at most 60 seconds and cannot exceed the seconds until the next scheduled activation.
 
+The Issuer also publishes `GET /freebird/key-history`, a Freebird-specific document outside RFC 9578. It lists every key that has started signing, including retired keys, with `token-type`, `token-key`, and `not-before` in start order, so that anyone can verify an old token offline after its key has left the directory.
+The list is derived from the key store and only grows, because started keys keep their start times and public records and new keys must start later.
+Each entry carries a hash chain value: `chain_0 = SHA-256("freebird-key-history-v1\0" || u16(len(name)) || name || E_0)` and `chain_i = SHA-256(chain_{i-1} || E_i)`, where `E_i = u16(2) || u64(not-before) || u32(len(spki)) || spki` in big-endian.
+Anyone who kept an earlier `head` can check that a later list extends it. The chain does not prevent an Issuer from showing different lists to different readers; readers who compare heads detect that.
+Key `i`'s tokens are issued from its `not-before` until the next key's, and an Origin accepts them for 300 seconds after that.
+
 The Origin installs the candidate public key with activation hour `S` before `S`. It advertises the key from `S` and accepts its tokens only for challenges that it records from `S`.
 An Origin started with `serve-origin --config` and `follow_issuer = true` reads the Issuer's directory at startup and every 300 seconds. It installs an announced key in its running store only if all of these hold:
 

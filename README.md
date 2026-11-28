@@ -19,6 +19,7 @@ SQLite state is exclusive and crash-durable. The setup has no automatic failover
 
 Offline key staging, public-key export, activation, and retirement support one local instance per role. The Issuer's directory lists a scheduled key with its RFC 9578 `not-before` time.
 An Origin started from the config file follows that directory: it installs each announced key before the key starts and retires the old key, without a restart. It can follow an Issuer on the same host or a remote Issuer over HTTPS.
+The Issuer also publishes the history of every key that has started signing, with a hash chain, so that auditors can verify old tokens offline after a rotation.
 On a host with both roles, `systemctl start freebird-rotate` performs a whole rotation, including a cold backup and key-history catalog, and an hourly timer finishes it.
 Freebird does not support HSMs, online Issuer rotation, multiple instances per role, or zeroization of superseded key memory.
 

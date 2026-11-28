@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Run both services behind nginx TLS to check routing and token redemption."""
+import json
 import os
 from pathlib import Path
 import re
@@ -83,7 +84,7 @@ def main():
             replace("listen 443 ssl;", f"listen 127.0.0.1:{tls} ssl;", 2)
             replace("(:80)?", f"(:{http})?", 2)
             replace("(:443)?", f"(:{tls})?", 2)
-            replace("127.0.0.1:8081", f"127.0.0.1:{issuer_port}", 4)
+            replace("127.0.0.1:8081", f"127.0.0.1:{issuer_port}", 5)
             # Replace one Origin address in active rules and two in the app-protection example.
             replace("127.0.0.1:8082", f"127.0.0.1:{origin_port}", 3)
             replace("/var/log/nginx/freebird-access.log", str(tmp / "access.log"), 1)
@@ -144,6 +145,28 @@ def main():
                 require(run(args, data) == str(expected).encode(), "proxy status mismatch")
 
             probe("issuer.test", "/.well-known/private-token-issuer-directory", 200)
+            history_response = run([
+                "curl", "--silent", "--show-error", "--noproxy", "*",
+                "--cacert", ca, "--resolve", f"issuer.test:{tls}:127.0.0.1",
+                "--max-time", "15", "-w", "\n%{http_code}\n%{content_type}",
+                f"https://issuer.test:{tls}/freebird/key-history",
+            ])
+            history_body, history_status, history_type = history_response.rsplit(b"\n", 2)
+            require(history_status == b"200"
+                    and history_type.split(b";", 1)[0] == b"application/json",
+                    "key history status or content type mismatch")
+            history = json.loads(history_body)
+            require(history.get("format") == "freebird-key-history-v1"
+                    and history.get("issuer-name") == f"issuer.test:{tls}",
+                    "key history metadata mismatch")
+            history_keys = history.get("keys")
+            require(isinstance(history_keys, list) and len(history_keys) == 1,
+                    "key history key count mismatch")
+            require(history_keys[0].get("not-before") == 0
+                    and re.fullmatch(r"[0-9a-f]{64}", history_keys[0].get("chain", "")) is not None
+                    and history.get("head") == history_keys[0]["chain"],
+                    "key history genesis chain mismatch")
+            probe("issuer.test", "/freebird/key-history", 405, ["-X", "POST"])
             probe("origin.test", "/private-token/protected", 401)
             probe("issuer.test", "/unknown", 404)
             probe("issuer.test", "/private-token/issue", 405)

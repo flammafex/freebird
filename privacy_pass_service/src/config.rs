@@ -642,7 +642,7 @@ pub fn render_nginx(config: &Config, source: &str) -> Result<String> {
     let issuer = PublicName::parse(&config.issuer_name)?;
     let origin = PublicName::parse(&config.origin_name)?;
     let mut text = TEMPLATE.to_owned();
-    let mut issuer_upstreams = 4;
+    let mut issuer_upstreams = 5;
     let origin_only = config.roles == Roles::Origin;
     if origin_only {
         // An Origin-only host serves no Issuer, so it drops both Issuer server blocks and the
@@ -1008,8 +1008,9 @@ mod tests {
         assert!(origin_block.contains("server_name origin.localhost;"));
         assert_eq!(
             text.matches("proxy_pass http://127.0.0.1:18081;").count(),
-            2
+            3
         );
+        assert!(text.contains("location = /freebird/key-history {"));
 
         settings.pow = true;
         let config = Config::from_settings(&settings, Path::new("/")).unwrap();
@@ -1083,6 +1084,7 @@ mod tests {
         assert!(!text.contains("server_name issuer"));
         assert!(!text.contains("limit_req_zone"));
         assert!(!text.contains("/private-token/issue"));
+        assert!(!text.contains("/freebird/key-history"));
         assert!(!text.contains(":8081"));
         assert_eq!(text.matches("\nserver {\n").count(), 2);
         for expected in [
