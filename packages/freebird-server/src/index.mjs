@@ -15,7 +15,7 @@ export class FreebirdError extends Error {
    *
    * @param {string} message Supply fixed text that contains no sensitive data.
    * @param {{
-   *   stage?: 'admission',
+   *   stage?: 'admission' | 'reverse',
    *   status?: number,
    *   retryAfter?: number,
    *   reason?: 'network' | 'timeout' | 'protocol' | 'http',
@@ -117,6 +117,126 @@ export async function requestAdmission({
   return scope === undefined ? json.admission : {
     admission: json.admission, scope, ...(json.expires === undefined ? {} : { expires: json.expires }),
   };
+}
+
+const REVERSE_VALUE = /^"?([A-Za-z0-9_-]+={0,2})"?$/;
+const MAX_REVERSE_CHARS = 32 * 1024;
+
+/**
+ * Read the reverse-flow inputs that nginx forwards to the application after the Origin has spent
+ * the token: the client's `Authorization` value in `Freebird-Redeemed`, and its
+ * `PrivacyPass-Reverse` request. Returns `null` when either is absent.
+ *
+ * @param {Headers | Record<string, string | string[] | undefined>} headers
+ * @returns {{ authorization: string, request: string } | null}
+ */
+export function reverseFromHeaders(headers) {
+  const read = name => {
+    const value = typeof headers?.get === 'function' ? headers.get(name)
+      : headers?.[name] ?? headers?.[name.toLowerCase()];
+    return typeof value === 'string' && value.length ? value : undefined;
+  };
+  const authorization = read('Freebird-Redeemed');
+  const request = read('PrivacyPass-Reverse');
+  return authorization && request ? { authorization, request } : null;
+}
+
+/**
+ * Ask the Issuer to sign the client's reverse-flow request for a token that nginx has just spent,
+ * for example to refund it. Returns the exact `PrivacyPass-Reverse` response header value.
+ * The Issuer trusts the application that the token came through nginx after the Origin spent it,
+ * issues at most once per token, and charges the application's daily cap once per token.
+ *
+ * @param {{
+ *   issuer: string,
+ *   key: string,
+ *   authorization: string,
+ *   request: string,
+ *   fetch?: typeof fetch,
+ *   allowInsecureLoopback?: boolean,
+ * }} options
+ * @returns {Promise<string>}
+ */
+export async function reverseIssue({
+  issuer,
+  key,
+  authorization,
+  request,
+  fetch: fetchImpl = globalThis.fetch,
+  allowInsecureLoopback = false,
+} = {}) {
+  const origin = issuerOrigin(issuer, allowInsecureLoopback === true);
+  const match = typeof key === 'string' ? KEY.exec(key) : null;
+  if (!match || !canonical(match[1])) throw new TypeError('The application key is malformed.');
+  if (typeof fetchImpl !== 'function') throw new TypeError('fetch must be a function.');
+  if (typeof authorization !== 'string' || !/^PrivateToken[ \t]/i.test(authorization)
+      || authorization.length > MAX_REVERSE_CHARS || /[\r\n]/.test(authorization)) {
+    throw new TypeError('authorization must be the client\'s PrivateToken Authorization value.');
+  }
+  if (typeof request !== 'string' || request.length > MAX_REVERSE_CHARS
+      || !REVERSE_VALUE.test(request)) {
+    throw new TypeError('request must be the client\'s PrivacyPass-Reverse value.');
+  }
+
+  let response;
+  try {
+    response = await fetchImpl(new URL('/freebird/app/reverse', origin), {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${key}`, Accept: 'application/json',
+        'Content-Type': 'application/json' },
+      body: JSON.stringify({ authorization, request }),
+      redirect: 'error',
+      signal: AbortSignal.timeout(TIMEOUT_MS),
+    });
+  } catch (error) {
+    const timedOut = error?.name === 'TimeoutError';
+    throw new FreebirdError(`The reverse request failed (${timedOut ? 'timeout' : 'network'}).`, {
+      stage: 'reverse', reason: timedOut ? 'timeout' : 'network',
+    });
+  }
+  if (response.status !== 200) {
+    const { status } = response;
+    const retryAfter = status === 429 || status === 503
+      ? parseRetryAfter(response.headers.get('retry-after')) : undefined;
+    await discard(response);
+    throw new FreebirdError(reverseRefusal(status), {
+      stage: 'reverse', status, retryAfter, reason: 'http',
+    });
+  }
+  let text;
+  try {
+    text = await response.text();
+  } catch {
+    throw new FreebirdError('The reverse response could not be read.', {
+      stage: 'reverse', reason: 'network',
+    });
+  }
+  const json = parseJSON(text);
+  const value = json && typeof json === 'object' ? json.response : undefined;
+  if (typeof value !== 'string' || text.length > 2 * MAX_REVERSE_CHARS
+      || !/^[A-Za-z0-9_-]+={0,2}$/.test(value) || !canonicalPadded(value)) {
+    throw new FreebirdError('Invalid reverse response.', {
+      stage: 'reverse', status: 200, reason: 'protocol',
+    });
+  }
+  return `"${value}"`;
+}
+
+function reverseRefusal(status) {
+  if (status === 401) return 'The application key was rejected (HTTP 401).';
+  if (status === 403) return 'The redeemed token is invalid or no longer accepted (HTTP 403).';
+  if (status === 409) return 'The token was already used with a different request (HTTP 409).';
+  if (status === 429) return 'The Issuer is busy or the daily cap was reached (HTTP 429).';
+  return `The reverse request was refused (HTTP ${status}).`;
+}
+
+function canonicalPadded(value) {
+  try {
+    return Buffer.from(value, 'base64url').toString('base64url')
+      .padEnd(Math.ceil(value.replace(/=+$/, '').length / 4) * 4, '=') === value;
+  } catch {
+    return false;
+  }
 }
 
 function refusalMessage(status) {

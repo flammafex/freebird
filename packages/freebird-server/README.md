@@ -140,6 +140,33 @@ when it was redeemed, or prove single spending. Callers must enforce those
 properties and uniqueness themselves, for example by requiring every token
 or nullifier to appear only once in a public set.
 
+## Refund or return tokens after serving a request (reverse flow, experimental)
+
+When the Issuer runs with `reverse_max_tokens`, the application can give a user tokens back in
+the same exchange. nginx forwards the spent token in `Freebird-Redeemed` (uncomment that line
+in the app-protection example) and the client's `PrivacyPass-Reverse` request:
+
+```js
+import { reverseFromHeaders, reverseIssue } from './packages/freebird-server/src/index.mjs';
+
+const reverse = reverseFromHeaders(req.headers);
+if (reverse && requestWasCheap) {
+  const value = await reverseIssue({ issuer: 'https://issuer.example', key: process.env.FREEBIRD_APP_KEY, ...reverse });
+  res.setHeader('PrivacyPass-Reverse', value);
+}
+```
+
+- **Charging:** the Issuer issues at most once per token, returns the identical response to a
+  retry, and charges the application's daily cap once per token.
+- **Errors:** `reverseIssue` throws a `FreebirdError` with stage `reverse` and the HTTP status:
+  - 400: malformed request, or the wrong kind or number of tokens.
+  - 401: rejected key.
+  - 403: invalid token, or a token no longer accepted.
+  - 409: the same token with a different request.
+  - 429: the Issuer is busy or the cap is reached.
+- **Trust:** the Issuer cannot see that nginx spent the token, so it trusts the application to
+  send only tokens that reached it through nginx after `auth_request` succeeded.
+
 ## The tests run without a dependency install
 
 Run `node --test` in this directory. The tests use Node's built-ins, a mocked

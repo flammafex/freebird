@@ -36,6 +36,7 @@ Proof-of-work raises the cost of collecting admissions but does not establish th
 
 Freebird implements generic batched issuance from draft-ietf-privacypass-batched-tokens-10 as an experimental option: one admission can buy up to `batch_size` tokens in one request.
 It also implements scoped tokens with public metadata from draft-ietf-privacypass-public-metadata-issuance-03 as an experimental option: an application can request a code for one scope, such as a ballot, and the resulting token works only at that scope. With the expiration extension, such tokens can carry an expiry and be obtained ahead of use.
+With the reverse flow, an application can refund a spent token or give several back in the same exchange.
 It does not support renewal or a non-consuming token-check endpoint.
 It does not provide a general-purpose browser client, published binaries or packages, a published container image, a Kubernetes manifest, or a production authorization deployment.
 The [roadmap](docs/roadmap.md) lists the Internet-Drafts that Freebird implements and plans to implement next.

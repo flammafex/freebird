@@ -159,6 +159,10 @@ expires at the latest UTC midnight within the maximum. Give every code for
 one scope the same expiry, so that the expiry does not distinguish users.
 Pass the expiry to the user with the code; the browser package needs both.
 
+## Give tokens back after serving a request.
+
+When the operator sets `reverse_max_tokens`, an application can refund a token or give a user several new tokens in the same exchange. This is the reverse flow. The client sends a `PrivacyPass-Reverse` request with its token. nginx forwards it to the application with the spent token in `Freebird-Redeemed`. The application then posts both to `/freebird/app/reverse` with its key and returns the result in its own `PrivacyPass-Reverse` response header. The [server package](integration.md#give-users-tokens-back) does this in one call. The Issuer issues at most once per token, returns the same response to a retry, and charges the daily cap once per token. It trusts the application to send only tokens that nginx has spent.
+
 ## Recovery revokes every application key.
 
 During [stopped recovery](recovery.md), `recover-issuer-admission` revokes

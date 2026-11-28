@@ -1,7 +1,7 @@
 // Route Privacy Pass operations through `./privacypass.mjs` so that type-2 issuance and redemption
 // use the same library.
 import { FreebirdError, protocolError } from './errors.mjs';
-import { encodePaddedBase64url, equalBytes } from './encoding.mjs';
+import { decodePaddedBase64url, encodePaddedBase64url, equalBytes } from './encoding.mjs';
 import { publicVerif, TokenChallenge, Extensions } from './privacypass.mjs';
 import {
   DIRECTORY_PATH, authorizationHeader, checkChallenge, checkDirectory, isAdmissionCode,
@@ -56,13 +56,7 @@ async function obtain(challengeHeader, options, batch) {
     if (!extensions) throw protocolError('admission', 'Expiry requires a scoped metadata token.');
   }
 
-  const directoryURL = new URL(DIRECTORY_PATH, config.origin);
-  const directoryResponse = await send('directory', directoryURL, {
-    headers: { Accept: DIRECTORY_ACCEPT },
-  }, config);
-  if (directoryResponse.status !== 200) throw await refusal('directory', directoryResponse);
-  const directory = checkDirectory(parseJSON(await readText('directory', directoryResponse, DIRECTORY_LIMIT)),
-    directoryURL.href, { allowInsecureLoopback: config.allowInsecureLoopback });
+  const directory = await loadDirectory(config);
   checkChallenge(challenge, spki, directory);
   notify(config, 'challenged');
 
@@ -82,11 +76,7 @@ async function obtain(challengeHeader, options, batch) {
   if (!isAdmissionCode(code)) throw protocolError('admission', 'The admission code is malformed.');
   notify(config, 'admitted');
 
-  const clients = Array.from({ length: batch ? options.count : 1 },
-    () => extensions
-      ? new publicVerif.ClientWithMetadata(publicVerif.PartiallyBlindRSAMode.PSS,
-        Extensions.deserialize(Uint8Array.from(extensions)))
-      : new publicVerif.Client(publicVerif.BlindRSAMode.PSS));
+  const clients = makeClients(extensions, batch ? options.count : 1);
   const responseType = batch ? 'application/private-token-generic-batch-response'
     : 'application/private-token-response';
   let issued;
@@ -119,6 +109,31 @@ async function obtain(challengeHeader, options, batch) {
     throw protocolError('issuance', 'Invalid type-2 token response length.');
   }
   const responses = batch ? parseBatchResponse(responseBytes, clients.length) : [responseBytes];
+  const tokens = await finalizeTokens('issuance', clients, responses, extensions, expires);
+  notify(config, 'issued');
+  return tokens;
+}
+
+async function loadDirectory(config) {
+  const directoryURL = new URL(DIRECTORY_PATH, config.origin);
+  const directoryResponse = await send('directory', directoryURL, {
+    headers: { Accept: DIRECTORY_ACCEPT },
+  }, config);
+  if (directoryResponse.status !== 200) throw await refusal('directory', directoryResponse);
+  return checkDirectory(parseJSON(await readText('directory', directoryResponse, DIRECTORY_LIMIT)),
+    directoryURL.href, { allowInsecureLoopback: config.allowInsecureLoopback });
+}
+
+function makeClients(extensions, count) {
+  return Array.from({ length: count }, () => extensions
+    ? new publicVerif.ClientWithMetadata(publicVerif.PartiallyBlindRSAMode.PSS,
+      Extensions.deserialize(Uint8Array.from(extensions)))
+    : new publicVerif.Client(publicVerif.BlindRSAMode.PSS));
+}
+
+// Finalize each present response with its own blinding state and encode the results as
+// presentable tokens: a string for type 2, or { token, extensions[, expires] } for type 0xDA7A.
+async function finalizeTokens(stage, clients, responses, extensions, expires) {
   const tokens = [];
   for (const [i, response] of responses.entries()) {
     if (response === null) continue;
@@ -126,15 +141,14 @@ async function obtain(challengeHeader, options, batch) {
     try {
       token = await clients[i].finalize(publicVerif.TokenResponse.deserialize(Uint8Array.from(response)));
     } catch {
-      throw protocolError('issuance', 'The token response could not be verified.');
+      throw protocolError(stage, 'The token response could not be verified.');
     }
     const serialized = token.serialize();
-    if (serialized.length !== TOKEN_LENGTH) throw protocolError('issuance', 'Invalid type-2 token length.');
+    if (serialized.length !== TOKEN_LENGTH) throw protocolError(stage, 'Invalid token length.');
     const encoded = encodePaddedBase64url(serialized);
     tokens.push(extensions ? { token: encoded, extensions: encodePaddedBase64url(extensions),
       ...(expires === undefined ? {} : { expires }) } : encoded);
   }
-  notify(config, 'issued');
   return tokens;
 }
 
@@ -168,6 +182,83 @@ export async function fetchWithToken(url, options = {}) {
     });
   }
   return response;
+}
+
+/**
+ * Like `fetchWithToken`, but also asks the application for new tokens in the same exchange
+ * (draft-meunier-privacypass-reverse-flow-07 over the `PrivacyPass-Reverse` header, -http-00).
+ * Resolves to `{ response, tokens }`. `tokens` is empty when the application gives nothing back.
+ *
+ * Options add `reverse: { count }`: 1 to 64 new type-2 tokens, or exactly 1 for a scoped token,
+ * which keeps the redeemed token's scope and expiry. A stored `token` also needs the
+ * `challenge` header it was obtained for. Each new token binds the same challenge as the
+ * redeemed one, so a refunded hourly token is usable only while that challenge is (about an
+ * hour); a fetch-ahead scoped token's fixed challenge keeps its refund valid until it expires.
+ */
+export async function fetchWithReverse(url, options = {}) {
+  const config = configure(options);
+  const count = options.reverse?.count ?? 1;
+  if (!Number.isInteger(count) || count < 1 || count > 64) {
+    throw new TypeError('reverse.count must be an integer from 1 to 64.');
+  }
+  const target = protectedURL(url, config.allowInsecureLoopback);
+  const init = requestInit(options.init);
+  if (init.headers.has('privacypass-reverse')) {
+    throw new TypeError('init.headers must not set PrivacyPass-Reverse.');
+  }
+  let token = options.token;
+  let challengeHeader = options.challenge;
+  if (token !== undefined && typeof challengeHeader !== 'string') {
+    throw new TypeError('A stored token needs the challenge header it was obtained for.');
+  }
+  if (token === undefined) {
+    const first = await send('access', target, init, config);
+    if (first.status !== 401) return { response: first, tokens: [] };
+    challengeHeader = first.headers.get('WWW-Authenticate');
+    await discard(first);
+  }
+  const { bytes, spki } = parsePrivateTokenChallenge(challengeHeader);
+  const challenge = parseChallenge(bytes);
+  // Check the exchange before spending an admission code on a token that cannot use it.
+  if (challenge.tokenType === 55930 && count !== 1) {
+    throw protocolError('reverse', 'A scoped token can be exchanged for exactly one token.');
+  }
+  token ??= await obtainToken(challengeHeader, options);
+  const extensions = typeof token === 'object' ? decodePaddedBase64url(token.extensions) : undefined;
+  if ((challenge.tokenType === 55930) !== Boolean(extensions)) {
+    throw protocolError('reverse', 'The token does not match the challenge type.');
+  }
+  checkChallenge(challenge, spki, await loadDirectory(config));
+  const clients = makeClients(extensions, count);
+  const requests = await Promise.all(clients.map(client =>
+    tokenRequestBytes(client, challenge, spki, extensions?.length ?? 0)));
+  const reverseRequest = count > 1 ? encodeBatchRequests(requests) : requests[0];
+
+  const headers = new Headers(init.headers);
+  headers.set('Authorization', authorizationHeader(token));
+  headers.set('PrivacyPass-Reverse', `"${encodePaddedBase64url(reverseRequest)}"`);
+  const response = await send('access', target, { ...init, headers }, config);
+  if (response.status === 401) {
+    await discard(response);
+    throw new FreebirdError('The Origin refused the token (HTTP 401).', {
+      stage: 'access', status: 401, reason: 'http',
+    });
+  }
+  const header = response.headers.get('PrivacyPass-Reverse');
+  if (header === null) return { response, tokens: [] };
+  const match = /^"?([A-Za-z0-9_-]+={0,2})"?$/.exec(header.trim());
+  let responseBytes;
+  try {
+    responseBytes = decodePaddedBase64url(match[1]);
+  } catch {
+    throw protocolError('reverse', 'Malformed PrivacyPass-Reverse response.');
+  }
+  if (count === 1 && responseBytes.length !== TOKEN_RESPONSE_LENGTH) {
+    throw protocolError('reverse', 'Invalid reverse response length.');
+  }
+  const responses = count > 1 ? parseBatchResponse(responseBytes, count) : [responseBytes];
+  const expires = typeof token === 'object' ? token.expires : undefined;
+  return { response, tokens: await finalizeTokens('reverse', clients, responses, extensions, expires) };
 }
 
 // Fetch only a challenge; do not spend the resulting token at the Origin.

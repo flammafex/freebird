@@ -38,6 +38,7 @@ jobs:
       - run: PYTHONDONTWRITEBYTECODE=1 python3 scripts/test-app-admission.py
       - run: PYTHONDONTWRITEBYTECODE=1 python3 scripts/test-recovery.py
       - run: PYTHONDONTWRITEBYTECODE=1 python3 scripts/test-public-metadata.py
+      - run: PYTHONDONTWRITEBYTECODE=1 python3 scripts/test-reverse-flow.py
 
   deployment-proxy:
     runs-on: ubuntu-24.04

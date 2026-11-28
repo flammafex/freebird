@@ -215,6 +215,19 @@ verification proves only that the Issuer signed the token with a published
 key. It does not show which Origin scope the token was for or that it was
 spent once, so require each token to appear once in your published record.
 
+## Give users tokens back.
+
+With `reverse_max_tokens` set before `setup`, the application can refund a
+token, for example when a request turned out to need few resources, or
+return up to `reverse_max_tokens` new tokens for one spent token. Uncomment
+the `Freebird-Redeemed` line in the template's app-protection example so
+that nginx gives the application the spent token. In the browser,
+`fetchWithReverse` sends the request for new tokens and returns any that the
+application gives back. On the server, `reverseFromHeaders` and
+`reverseIssue` obtain the signed response to return in the
+`PrivacyPass-Reverse` header. A refunded ordinary token is usable for about
+an hour, and a refund of a fetch-ahead scoped token lasts until it expires.
+
 ## Use the packages from a source checkout.
 
 Use the packages from this repository or vendor them at a fixed commit.

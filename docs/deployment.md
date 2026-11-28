@@ -257,6 +257,10 @@ off. To change methods later, stop the Issuer and edit the file:
   The Issuer then accepts experimental generic batches. Each app's daily cap
   then counts batches, not tokens.
 
+**Token refunds** (`reverse_max_tokens`, experimental) need `app_admission`
+and state that `setup` creates. Set the option before `setup` to let
+applications give tokens back through the reverse flow.
+
 **Scoped tokens** (`public_metadata = true`, experimental) cannot be turned
 on later. Set the option in the config file before running `setup`. Setup
 then generates a separate signing key for scoped tokens, which takes from

@@ -78,6 +78,30 @@ to resolve it to one copy. The repository's [demo build](../../demo/web/README.m
 uses esbuild with its own `node_modules` to resolve the dependency for imports
 from the checkout.
 
+## Get tokens back when you redeem one (reverse flow, experimental)
+
+`fetchWithReverse(url, { issuer, admission, reverse: { count }, ...options })` works like
+`fetchWithToken`, and also sends a `PrivacyPass-Reverse` request with the token
+(draft-meunier-privacypass-reverse-flow-07, HTTP transport -http-00). It resolves to
+`{ response, tokens }`. If the application decides to refund the token, or to give
+several back, `tokens` holds the new ones; otherwise it is empty.
+
+```js
+import { fetchWithReverse } from './src/index.mjs';
+const { response, tokens } = await fetchWithReverse('https://app.example/api', {
+  issuer: 'https://issuer.example', admission: () => getCode(), reverse: { count: 1 },
+});
+// Present tokens[0] later with `fetchWithReverse(url, { token: tokens[0], challenge, ... })`.
+```
+
+- `count` is 1 to 64 for ordinary tokens and exactly 1 for a scoped token, which keeps the
+  redeemed token's scope and expiry.
+- Each new token binds the same challenge as the token that was redeemed. A refunded
+  ordinary token is therefore usable only while that challenge is accepted, about an hour.
+  A fetch-ahead scoped token's refund lasts until it expires.
+- To present a stored token, pass `token` and the `challenge` header it was obtained for.
+- A malformed reply throws a `FreebirdError` with stage `reverse`. The request is not retried.
+
 ## One call obtains a token and retries a challenged request
 
 Import `fetchWithToken` to request a protected resource.
