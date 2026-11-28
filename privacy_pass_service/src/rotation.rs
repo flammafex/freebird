@@ -12,7 +12,7 @@
 use crate::{
     config::Config,
     follow::hex,
-    key_store::{KeyState, KeyStore},
+    key_store::{KeyKind, KeyState, KeyStore, MetadataKeyStore, Store},
     origin::{Origin, OriginKeyState},
 };
 use anyhow::{bail, ensure, Context, Result};
@@ -44,6 +44,10 @@ pub struct Report {
     pub started: Option<([u8; 32], u64)>,
     /// A rotation that was already scheduled, with its start time.
     pub pending: Option<([u8; 32], u64)>,
+    pub metadata_retired_issuer: Vec<[u8; 32]>,
+    pub metadata_retired_origin: Vec<[u8; 32]>,
+    pub metadata_started: Option<([u8; 32], u64)>,
+    pub metadata_pending: Option<([u8; 32], u64)>,
 }
 
 /// Returns the first whole hour at least `notice` plus the margin after `now`.
@@ -65,10 +69,78 @@ fn origin_db(config: &Config) -> PathBuf {
 /// Retires due keys on both roles and, if `start`, begins a rotation unless one is pending.
 /// Both services must be stopped, because every step takes the role's lifetime lock.
 pub fn advance(config: &Config, now: u64, start: bool) -> Result<Report> {
-    let mut report = Report::default();
-    let origin = origin_db(config);
+    advance_with_metadata_stage(config, now, start, |store, now| {
+        eprintln!("Generating public metadata key; this can take a minute.");
+        store.stage(now)
+    })
+}
+
+fn advance_with_metadata_stage(
+    config: &Config,
+    now: u64,
+    start: bool,
+    stage: impl FnOnce(&MetadataKeyStore, u64) -> Result<[u8; 32]>,
+) -> Result<Report> {
     let store = KeyStore::open(issuer_db(config))
         .context("cannot open the Issuer's keys; stop the Issuer first")?;
+    let metadata = if config.public_metadata {
+        Some(MetadataKeyStore::open(config.issuer_state.join("issuer-metadata-keys.sqlite"))
+            .context("cannot open metadata Issuer keys; stop the Issuer and initialize metadata state before rotating")?)
+    } else {
+        None
+    };
+    let scheduled = |keys: Vec<crate::key_store::KeyRecord>| {
+        keys.into_iter()
+            .find(|key| key.state == KeyState::Scheduled)
+            .and_then(|key| key.activation_hour)
+            .map(|hour| hour * HOUR)
+    };
+    let normal_at = scheduled(store.manifest(now)?.keys);
+    let metadata_at = metadata
+        .as_ref()
+        .map(|store| store.manifest(now).map(|manifest| scheduled(manifest.keys)))
+        .transpose()?
+        .flatten();
+    if let (Some(a), Some(b)) = (normal_at, metadata_at) {
+        ensure!(a == b, "type-2 and metadata keys are pending at different UTC Unix seconds ({a} and {b}); keep the current schedules and run rotate again after {} to rotate both series together", a.max(b).saturating_add(ORIGIN_RETIRE_AFTER));
+    }
+    let at = normal_at
+        .or(metadata_at)
+        .unwrap_or_else(|| activation_for(now, config.key_notice));
+    if start && metadata.is_some() && normal_at.is_some() != metadata_at.is_some() {
+        let (pending, missing) = if normal_at.is_some() {
+            ("type-2", "metadata")
+        } else {
+            ("metadata", "type-2")
+        };
+        ensure!(at >= now.saturating_add(config.key_notice),
+            "the {pending} key is already scheduled for {at} UTC Unix seconds, too soon to give the {missing} key {} hours' notice; run rotate again after {} to rotate both series", config.key_notice / HOUR, at.saturating_add(ORIGIN_RETIRE_AFTER));
+    }
+    let origin = origin_db(config);
+    let mut report = advance_series(&store, config, now, start, at, |store, now| {
+        store.stage(now)
+    })?;
+    if let Some(metadata) = metadata {
+        let extra = advance_series(&metadata, config, now, start, at, stage)?;
+        report.metadata_retired_issuer = extra.retired_issuer;
+        report.metadata_retired_origin = extra.retired_origin;
+        report.metadata_started = extra.started;
+        report.metadata_pending = extra.pending;
+        agree(&metadata, &origin, now)?;
+    }
+    Ok(report)
+}
+
+fn advance_series<K: KeyKind>(
+    store: &Store<K>,
+    config: &Config,
+    now: u64,
+    start: bool,
+    activation: u64,
+    stage: impl FnOnce(&Store<K>, u64) -> Result<[u8; 32]>,
+) -> Result<Report> {
+    let mut report = Report::default();
+    let origin = origin_db(config);
     Origin::status(&origin, now).context("cannot open the Origin's keys; stop the Origin first")?;
 
     // The Issuer stops signing with a superseded key when its successor starts. Remove its
@@ -83,11 +155,14 @@ pub fn advance(config: &Config, now: u64, start: bool) -> Result<Report> {
     }
     // The Origin keeps accepting the superseded key's tokens for 300 seconds, then waits 120 more.
     for key in Origin::status(&origin, now)?.keys {
+        if key.token_type != K::TOKEN_TYPE {
+            continue;
+        }
         let due = key
             .issuance_end
             .is_some_and(|end| now >= end.saturating_add(ORIGIN_RETIRE_AFTER));
         if key.state == OriginKeyState::Verifying && due {
-            Origin::retire_key(&origin, key.key_id, now)
+            Origin::retire_key_typed(&origin, K::TOKEN_TYPE, key.key_id, now)
                 .with_context(|| format!("cannot retire Origin key {}", hex(&key.key_id)))?;
             report.retired_origin.push(key.key_id);
         }
@@ -114,7 +189,7 @@ pub fn advance(config: &Config, now: u64, start: bool) -> Result<Report> {
         if let Some(key) = Origin::status(&origin, now)?
             .keys
             .iter()
-            .find(|key| key.state == OriginKeyState::Verifying)
+            .find(|key| key.token_type == K::TOKEN_TYPE && key.state == OriginKeyState::Verifying)
         {
             let ready = key
                 .issuance_end
@@ -125,11 +200,11 @@ pub fn advance(config: &Config, now: u64, start: bool) -> Result<Report> {
         let (key_id, spki) = match staged {
             Some(key) => (key.key_id, key.spki.clone()),
             None => {
-                let key_id = store.stage(now).context("cannot stage a new Issuer key")?;
+                let key_id = stage(store, now).context("cannot stage a new Issuer key")?;
                 (key_id, store.spki(key_id)?)
             }
         };
-        let at = activation_for(now, config.key_notice);
+        let at = activation;
         report.started = Some((key_id, at));
         Some((key_id, spki, at, true))
     } else {
@@ -145,13 +220,13 @@ pub fn advance(config: &Config, now: u64, start: bool) -> Result<Report> {
         {
             Some(key) if key.activation_hour.saturating_mul(HOUR) == at => {}
             Some(key) if key.state == OriginKeyState::Installed => {
-                Origin::install_key(&origin, &spki, key_id, at, now)?
+                Origin::install_key_typed(&origin, K::TOKEN_TYPE, &spki, key_id, at, now)?
             }
             Some(_) => bail!(
                 "the Origin already uses key {} with a different start time",
                 hex(&key_id)
             ),
-            None => Origin::install_key(&origin, &spki, key_id, at, now)
+            None => Origin::install_key_typed(&origin, K::TOKEN_TYPE, &spki, key_id, at, now)
                 .with_context(|| format!("cannot install key {} on the Origin", hex(&key_id)))?,
         }
         if schedule {
@@ -161,16 +236,21 @@ pub fn advance(config: &Config, now: u64, start: bool) -> Result<Report> {
             ensure!(scheduled == key_id, "the Issuer scheduled a different key");
         }
     }
-    agree(&store, &origin, now)?;
+    agree(store, &origin, now)?;
     Ok(report)
 }
 
 /// Requires the two roles to agree: the Issuer's active key is the Origin's advertised key,
 /// and a scheduled Issuer key is installed on the Origin for the same hour.
-fn agree(store: &KeyStore, origin: &Path, now: u64) -> Result<()> {
+fn agree<K: KeyKind>(store: &Store<K>, origin: &Path, now: u64) -> Result<()> {
     let manifest = store.manifest(now)?;
     let status = Origin::status(origin, now)?;
-    let find = |id: &[u8; 32]| status.keys.iter().find(|key| key.key_id == *id);
+    let find = |id: &[u8; 32]| {
+        status
+            .keys
+            .iter()
+            .find(|key| key.token_type == K::TOKEN_TYPE && key.key_id == *id)
+    };
     for key in &manifest.keys {
         match key.state {
             KeyState::Active => ensure!(
@@ -198,7 +278,7 @@ fn integer(value: i64) -> Result<u64> {
 
 /// Reads one role's key history the way `scripts/recovery-catalog.py` does, from a read-only
 /// connection that sees committed WAL changes. It works while the service runs.
-fn history(path: &Path, issuer: bool) -> Result<Vec<Value>> {
+fn history(path: &Path, issuer: bool, expected_version: i64) -> Result<Vec<Value>> {
     let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
         .with_context(|| format!("cannot read {}", path.display()))?;
     let integrity: String = db.query_row("PRAGMA integrity_check", [], |row| row.get(0))?;
@@ -212,10 +292,7 @@ fn history(path: &Path, issuer: bool) -> Result<Vec<Value>> {
         [],
         |row| row.get(0),
     )?;
-    ensure!(
-        version == if issuer { 2 } else { 3 },
-        "unsupported key store version"
-    );
+    ensure!(version == expected_version, "unsupported key store version");
     let query = if issuer {
         "SELECT key_id, spki, activation_hour, pkcs8 IS NOT NULL FROM keys"
     } else {
@@ -261,11 +338,16 @@ fn history(path: &Path, issuer: bool) -> Result<Vec<Value>> {
 /// Returns the catalog document for a pair of key stores, in the format of
 /// `scripts/recovery-catalog.py record`.
 pub fn catalog(issuer_db: &Path, origin_db: &Path) -> Result<Value> {
-    Ok(json!({
+    let mut catalog = json!({
         "format_version": 1,
-        "issuer": history(issuer_db, true)?,
-        "origin": history(origin_db, false)?,
-    }))
+        "issuer": history(issuer_db, true, 2)?,
+        "origin": history(origin_db, false, 3)?,
+    });
+    let metadata = issuer_db.with_file_name("issuer-metadata-keys.sqlite");
+    if metadata.try_exists()? {
+        catalog["issuer_metadata"] = json!(history(&metadata, true, 55930)?);
+    }
+    Ok(catalog)
 }
 
 fn sync_dir(path: &Path) -> Result<()> {
@@ -389,16 +471,28 @@ fn hours(entries: &Value) -> Vec<(u64, &Value)> {
 
 /// Reports whether a key retirement is due at `now` in a catalog document.
 pub fn retirement_due(catalog: &Value, now: u64) -> bool {
+    retirement_due_for(catalog, now, true)
+}
+
+fn retirement_due_for(catalog: &Value, now: u64, metadata: bool) -> bool {
     let started = |hour: u64| hour.saturating_mul(HOUR) <= now;
-    let issuer = hours(&catalog["issuer"]);
-    let issuer_due = issuer.iter().any(|(hour, key)| {
-        key["has_private"] == true && issuer.iter().any(|(next, _)| next > hour && started(*next))
-    });
+    let issuer_due = ["issuer", "issuer_metadata"]
+        .into_iter()
+        .filter(|series| metadata || *series == "issuer")
+        .any(|series| {
+            let issuer = hours(&catalog[series]);
+            issuer.iter().any(|(hour, key)| {
+                key["has_private"] == true
+                    && issuer.iter().any(|(next, _)| next > hour && started(*next))
+            })
+        });
     let origin = hours(&catalog["origin"]);
     let origin_due = origin.iter().any(|(hour, key)| {
-        key["retired"] == false
+        (metadata || key["token_type"] == 2)
+            && key["retired"] == false
             && origin.iter().any(|(next, other)| {
-                next > hour
+                other["token_type"] == key["token_type"]
+                    && next > hour
                     && other["retired"] == false
                     && next
                         .saturating_mul(HOUR)
@@ -414,7 +508,7 @@ pub fn retirement_due(catalog: &Value, now: u64) -> bool {
 pub fn due(config: &Config, root: &Path, now: u64) -> Result<bool> {
     let live = catalog(&issuer_db(config), &origin_db(config))?;
     let recorded = latest_backup(root)?.map(|(_, catalog)| catalog);
-    Ok(recorded.as_ref() != Some(&live) || retirement_due(&live, now))
+    Ok(recorded.as_ref() != Some(&live) || retirement_due_for(&live, now, config.public_metadata))
 }
 
 #[cfg(test)]
@@ -458,6 +552,148 @@ mod tests {
     }
 
     const T0: u64 = 500_000 * HOUR + 1234;
+
+    fn metadata_key(second: bool) -> freebird_crypto::public_metadata::MetadataSecretKey {
+        let der: &[u8] = if second {
+            include_bytes!(
+                "../../common/test-fixtures/privacy-pass/freebird-test-metadata-key-1.pk8"
+            )
+        } else {
+            include_bytes!(
+                "../../common/test-fixtures/privacy-pass/partially-blind-rsa-02-test-key.pk8"
+            )
+        };
+        freebird_crypto::public_metadata::MetadataSecretKey::from_pkcs8(der).unwrap()
+    }
+
+    fn metadata_fixture() -> (tempfile::TempDir, Config) {
+        let (dir, mut config) = fixture();
+        config.public_metadata = true;
+        let secret = metadata_key(false);
+        let public = secret.public_key().unwrap();
+        MetadataKeyStore::initialize_with_key_at(
+            config.issuer_state.join("issuer-metadata-keys.sqlite"),
+            secret,
+            T0,
+        )
+        .unwrap();
+        Origin::install_first_key(
+            origin_db(&config),
+            55930,
+            public.to_spki(),
+            public.key_id(),
+            T0 / HOUR * HOUR,
+            T0,
+        )
+        .unwrap();
+        (dir, config)
+    }
+
+    #[test]
+    fn metadata_rotation_shares_start_retires_both_and_backs_up_both_series() {
+        let _spawn_guard = crate::SPAWN_LOCK.blocking_read();
+        let (dir, config) = metadata_fixture();
+        let root = dir.path().join("backups");
+        DirBuilder::new().mode(0o700).create(&root).unwrap();
+        let report = advance_with_metadata_stage(&config, T0, true, |store, now| {
+            store.stage_key(now, metadata_key(true))
+        })
+        .unwrap();
+        let at = report.started.unwrap().1;
+        assert_eq!(report.metadata_started.unwrap().1, at);
+        let backup_path = backup(&config, &root, T0).unwrap();
+        assert!(backup_path
+            .join("issuer-state/issuer-metadata-keys.sqlite")
+            .is_file());
+        let catalog = catalog(&issuer_db(&config), &origin_db(&config)).unwrap();
+        assert_eq!(catalog["issuer"].as_array().unwrap().len(), 2);
+        assert_eq!(catalog["issuer_metadata"].as_array().unwrap().len(), 2);
+        let origin = catalog["origin"].as_array().unwrap();
+        assert_eq!(
+            origin
+                .iter()
+                .filter(|key| key["token_type"] == 55930)
+                .count(),
+            2
+        );
+        let mut metadata_issuer_only = catalog.clone();
+        metadata_issuer_only["issuer"] = json!([]);
+        metadata_issuer_only["origin"] = json!([]);
+        assert!(retirement_due(&metadata_issuer_only, at));
+        assert!(!retirement_due_for(&metadata_issuer_only, at, false));
+        assert!(!due(&config, &root, at - 1).unwrap());
+        let early = advance(&config, at, false).unwrap();
+        assert_eq!(early.retired_issuer.len(), 1);
+        assert_eq!(early.metadata_retired_issuer.len(), 1);
+        assert!(early.retired_origin.is_empty() && early.metadata_retired_origin.is_empty());
+        let now = at + ORIGIN_RETIRE_AFTER;
+        let normal_old = origin
+            .iter()
+            .find(|key| key["token_type"] == 2 && key["activation_hour"] == 0)
+            .unwrap();
+        let normal_old: [u8; 32] = core::array::from_fn(|i| {
+            u8::from_str_radix(
+                &normal_old["key_id"].as_str().unwrap()[2 * i..2 * i + 2],
+                16,
+            )
+            .unwrap()
+        });
+        Origin::retire_key(origin_db(&config), normal_old, now).unwrap();
+        backup(&config, &root, now).unwrap();
+        let live = super::catalog(&issuer_db(&config), &origin_db(&config)).unwrap();
+        assert!(!retirement_due_for(&live, now, false));
+        assert!(
+            due(&config, &root, now).unwrap(),
+            "metadata-only Origin work is due"
+        );
+        let late = advance(&config, now, false).unwrap();
+        assert!(late.retired_origin.is_empty());
+        assert_eq!(late.metadata_retired_origin.len(), 1);
+        backup(&config, &root, now + 1).unwrap();
+        assert!(!due(&config, &root, now + 1).unwrap());
+    }
+
+    #[test]
+    fn interrupted_metadata_rotation_uses_existing_start_and_errors_explain_recovery() {
+        let _spawn_guard = crate::SPAWN_LOCK.blocking_read();
+        let (_dir, config) = metadata_fixture();
+        let at = activation_for(T0, config.key_notice);
+        {
+            let store = KeyStore::open(issuer_db(&config)).unwrap();
+            store.stage(T0).unwrap();
+            store.schedule_activation(at, T0).unwrap();
+        }
+        let report = advance_with_metadata_stage(&config, T0, true, |store, now| {
+            store.stage_key(now, metadata_key(true))
+        })
+        .unwrap();
+        assert_eq!(report.metadata_started.unwrap().1, at);
+        assert_eq!(report.pending.unwrap().1, at);
+        // A deliberately inconsistent pending start must never be silently rewritten.
+        MetadataKeyStore::open(config.issuer_state.join("issuer-metadata-keys.sqlite"))
+            .unwrap()
+            .schedule_activation(at + HOUR, T0)
+            .unwrap();
+        let error = advance(&config, T0, true).unwrap_err().to_string();
+        assert!(
+            error.contains("different UTC Unix seconds")
+                && error.contains("run rotate again after")
+        );
+        let (_dir, config) = metadata_fixture();
+        {
+            let store = KeyStore::open(issuer_db(&config)).unwrap();
+            store.stage(T0).unwrap();
+            store
+                .schedule_activation((T0 / HOUR + 1) * HOUR, T0)
+                .unwrap();
+        }
+        let error = advance(&config, T0, true).unwrap_err().to_string();
+        assert!(
+            error.contains("too soon")
+                && error.contains("metadata")
+                && error.contains("run rotate again after")
+        );
+    }
 
     #[test]
     fn activation_is_the_first_whole_hour_after_notice_and_margin() {

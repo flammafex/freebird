@@ -230,6 +230,31 @@ mod tests {
     }
 
     #[test]
+    fn mixed_chain_matches_javascript_vector() {
+        let entries = vec![
+            Entry {
+                token_type: 2,
+                spki: b"a".to_vec(),
+                not_before: 0,
+            },
+            Entry {
+                token_type: 0xDA7A,
+                spki: b"b".to_vec(),
+                not_before: 3600,
+            },
+        ];
+        let values = chain("issuer.test", &entries);
+        assert_eq!(
+            hex(&values[0]),
+            "ac8aa195d27e89b43cc352a6c0717d6a8e038dcf602d7e047bb90c4900127609"
+        );
+        assert_eq!(
+            hex(&values[1]),
+            "f2d20633b0760ca2331ae57c73d79a3ee20e238cfb8cca221b0bec5e9e70b3eb"
+        );
+    }
+
+    #[test]
     fn document_lists_keys_chain_values_and_head() {
         let entries = vec![Entry {
             token_type: 2,

@@ -61,6 +61,11 @@ test('directory keys: one current key, or a scheduled key with not-before follow
   assert.throws(() => usableKeys([], 1000));
   assert.throws(() => usableKeys([current, current, current], 1000));
   assert.throws(() => usableKeys([{ ...current, 'token-type': 1 }], 1000));
+  // Type 0xDA7A keys are skipped for type 2 and selected on request.
+  const metadata = { ...current, 'token-type': 55930, 'token-key': 'BwgJ' };
+  assert.deepEqual(usableKeys([scheduled, current, metadata], 1000), [Buffer.from([4, 5, 6])]);
+  assert.deepEqual(usableKeys([current, metadata], 1000, 55930), [Buffer.from([7, 8, 9])]);
+  assert.throws(() => usableKeys([metadata], 1000));
   for (const notBefore of ['1000', -1, 1.5, null]) {
     assert.throws(() => usableKeys([{ ...scheduled, 'not-before': notBefore }, current], 1000));
   }

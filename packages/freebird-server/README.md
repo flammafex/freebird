@@ -68,6 +68,25 @@ but the advisory for its transitive `sjcl` dependency remains unresolved:
 
 ## Verify published key history and tokens offline
 
+### Experimental scoped admission and metadata tokens
+
+`requestAdmission({ issuer, key, scope, ...options })` accepts an optional
+scope of 1–128 visible ASCII bytes. It sends `Freebird-Scope` and requires
+the response's scope to match before returning the admission code.
+
+`verifyKeyHistory(doc, options)` accepts both type 2 and 0xDA7A (55930),
+ordered by activation time then token type. Returned keys include
+`tokenType`; `issuanceEnd` is the next activation in that same series.
+The chain binds each entry's own token type.
+
+`verifyTokenOffline(token, history, { at?, extensions? })` also verifies
+0xDA7A signatures. Supply the serialized Freebird scope Extensions as
+`Uint8Array` bytes or canonical padded base64url in `extensions`. It
+derives the metadata-dependent public exponent with HKDF-SHA384 and
+checks RSA-PSS/SHA-384 with a 48-byte salt over the prefixed message.
+Missing, malformed or changed extensions are rejected. These experimental
+tokens retain the verification and single-spend limitations below.
+
 ```js
 import {
   fetchKeyHistory, verifyKeyHistory, verifyTokenOffline,

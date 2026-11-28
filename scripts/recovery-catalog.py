@@ -38,7 +38,7 @@ def blob(value, length=None):
     require(len(value) == length if length is not None else 0 < len(value) <= 65536)
 
 
-def history(path, issuer):
+def history(path, issuer, version_expected=None):
     # Use `mode=ro` so that committed changes in the write-ahead log stay visible.
     connection = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)
     try:
@@ -50,7 +50,7 @@ def history(path, issuer):
         require(len(metadata) == 1)
         singleton, version, high_water = metadata[0]
         require(type(singleton) is int and singleton == 1)
-        require(type(version) is int and version == (2 if issuer else 3))
+        require(type(version) is int and version == (version_expected if version_expected is not None else (2 if issuer else 3)))
         integer(high_water)
         query = ("SELECT key_id, spki, activation_hour, "
                  "typeof(pkcs8), length(pkcs8) FROM keys" if issuer else
@@ -108,6 +108,9 @@ def run(action, issuer, origin, catalog):
         require(not catalog.is_relative_to(state.parent))
     expected = dict(format_version=1, issuer=history(issuer, True),
                     origin=history(origin, False))
+    metadata = issuer.with_name("issuer-metadata-keys.sqlite")
+    if metadata.exists():
+        expected["issuer_metadata"] = history(metadata, True, 55930)
     if action == "record":
         data = (json.dumps(expected, sort_keys=True, indent=2) + "\n").encode()
         fd = os.open(catalog, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)

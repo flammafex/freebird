@@ -2,7 +2,7 @@
 // use the same library.
 import { FreebirdError, protocolError } from './errors.mjs';
 import { encodePaddedBase64url, equalBytes } from './encoding.mjs';
-import { publicVerif, TokenChallenge } from './privacypass.mjs';
+import { publicVerif, TokenChallenge, Extensions } from './privacypass.mjs';
 import {
   DIRECTORY_PATH, authorizationHeader, checkChallenge, checkDirectory, isAdmissionCode,
   parseJSON, parsePrivateTokenChallenge, transportAllowed,
@@ -25,7 +25,7 @@ export { authorizationHeader };
  *
  * Rejecting an unverified challenge prevents the client from solving a proof or spending a code for it.
  * Pass `admission` as a code or as a function that returns a code. The function is called at most once.
- * On success, the promise resolves to a token encoded as padded base64url.
+ * Type 2 returns padded base64url; metadata returns { token, extensions } in that encoding.
  */
 export async function obtainToken(challengeHeader, options = {}) {
   return (await obtain(challengeHeader, options, false))[0];
@@ -44,8 +44,11 @@ async function obtain(challengeHeader, options, batch) {
   if (typeof admission !== 'string' && typeof admission !== 'function') {
     throw new TypeError('admission must be an admission code string or a function that returns one.');
   }
-  const { bytes, spki } = parsePrivateTokenChallenge(challengeHeader);
+  const { bytes, spki, extensions } = parsePrivateTokenChallenge(challengeHeader);
   const challenge = parseChallenge(bytes);
+  if (batch && extensions) {
+    throw protocolError('issuance', 'Batching metadata tokens is not supported.');
+  }
 
   const directoryURL = new URL(DIRECTORY_PATH, config.origin);
   const directoryResponse = await send('directory', directoryURL, {
@@ -62,12 +65,16 @@ async function obtain(challengeHeader, options, batch) {
   notify(config, 'admitted');
 
   const clients = Array.from({ length: batch ? options.count : 1 },
-    () => new publicVerif.Client(publicVerif.BlindRSAMode.PSS));
+    () => extensions
+      ? new publicVerif.ClientWithMetadata(publicVerif.PartiallyBlindRSAMode.PSS,
+        Extensions.deserialize(Uint8Array.from(extensions)))
+      : new publicVerif.Client(publicVerif.BlindRSAMode.PSS));
   const responseType = batch ? 'application/private-token-generic-batch-response'
     : 'application/private-token-response';
   let issued;
   try {
-    const requests = await Promise.all(clients.map(client => tokenRequestBytes(client, challenge, spki)));
+    const requests = await Promise.all(clients.map(client =>
+      tokenRequestBytes(client, challenge, spki, extensions?.length ?? 0)));
     const body = batch ? encodeBatchRequests(requests) : requests[0];
     issued = await send('issuance', directory.requestURL, {
       method: 'POST',
@@ -105,7 +112,8 @@ async function obtain(challengeHeader, options, batch) {
     }
     const serialized = token.serialize();
     if (serialized.length !== TOKEN_LENGTH) throw protocolError('issuance', 'Invalid type-2 token length.');
-    tokens.push(encodePaddedBase64url(serialized));
+    const encoded = encodePaddedBase64url(serialized);
+    tokens.push(extensions ? { token: encoded, extensions: encodePaddedBase64url(extensions) } : encoded);
   }
   notify(config, 'issued');
   return tokens;
@@ -156,13 +164,13 @@ function parseChallenge(bytes) {
     throw protocolError('challenge', 'The Origin sent a non-canonical token challenge.');
   }
   // Reject unsupported token types before making a request to the Issuer.
-  if (challenge.tokenType !== 2) {
+  if (![2, 55930].includes(challenge.tokenType)) {
     throw protocolError('challenge', 'Expected an RFC 9578 type-2 challenge.');
   }
   return challenge;
 }
 
-async function tokenRequestBytes(client, challenge, spki) {
+async function tokenRequestBytes(client, challenge, spki, extensionLength = 0) {
   let request;
   try {
     request = await client.createTokenRequest(challenge, spki);
@@ -170,7 +178,7 @@ async function tokenRequestBytes(client, challenge, spki) {
     throw protocolError('issuance', 'The token request could not be created.');
   }
   const body = request.serialize();
-  if (body.length !== TOKEN_REQUEST_LENGTH) throw protocolError('issuance', 'Invalid type-2 request length.');
+  if (body.length !== TOKEN_REQUEST_LENGTH + extensionLength) throw protocolError('issuance', 'Invalid token request length.');
   return body;
 }
 

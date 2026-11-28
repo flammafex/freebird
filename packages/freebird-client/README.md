@@ -1,5 +1,25 @@
 # The Freebird browser package obtains and redeems type-2 tokens
 
+## Scoped tokens with public metadata (experimental)
+
+`obtainToken(challengeHeader, options)` now dispatches on token type. For
+0xDA7A it validates exactly one Freebird scope extension and uses
+`ClientWithMetadata` in PSS mode. The return value is
+`{ token, extensions }`, both canonical padded base64url strings; type-2
+calls still return a token string. Pass either result to
+`authorizationHeader(result)`. `fetchWithToken(url, options)` handles both
+forms automatically, including the `extensions` authorization parameter.
+Directory keys are checked against the matching token-type series and
+future keys are not usable. The admission code must authorize that scope.
+HTTP 400/403 surface as issuance errors with the HTTP status; codes and
+tokens are never logged. `obtainTokens` rejects metadata batching with a
+`FreebirdError` before requesting admission.
+
+The optional live interoperability command is:
+`node interop/ts/issue.mjs ISSUER_LOOPBACK SCOPED_ORIGIN_URL INVITATION_FILE OUTPUT_DIR --metadata SCOPE`.
+This metadata-only mode uses the scoped code in `INVITATION_FILE` and checks
+issuance, redemption and replay. It is not enabled by the ordinary harness.
+
 ## Obtain several tokens with one admission
 
 `obtainTokens(challengeHeader, { issuer, admission, count, ...options })`

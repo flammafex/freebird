@@ -876,6 +876,31 @@ fn rotate(path: &str, start: bool) -> Result<()> {
             public_id(&key)
         ));
     }
+    for key in &report.metadata_retired_issuer {
+        summary.push_str(&format!(
+            "Retired metadata Issuer key: {}\n",
+            public_id(key)
+        ));
+    }
+    for key in &report.metadata_retired_origin {
+        summary.push_str(&format!(
+            "Retired metadata Origin key: {}\n",
+            public_id(key)
+        ));
+    }
+    if let Some((key, at)) = report.metadata_started {
+        summary.push_str(&format!(
+            "Started metadata rotation: key {} starts at {at}, in {} seconds\n",
+            public_id(&key),
+            at - now
+        ));
+    }
+    if let Some((key, at)) = report.metadata_pending {
+        summary.push_str(&format!(
+            "Pending metadata rotation: key {} starts at {at}\n",
+            public_id(&key)
+        ));
+    }
     if report == rotation::Report::default() {
         summary.push_str("Nothing to retire or start.\n");
     }
@@ -889,7 +914,12 @@ fn rotate(path: &str, start: bool) -> Result<()> {
         dir.display(),
         dir.join("key-history.json").display()
     ));
-    if let Some((_, at)) = report.started.or(report.pending) {
+    if let Some((_, at)) = report
+        .started
+        .or(report.pending)
+        .or(report.metadata_started)
+        .or(report.metadata_pending)
+    {
         summary.push_str(&format!(
             "Next: start both services. Run retire after {} to retire the old keys and back up \
              again; the freebird-retire timer does this.\n",

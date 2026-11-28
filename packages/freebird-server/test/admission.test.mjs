@@ -8,6 +8,16 @@ import { FreebirdError, requestAdmission } from '../src/index.mjs';
 const ISSUER = 'https://issuer.example:8443';
 const KEY = `fba_${randomBytes(32).toString('base64url')}`;
 const CODE = randomBytes(32).toString('base64url');
+
+test('scoped admission sends scope and requires the matching response', async () => {
+  const fetch = async (url, init) => {
+    assert.equal(init.headers['Freebird-Scope'], 'ballot:42');
+    return Response.json({ admission: CODE, scope: 'ballot:42' });
+  };
+  assert.equal(await requestAdmission({ issuer: ISSUER, key: KEY, scope: 'ballot:42', fetch }), CODE);
+  await assert.rejects(requestAdmission({ issuer: ISSUER, key: KEY, scope: 'ballot:42',
+    fetch: async () => Response.json({ admission: CODE, scope: 'other' }) }));
+});
 assert.equal(KEY.length, 47);
 assert.equal(CODE.length, 43);
 

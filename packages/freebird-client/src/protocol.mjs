@@ -58,7 +58,7 @@ export function parsePrivateTokenChallenge(header) {
     const match = /^[ \t]*([a-z-]+)[ \t]*=[ \t]*(?:"([^"]+)"|([0-9]+))[ \t]*$/i.exec(part);
     if (!match) throw protocolError('challenge', 'Malformed PrivateToken parameter.');
     const name = match[1].toLowerCase();
-    if (!['challenge', 'token-key', 'max-age'].includes(name) || parameters.has(name)) {
+    if (!['challenge', 'token-key', 'extensions', 'max-age'].includes(name) || parameters.has(name)) {
       throw protocolError('challenge', 'Unknown or duplicate PrivateToken parameter.');
     }
     if (name !== 'max-age' && match[2] === undefined) {
@@ -70,13 +70,33 @@ export function parsePrivateTokenChallenge(header) {
     }
     parameters.set(name, value);
   }
+  const bytes = decodeOr('challenge', parameters.get('challenge'), 'Malformed PrivateToken challenge.');
+  const metadata = bytes[0] === 0xda && bytes[1] === 0x7a;
+  let extensions;
+  if (metadata || parameters.has('extensions')) {
+    extensions = decodeOr('challenge', parameters.get('extensions'), 'Missing or malformed scope extensions.');
+    scopeFromExtensions(extensions);
+    if (!metadata) throw protocolError('challenge', 'Extensions require a metadata token challenge.');
+  }
   return {
-    bytes: decodeOr('challenge', parameters.get('challenge'), 'Malformed PrivateToken challenge.'),
+    bytes,
     spki: decodeOr('challenge', parameters.get('token-key'), 'Malformed PrivateToken token key.'),
+    ...(extensions ? { extensions } : {}),
   };
 }
 
-// `tokenKeys` lists only the type-2 keys usable at `now` (Unix seconds). RFC 9578 Section 4 allows
+export function scopeFromExtensions(bytes) {
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  if (bytes.length < 7 || bytes.length > 134 || view.getUint16(0) !== bytes.length - 2
+      || view.getUint16(2) !== 0xfb01 || view.getUint16(4) !== bytes.length - 6
+      || !bytes.subarray(6).every(b => b >= 0x21 && b <= 0x7e)) {
+    throw protocolError('challenge', 'Expected exactly one valid Freebird scope extension.');
+  }
+  return new TextDecoder().decode(bytes.subarray(6));
+}
+
+// `tokenKeys` and `metadataKeys` list their own series' usable keys at `now` (Unix seconds).
+// RFC 9578 Section 4 allows
 // a scheduled key with a future `not-before` time before the current key, so that key is not usable yet.
 export function checkDirectory(json, directoryURL, { allowInsecureLoopback = false, now = Date.now() / 1000 } = {}) {
   const directory = new URL(directoryURL);
@@ -102,26 +122,30 @@ export function checkDirectory(json, directoryURL, { allowInsecureLoopback = fal
     throw protocolError('directory', 'Missing directory token keys.');
   }
   const tokenKeys = [];
-  for (const key of json['token-keys'].filter(key => key && key['token-type'] === 2)) {
+  const metadataKeys = [];
+  for (const key of json['token-keys'].filter(key => key && [2, 55930].includes(key['token-type']))) {
     const spki = decodeOr('directory', key['token-key'], 'The directory has a malformed token key.');
     const notBefore = key['not-before'];
     if (notBefore !== undefined && !(Number.isSafeInteger(notBefore) && notBefore >= 0)) {
       throw protocolError('directory', 'The directory has a malformed not-before time.');
     }
-    if (notBefore === undefined || notBefore <= now) tokenKeys.push(spki);
+    if (notBefore === undefined || notBefore <= now) {
+      (key['token-type'] === 2 ? tokenKeys : metadataKeys).push(spki);
+    }
   }
-  if (!tokenKeys.length) throw protocolError('directory', 'The directory has no usable type-2 token key.');
-  return { requestURL, issuerHost: directory.host, tokenKeys };
+  if (!tokenKeys.length && !metadataKeys.length) throw protocolError('directory', 'The directory has no usable token key.');
+  return { requestURL, issuerHost: directory.host, tokenKeys, metadataKeys };
 }
 
 export function checkChallenge(challenge, spki, directory) {
-  if (challenge.tokenType !== 2) {
+  if (![2, 55930].includes(challenge.tokenType)) {
     throw protocolError('challenge', 'Expected an RFC 9578 type-2 challenge.');
   }
   if (challenge.issuerName !== directory.issuerHost) {
     throw protocolError('challenge', 'The challenge names a different Issuer.');
   }
-  if (!directory.tokenKeys.some(key => equalBytes(key, spki))) {
+  const keys = challenge.tokenType === 2 ? directory.tokenKeys : directory.metadataKeys;
+  if (!keys.some(key => equalBytes(key, spki))) {
     throw protocolError('challenge', 'The Origin token key is not in the Issuer directory.');
   }
 }
@@ -138,6 +162,8 @@ export function isAdmissionCode(value) {
 
 // Format one `PrivateToken` authorization value after checking that the type-2 token decodes to 354 bytes.
 export function authorizationHeader(token) {
+  const extensions = typeof token === 'object' ? token.extensions : undefined;
+  token = typeof token === 'object' ? token.token : token;
   let bytes;
   try {
     bytes = decodePaddedBase64url(token);
@@ -145,6 +171,10 @@ export function authorizationHeader(token) {
     throw new TypeError('The token must be canonical padded base64url.');
   }
   if (bytes.length !== 354) throw new TypeError('The token must be a 354-byte type-2 token.');
+  if (bytes[0] === 0xda && bytes[1] === 0x7a) {
+    scopeFromExtensions(decodePaddedBase64url(extensions));
+    return `PrivateToken token="${token}", extensions="${extensions}"`;
+  }
   return `PrivateToken token="${token}"`;
 }
 

@@ -4,7 +4,8 @@ import { createHash } from 'node:crypto';
 import { open, stat, readFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { publicVerif, TokenChallenge, genericBatched } from '@cloudflare/privacypass-ts';
+import { publicVerif, TokenChallenge, genericBatched, Extensions } from '@cloudflare/privacypass-ts';
+import { parsePrivateTokenChallenge, scopeFromExtensions, checkDirectory, checkChallenge } from '../../packages/freebird-client/src/protocol.mjs';
 import { verifyKeyHistory, verifyTokenOffline } from '../../packages/freebird-server/src/index.mjs';
 
 export function loopbackBase(value) {
@@ -35,13 +36,16 @@ export function parseChallenge(header) {
 const hash = bytes => createHash('sha256').update(bytes).digest();
 const equal = (a, b) => assert.deepEqual(Buffer.from(a), Buffer.from(b));
 
-// RFC 9578 Section 4: the directory lists at most one scheduled key with `not-before`, then the current key.
-// Return the SPKI of each listed key that is usable at `now` (Unix seconds).
-export function usableKeys(keys, now = Date.now() / 1000) {
-  assert.ok(Array.isArray(keys) && keys.length >= 1 && keys.length <= 2);
+// RFC 9578 Section 4: for each token type, the directory lists at most one scheduled key with
+// `not-before`, then the current key. Freebird lists type-2 keys, then any type 0xDA7A (55930) keys.
+// Return the SPKI of each listed key of `tokenType` that is usable at `now` (Unix seconds).
+export function usableKeys(keys, now = Date.now() / 1000, tokenType = 2) {
+  assert.ok(Array.isArray(keys) && keys.length >= 1 && keys.length <= 4);
+  for (const key of keys) assert.ok([2, 55930].includes(key['token-type']));
+  const typed = keys.filter(key => key['token-type'] === tokenType);
+  assert.ok(typed.length >= 1 && typed.length <= 2);
   const usable = [];
-  for (const key of keys) {
-    assert.equal(key['token-type'], 2);
+  for (const key of typed) {
     const spki = decode(key['token-key']);
     const notBefore = key['not-before'];
     if (notBefore !== undefined) assert.ok(Number.isSafeInteger(notBefore) && notBefore >= 0);
@@ -80,9 +84,13 @@ async function request(base, path, limit, headers = {}, payload) {
 
 export async function main(args) {
   assert.ok(Number(process.versions.node.split('.')[0]) >= 20);
-  assert.ok(args.length === 4 || (args.length === 5 && args[4] === '--batch'));
+  assert.ok(args.length === 4 || (args.length === 5 && args[4] === '--batch')
+    || (args.length === 6 && args[4] === '--metadata'));
   const [issuerArg, originArg, invitationFile, outputDir] = args;
   const issuer = loopbackBase(issuerArg);
+  if (args[4] === '--metadata') {
+    return metadataPhase(issuer, originArg, invitationFile, args[5]);
+  }
   const origin = loopbackBase(originArg);
   const out = await stat(outputDir);
   assert.ok(out.isDirectory() && (out.mode & 0o077) === 0);
@@ -191,6 +199,51 @@ export async function main(args) {
     try { await destination.writeFile(data); } finally { await destination.close(); }
   }
   console.log('serialization: OK; finalization: OK; private artifacts: OK');
+}
+
+// Metadata-only opt-in: the second positional argument is the full scoped Origin URL,
+// and the invitation file contains a code authorized for the supplied scope.
+async function metadataPhase(issuer, scopedURL, invitationFile, scope) {
+  const target = new URL(scopedURL);
+  loopbackBase(target.origin);
+  assert.ok(!target.username && !target.password && !target.hash);
+  const response = await request(target, target.pathname + target.search, 4096);
+  assert.equal(response.status, 401);
+  const parsed = parsePrivateTokenChallenge(response.headers['www-authenticate']);
+  assert.equal(scopeFromExtensions(parsed.extensions), scope);
+  const challenge = TokenChallenge.deserialize(Uint8Array.from(parsed.bytes));
+  assert.equal(challenge.tokenType, 55930);
+  const directoryResponse = await request(issuer, '/.well-known/private-token-issuer-directory', 65536);
+  assert.equal(directoryResponse.status, 200);
+  // The advertised issuance identity is HTTPS; only the harness's transport is loopback HTTP.
+  const doc = JSON.parse(directoryResponse.body);
+  const advertised = new URL(doc['issuer-request-uri']);
+  const directory = checkDirectory(doc, new URL('/.well-known/private-token-issuer-directory', advertised).href);
+  checkChallenge(challenge, parsed.spki, directory);
+  const client = new publicVerif.ClientWithMetadata(publicVerif.PartiallyBlindRSAMode.PSS,
+    Extensions.deserialize(Uint8Array.from(parsed.extensions)));
+  const tokenRequest = await client.createTokenRequest(challenge, parsed.spki);
+  const invitation = await open(invitationFile, 'r');
+  let code;
+  try {
+    const info = await invitation.stat();
+    assert.ok(info.isFile() && (info.mode & 0o077) === 0 && info.size <= 4096);
+    code = (await invitation.readFile('utf8')).trim();
+    assert.match(code, /^[\x21-\x7e]{1,4096}$/);
+  } finally { await invitation.close(); }
+  const issued = await request(issuer, '/private-token/issue', 256, {
+    'Content-Type': 'application/private-token-request', 'Freebird-Admission': code,
+  }, tokenRequest.serialize());
+  assert.equal(issued.status, 200);
+  const token = await client.finalize(publicVerif.TokenResponse.deserialize(Uint8Array.from(issued.body)));
+  console.log('public metadata: issuance 200; finalization ok');
+  const padded = b => Buffer.from(b).toString('base64').replaceAll('+', '-').replaceAll('/', '_');
+  const headers = { Authorization: `PrivateToken token="${padded(token.serialize())}", extensions="${padded(parsed.extensions)}"` };
+  for (const status of [200, 401]) {
+    const redemption = await request(target, target.pathname + target.search, 4096, headers);
+    assert.equal(redemption.status, status);
+  }
+  console.log('public metadata: redemption 200; replay 401');
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {

@@ -40,6 +40,7 @@ export class FreebirdError extends Error {
  *   key: string,
  *   fetch?: typeof fetch,
  *   allowInsecureLoopback?: boolean,
+ *   scope?: string,
  * }} options
  *   Set `issuer` to an HTTPS origin with no path, query, or credentials.
  *   Set `allowInsecureLoopback` to permit `http://127.0.0.1` in tests.
@@ -51,17 +52,22 @@ export async function requestAdmission({
   key,
   fetch: fetchImpl = globalThis.fetch,
   allowInsecureLoopback = false,
+  scope,
 } = {}) {
   const origin = issuerOrigin(issuer, allowInsecureLoopback === true);
   const match = typeof key === 'string' ? KEY.exec(key) : null;
   if (!match || !canonical(match[1])) throw new TypeError('The application key is malformed.');
   if (typeof fetchImpl !== 'function') throw new TypeError('fetch must be a function.');
+  if (scope !== undefined && (typeof scope !== 'string' || !/^[\x21-\x7e]{1,128}$/.test(scope))) {
+    throw new TypeError('The scope must be 1–128 visible ASCII bytes.');
+  }
 
   let response;
   try {
     response = await fetchImpl(new URL('/freebird/app/admission', origin), {
       method: 'POST',
-      headers: { Authorization: `Bearer ${key}`, Accept: 'application/json' },
+      headers: { Authorization: `Bearer ${key}`, Accept: 'application/json',
+        ...(scope === undefined ? {} : { 'Freebird-Scope': scope }) },
       redirect: 'error',
       signal: AbortSignal.timeout(TIMEOUT_MS),
     });
@@ -94,7 +100,7 @@ export async function requestAdmission({
   const json = parseJSON(text);
   if (!json || typeof json !== 'object' || text.length > MAX_RESPONSE_CHARS
       || typeof json.admission !== 'string' || !CODE.test(json.admission)
-      || !canonical(json.admission)) {
+       || !canonical(json.admission) || (scope !== undefined && json.scope !== scope)) {
     throw new FreebirdError('Invalid admission response.', {
       stage: 'admission', status: 200, reason: 'protocol',
     });

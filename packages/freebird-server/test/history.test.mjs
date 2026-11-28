@@ -3,6 +3,48 @@ import test from 'node:test';
 import { generateKeyPairSync, createHash, sign, constants } from 'node:crypto';
 import { fetchKeyHistory, verifyKeyHistory, verifyTokenOffline } from '../src/index.mjs';
 import { historyChain } from '../src/history.mjs';
+import { verifyPartiallyBlind } from '../src/history.mjs';
+import { readFile } from 'node:fs/promises';
+import { createPublicKey } from 'node:crypto';
+
+test('mixed chain vector shared with Rust', () => {
+  assert.deepEqual(historyChain('issuer.test', [
+    { spki: Buffer.from('a'), notBefore: 0, tokenType: 2 },
+    { spki: Buffer.from('b'), notBefore: 3600, tokenType: 55930 },
+  ]), [
+    'ac8aa195d27e89b43cc352a6c0717d6a8e038dcf602d7e047bb90c4900127609',
+    'f2d20633b0760ca2331ae57c73d79a3ee20e238cfb8cca221b0bec5e9e70b3eb',
+  ]);
+});
+
+test('CFRG partially blind signature vectors and recorded metadata token', async () => {
+  const load = async name => JSON.parse(await readFile(new URL(`../../../common/test-fixtures/privacy-pass/${name}`, import.meta.url)));
+  const unhex = value => Buffer.from(value, 'hex');
+  const fixture = await load('partially-blind-rsa-02-b.json');
+  for (const v of fixture.vectors) {
+    const publicKey = createPublicKey({ format: 'jwk', key: {
+      kty: 'RSA', n: unhex(v.n).toString('base64url'), e: unhex(v.e).toString('base64url'),
+    } });
+    assert.ok(verifyPartiallyBlind(publicKey, unhex(v.msg), unhex(v.info), unhex(v.sig)));
+    assert.equal(verifyPartiallyBlind(publicKey, unhex(v.msg), Buffer.from('wrong'), unhex(v.sig)), false);
+  }
+  const { exchange: v } = await load('public-metadata-03-privacypass-ts.json');
+  const spki = unhex(v.token_key);
+  const entries = [{ spki, tokenType: 2, notBefore: 0 }, { spki, tokenType: 55930, notBefore: 0 }];
+  const chains = historyChain('issuer.example', entries);
+  const doc = {
+    format: 'freebird-key-history-v1', 'issuer-name': 'issuer.example', head: chains.at(-1),
+    keys: entries.map((entry, i) => ({
+      'token-type': entry.tokenType, 'not-before': entry.notBefore, 'token-key': padded(spki), chain: chains[i],
+    })),
+  };
+  const history = verifyKeyHistory(doc, { issuerName: 'issuer.example' });
+  assert.equal(verifyTokenOffline(unhex(v.token), history, { extensions: unhex(v.extensions), at: 0 }).issuanceEnd, null);
+  assert.throws(() => verifyTokenOffline(unhex(v.token), history));
+  const wrong = unhex(v.extensions);
+  wrong[wrong.length - 1] ^= 1;
+  assert.throws(() => verifyTokenOffline(unhex(v.token), history, { extensions: wrong }));
+});
 
 const issuerName = 'issuer.test';
 const pair = () => generateKeyPairSync('rsa-pss', {

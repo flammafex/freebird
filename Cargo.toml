@@ -6,3 +6,15 @@ members = [
   "privacy_pass_service"
 ]
 resolver = "2"
+
+[profile.dev.package.crypto-bigint]
+opt-level = 3
+
+[profile.dev.package.crypto-primes]
+opt-level = 3
+
+[profile.dev.package.blind-rsa-signatures]
+opt-level = 3
+
+[profile.dev.package.rsa]
+opt-level = 3

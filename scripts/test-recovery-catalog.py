@@ -119,6 +119,47 @@ class CatalogTests(unittest.TestCase):
         self.assertIn(7, [r["activation_hour"] for r in rows])
         self.cli("check")
 
+    def metadata_state(self):
+        path = self.issuer.with_name("issuer-metadata-keys.sqlite")
+        with closing(sqlite3.connect(path)) as db, db:
+            db.execute("CREATE TABLE metadata(singleton INTEGER, version INTEGER, high_water INTEGER)")
+            db.execute("INSERT INTO metadata VALUES(1,55930,100)")
+            db.execute("CREATE TABLE keys(key_id BLOB, spki BLOB, activation_hour INTEGER, pkcs8 BLOB)")
+            db.execute("INSERT INTO keys VALUES(?,?,1,?)", (b"m" * 32, b"metadata-public", b"PRIVATE"))
+        return path
+
+    def test_metadata_catalog_presence_is_checked_in_both_directions(self):
+        # A catalog without metadata must reject newly appearing metadata state.
+        self.cli("record")
+        metadata = self.metadata_state()
+        self.cli("check", False)
+        self.catalog.unlink()
+        self.cli("record")
+        self.cli("check")
+        self.assertEqual(len(json.loads(self.catalog.read_text())["issuer_metadata"]), 1)
+        # Deleting the metadata file cannot silently shrink the restored catalog.
+        saved = metadata.read_bytes()
+        metadata.unlink()
+        self.cli("check", False)
+        metadata.write_bytes(saved)
+        self.cli("check")
+        self.mutate(metadata, "UPDATE metadata SET version=2")
+        self.cli("check", False)
+
+    def test_origin_metadata_rows_are_checked_in_both_directions(self):
+        self.cli("record")
+        with closing(sqlite3.connect(self.origin)) as db, db:
+            db.execute("INSERT INTO origin_keys VALUES(?,?,1,0,55930)",
+                       (b"m" * 32, b"metadata-public"))
+        self.cli("check", False)
+        self.catalog.unlink()
+        self.cli("record")
+        self.cli("check")
+        rows = json.loads(self.catalog.read_text())["origin"]
+        self.assertTrue(any(row["token_type"] == 55930 for row in rows))
+        self.mutate(self.origin, "DELETE FROM origin_keys WHERE token_type=55930")
+        self.cli("check", False)
+
 
 if __name__ == "__main__":
     unittest.main()
