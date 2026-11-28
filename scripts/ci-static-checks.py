@@ -52,15 +52,21 @@ def check_fixtures() -> list[str]:
     base = ROOT / "common/test-fixtures/privacy-pass"
     provenance = (base / "README.md").read_text(encoding="utf-8")
     errors = []
-    for name in ("rfc9577-a1.json", "rfc9578-a2.json"):
-        path = base / name
-        row = next((line for line in provenance.splitlines() if f"`{name}`" in line), "")
+    # Every fixture needs a provenance row with a source link and its hash in the last column.
+    # Fixtures copied from an RFC or draft also record the hash of the downloaded text.
+    for path in sorted(base.iterdir()):
+        name = path.name
+        if name == "README.md":
+            continue
+        row = next((line for line in provenance.splitlines() if line.startswith(f"| `{name}` |")), "")
         hashes = re.findall(r"`([0-9a-f]{64})`", row)
-        if len(hashes) != 2 or "https://www.rfc-editor.org/rfc/" not in row:
-            errors.append(f"{name}: missing source URL/RFC and fixture hashes")
-        elif hashlib.sha256(path.read_bytes()).hexdigest() != hashes[1]:
+        downloaded = "https://www.rfc-editor.org/rfc/" in row or "https://www.ietf.org/archive/id/" in row
+        if not row or "](" not in row or len(hashes) != (2 if downloaded else 1):
+            errors.append(f"{name}: missing source link and hashes in provenance")
+        elif hashlib.sha256(path.read_bytes()).hexdigest() != hashes[-1]:
             errors.append(f"{name}: fixture hash differs from provenance")
-        json.loads(path.read_text(encoding="utf-8"))
+        if name.endswith(".json"):
+            json.loads(path.read_text(encoding="utf-8"))
     return errors
 
 

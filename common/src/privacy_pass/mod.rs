@@ -109,6 +109,8 @@ impl Token {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TokenChallenge {
+    /// `0x0002`, or `0xDA7A` for a public-metadata challenge.
+    token_type: u16,
     issuer_name: String,
     redemption_context: Vec<u8>,
     origin_info: String,
@@ -128,13 +130,30 @@ impl TokenChallenge {
         redemption_context: &[u8],
         origin_name: &str,
     ) -> Result<Self, Error> {
+        Self::new_typed(TOKEN_TYPE, issuer_name, redemption_context, origin_name)
+    }
+    /// Build a challenge for `0x0002` or `0xDA7A` that names exactly one Origin.
+    pub fn new_typed(
+        token_type: u16,
+        issuer_name: &str,
+        redemption_context: &[u8],
+        origin_name: &str,
+    ) -> Result<Self, Error> {
         if !server_name(origin_name) {
             return Err(Error);
         }
-        Self::from_parts(issuer_name, redemption_context, origin_name)
+        Self::from_parts(token_type, issuer_name, redemption_context, origin_name)
     }
-    fn from_parts(issuer: &str, context: &[u8], origins: &str) -> Result<Self, Error> {
-        if !server_name(issuer)
+    fn from_parts(
+        token_type: u16,
+        issuer: &str,
+        context: &[u8],
+        origins: &str,
+    ) -> Result<Self, Error> {
+        if !matches!(
+            token_type,
+            TOKEN_TYPE | public_metadata::METADATA_TOKEN_TYPE
+        ) || !server_name(issuer)
             || issuer.len() > u16::MAX as usize
             || !matches!(context.len(), 0 | 32)
             || origins.len() > u16::MAX as usize
@@ -143,10 +162,14 @@ impl TokenChallenge {
             return Err(Error);
         }
         Ok(Self {
+            token_type,
             issuer_name: issuer.into(),
             redemption_context: context.into(),
             origin_info: origins.into(),
         })
+    }
+    pub fn token_type(&self) -> u16 {
+        self.token_type
     }
     pub fn issuer_name(&self) -> &str {
         &self.issuer_name
@@ -160,9 +183,7 @@ impl TokenChallenge {
     /// Parse a challenge whose Origin field may be empty, a single name, or a comma-separated list.
     pub fn parse(bytes: &[u8]) -> Result<Self, Error> {
         let mut r = Reader(bytes);
-        if r.u16()? != TOKEN_TYPE {
-            return Err(Error);
-        }
+        let token_type = r.u16()?;
         let n = r.u16()? as usize;
         let issuer = std::str::from_utf8(r.take(n)?).map_err(|_| Error)?;
         let n = r.take(1)?[0] as usize;
@@ -172,10 +193,10 @@ impl TokenChallenge {
         if !r.0.is_empty() {
             return Err(Error);
         }
-        Self::from_parts(issuer, context, origins)
+        Self::from_parts(token_type, issuer, context, origins)
     }
     pub fn serialize(&self) -> Vec<u8> {
-        let mut out = TOKEN_TYPE.to_be_bytes().to_vec();
+        let mut out = self.token_type.to_be_bytes().to_vec();
         out.extend_from_slice(&(self.issuer_name.len() as u16).to_be_bytes());
         out.extend_from_slice(self.issuer_name.as_bytes());
         out.push(self.redemption_context.len() as u8);
@@ -226,9 +247,10 @@ pub fn build_challenge_header(
 fn tchar(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b)
 }
-/// Extract a token from one credentials field and skip unknown parameters that are well formed.
-/// Require canonical base64url with padding only where needed.
-pub fn parse_authorization_header(header: &str) -> Result<Token, Error> {
+/// Reads one `PrivateToken` credentials field and returns the decoded `token` parameter, which
+/// must appear once as canonical base64url with padding, and the raw values of any `extensions`
+/// parameters. Other well-formed parameters are skipped.
+fn private_token_params(header: &str) -> Result<(Vec<u8>, Vec<String>), Error> {
     if !header.is_ascii() || header.bytes().any(|b| b < 32 && b != b'\t' || b == 127) {
         return Err(Error);
     }
@@ -238,6 +260,7 @@ pub fn parse_authorization_header(header: &str) -> Result<Token, Error> {
     }
     let mut rest = header[split..].trim_matches([' ', '\t']);
     let mut token = None;
+    let mut extensions = Vec::new();
     loop {
         let n = rest.bytes().take_while(|b| tchar(*b)).count();
         if n == 0 {
@@ -273,15 +296,13 @@ pub fn parse_authorization_header(header: &str) -> Result<Token, Error> {
             if token.is_some() {
                 return Err(Error);
             }
-            let bytes = Base64Url::decode_vec(&value).map_err(|_| Error)?;
-            if Base64Url::encode_string(&bytes) != value {
-                return Err(Error);
-            }
-            token = Some(Token::from_bytes(&bytes)?);
+            token = Some(canonical_base64url(&value)?);
+        } else if name.eq_ignore_ascii_case("extensions") {
+            extensions.push(value);
         }
         rest = rest.trim_start_matches([' ', '\t']);
         if rest.is_empty() {
-            return token.ok_or(Error);
+            return Ok((token.ok_or(Error)?, extensions));
         }
         rest = rest
             .strip_prefix(',')
@@ -290,7 +311,75 @@ pub fn parse_authorization_header(header: &str) -> Result<Token, Error> {
     }
 }
 
+fn canonical_base64url(value: &str) -> Result<Vec<u8>, Error> {
+    let bytes = Base64Url::decode_vec(value).map_err(|_| Error)?;
+    if Base64Url::encode_string(&bytes) != value {
+        return Err(Error);
+    }
+    Ok(bytes)
+}
+
+/// Extract a type `0x0002` token from one credentials field and skip unknown parameters that
+/// are well formed. Require canonical base64url with padding only where needed.
+pub fn parse_authorization_header(header: &str) -> Result<Token, Error> {
+    Token::from_bytes(&private_token_params(header)?.0)
+}
+
+/// A token as presented in an `Authorization` header.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PresentedToken {
+    /// A type `0x0002` token, presented without `extensions`.
+    Blind(Token),
+    /// A type `0xDA7A` token with the `Extensions` it was issued for.
+    Metadata(public_metadata::MetadataToken, extensions::Extensions),
+}
+
+/// Parses a type `0x0002` or `0xDA7A` token. A type `0x0002` token must not carry
+/// `extensions`, and a type `0xDA7A` token must carry exactly one `extensions` parameter.
+pub fn parse_presented_token(header: &str) -> Result<PresentedToken, Error> {
+    let (token, extensions) = private_token_params(header)?;
+    match (token.get(..2), extensions.as_slice()) {
+        (Some([0x00, 0x02]), []) => Ok(PresentedToken::Blind(Token::from_bytes(&token)?)),
+        (Some([0xDA, 0x7A]), [extensions]) => Ok(PresentedToken::Metadata(
+            public_metadata::MetadataToken::from_bytes(&token)?,
+            extensions::Extensions::parse(&canonical_base64url(extensions)?)?,
+        )),
+        _ => Err(Error),
+    }
+}
+
+/// Builds the `Authorization` value for a type `0xDA7A` token and its `Extensions`.
+pub fn build_metadata_authorization_header(
+    token: &public_metadata::MetadataToken,
+    extensions: &extensions::Extensions,
+) -> String {
+    format!(
+        "PrivateToken token=\"{}\", extensions=\"{}\"",
+        Base64Url::encode_string(&token.to_bytes()),
+        Base64Url::encode_string(&extensions.serialize())
+    )
+}
+
+/// Builds a challenge that also suggests the `Extensions` the Client should request, using the
+/// `extensions` challenge parameter from draft-ietf-privacypass-auth-scheme-extensions-03.
+pub fn build_challenge_header_with_extensions(
+    challenge: &TokenChallenge,
+    advertised_spki: &[u8],
+    extensions: &extensions::Extensions,
+    max_age: u64,
+) -> String {
+    format!(
+        "PrivateToken challenge=\"{}\", token-key=\"{}\", extensions=\"{}\", max-age={}",
+        Base64Url::encode_string(&challenge.serialize()),
+        Base64Url::encode_string(advertised_spki),
+        Base64Url::encode_string(&extensions.serialize()),
+        max_age
+    )
+}
+
 pub mod batch;
+pub mod extensions;
+pub mod public_metadata;
 
 #[cfg(test)]
 mod tests;

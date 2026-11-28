@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate small, repeatable sets of fuzz inputs from the RFC test vectors in the repository."""
+"""Generate small, repeatable sets of fuzz inputs from the RFC and draft test vectors in the repository."""
 
 import base64
 import json
@@ -15,6 +15,9 @@ TARGETS = (
     "authorization_header",
     "public_key_spki",
     "secret_key_pkcs8",
+    "presented_token",
+    "extended_token_request",
+    "metadata_public_key_spki",
 )
 
 
@@ -24,8 +27,11 @@ def seed(target, name, data):
     (directory / name).write_bytes(data)
 
 
-def header(token):
-    return b'PrivateToken token="' + base64.urlsafe_b64encode(token) + b'"'
+def header(token, extensions=None):
+    value = b'PrivateToken token="' + base64.urlsafe_b64encode(token) + b'"'
+    if extensions is not None:
+        value += b', extensions="' + base64.urlsafe_b64encode(extensions) + b'"'
+    return value
 
 
 def challenge(issuer, context, origins, token_type=b"\x00\x02"):
@@ -53,12 +59,12 @@ def main():
             seed(target, name, data)
 
     for path in sorted(FIXTURES.glob("*.json")):
-        for vector in json.loads(path.read_text())["vectors"]:
+        for vector in json.loads(path.read_text()).get("vectors", []):
             prefix = f"{path.stem}-{vector['vector']}"
             fields = {
                 key: bytes.fromhex(value)
                 for key, value in vector.items()
-                if key != "vector"
+                if key != "vector" and isinstance(value, str)
             }
             for field, target in {
                 "token_request": "token_request",
@@ -76,6 +82,7 @@ def main():
                 seed(target, f"{prefix}-{field}-trailing", data + b"\x00")
                 if field == "token":
                     seed("authorization_header", prefix, header(data))
+                    seed("presented_token", prefix, header(data))
                 elif field == "skI":
                     # Decode the PEM from the RFC's hex field to seed the fuzzer with PKCS#8 DER.
                     der = base64.b64decode(
@@ -103,6 +110,27 @@ def main():
                     seed("token", f"{prefix}-{field}", fields[field])
             if "token_authenticator_input" in fields:
                 seed("token_request", prefix, fields["token_authenticator_input"])
+
+    # Seed the type 0xDA7A targets from the privacypass-ts recording.
+    exchange = json.loads((FIXTURES / "public-metadata-03-privacypass-ts.json").read_text())["exchange"]
+    fields = {key: bytes.fromhex(value) for key, value in exchange.items() if key != "scope"}
+    for target, data in (
+        ("extended_token_request", fields["extended_token_request"]),
+        ("metadata_public_key_spki", fields["token_key"]),
+        ("token_challenge", fields["token_challenge"]),
+    ):
+        seed(target, "privacypass-ts", data)
+        seed(target, "privacypass-ts-truncated", data[:-1])
+        seed(target, "privacypass-ts-trailing", data + b"\x00")
+    token, extensions = fields["token"], fields["extensions"]
+    for name, value in {
+        "privacypass-ts": header(token, extensions),
+        "privacypass-ts-no-extensions": header(token),
+        "privacypass-ts-empty-extensions": header(token, b"\x00\x00"),
+        "privacypass-ts-repeated-extensions": header(token, extensions) + header(token, extensions)[len(header(token)):],
+        "type-2-with-extensions": header(b"\x00\x02" + bytes(352), extensions),
+    }.items():
+        seed("presented_token", name, value)
 
     for target, length in (("token_request", 259), ("token_response", 256), ("token", 354)):
         wire = b"\x00\x02" + bytes(length - 2)

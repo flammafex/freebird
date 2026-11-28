@@ -60,3 +60,24 @@ path = "fuzz_targets/secret_key_pkcs8.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "presented_token"
+path = "fuzz_targets/presented_token.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "extended_token_request"
+path = "fuzz_targets/extended_token_request.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "metadata_public_key_spki"
+path = "fuzz_targets/metadata_public_key_spki.rs"
+test = false
+doc = false
+bench = false

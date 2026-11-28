@@ -13,6 +13,9 @@ successful parses re-encode to identical bytes.
 | `authorization_header` | `parse_authorization_header` and `build_authorization_header` |
 | `public_key_spki` | `PublicKey::from_spki` with canonical bytes only |
 | `secret_key_pkcs8` | `SecretKey::from_pkcs8` with canonical bytes only |
+| `presented_token` | `parse_presented_token` for type `0x0002` and type `0xDA7A` with `extensions` |
+| `extended_token_request` | `ExtendedTokenRequest::from_bytes` and `to_bytes` |
+| `metadata_public_key_spki` | `MetadataPublicKey::from_spki` with canonical bytes only |
 
 ## A nightly toolchain builds and runs the fuzz targets
 
@@ -22,8 +25,8 @@ The stable property tests in `common/src/privacy_pass/tests.rs` cover the
 codec targets in ordinary CI.
 
 Run `python3 seed_corpus.py` to regenerate the seeds in `corpus/` from the
-RFC fixtures. Pass the scratch directory before the checked-in corpus so
-that discovered inputs are kept separate from the seeds.
+RFC and draft fixtures. Pass the scratch directory before the checked-in
+corpus so that discovered inputs are kept separate from the seeds.
 
 ```sh
 cargo +nightly fuzz build -s none

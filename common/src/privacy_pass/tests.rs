@@ -26,8 +26,13 @@ fn rfc9577_inputs() {
         }
         let issuer = String::from_utf8(field(&v, "issuer_name")).unwrap();
         let origins = String::from_utf8(field(&v, "origin_info")).unwrap();
-        let c = TokenChallenge::from_parts(&issuer, &field(&v, "redemption_context"), &origins)
-            .unwrap();
+        let c = TokenChallenge::from_parts(
+            TOKEN_TYPE,
+            &issuer,
+            &field(&v, "redemption_context"),
+            &origins,
+        )
+        .unwrap();
         assert_eq!(TokenChallenge::parse(&c.serialize()).unwrap(), c);
         assert_eq!(
             token_input(
@@ -201,7 +206,7 @@ fn challenge_bytes() -> impl Strategy<Value = Vec<u8>> {
         proptest::collection::vec("[a-zA-Z0-9.-]{1,64}", 0..=3),
     )
         .prop_map(|(issuer, context, origins)| {
-            TokenChallenge::from_parts(&issuer, &context, &origins.join(","))
+            TokenChallenge::from_parts(TOKEN_TYPE, &issuer, &context, &origins.join(","))
                 .unwrap()
                 .serialize()
         });
@@ -294,5 +299,114 @@ proptest! {
                 prop_assert_eq!(parse_authorization_header(&canonical).unwrap(), token);
             }
         }
+    }
+}
+
+mod public_metadata_headers {
+    use super::super::{
+        build_authorization_header, build_challenge_header_with_extensions,
+        build_metadata_authorization_header, extensions::Extensions, parse_authorization_header,
+        parse_presented_token, public_metadata::MetadataToken, PresentedToken, Token,
+        TokenChallenge, TOKEN_TYPE,
+    };
+    use base64ct::{Base64Url, Encoding};
+
+    fn metadata_token() -> MetadataToken {
+        MetadataToken {
+            nonce: [1; 32],
+            challenge_digest: [2; 32],
+            token_key_id: [3; 32],
+            authenticator: [4; 256],
+        }
+    }
+
+    fn blind_token() -> Token {
+        Token {
+            nonce: [1; 32],
+            challenge_digest: [2; 32],
+            token_key_id: [3; 32],
+            authenticator: [4; 256],
+        }
+    }
+
+    #[test]
+    fn challenges_carry_their_token_type() {
+        let challenge =
+            TokenChallenge::new_typed(0xDA7A, "issuer.test", &[9; 32], "origin.test").unwrap();
+        let bytes = challenge.serialize();
+        assert_eq!(&bytes[..2], &[0xDA, 0x7A]);
+        let parsed = TokenChallenge::parse(&bytes).unwrap();
+        assert_eq!(parsed.token_type(), 0xDA7A);
+        assert_eq!(parsed, challenge);
+        assert_ne!(
+            parsed.digest(),
+            TokenChallenge::new("issuer.test", &[9; 32], "origin.test")
+                .unwrap()
+                .digest()
+        );
+        assert_eq!(
+            TokenChallenge::new("issuer.test", &[], "origin.test")
+                .unwrap()
+                .token_type(),
+            TOKEN_TYPE
+        );
+        assert!(TokenChallenge::new_typed(0x0001, "issuer.test", &[], "origin.test").is_err());
+        let mut other = bytes.clone();
+        other[..2].copy_from_slice(&[0, 3]);
+        assert!(TokenChallenge::parse(&other).is_err());
+    }
+
+    #[test]
+    fn presented_tokens_pair_type_0xda7a_with_extensions() {
+        let extensions = Extensions::scope(b"ballot:1").unwrap();
+        let header = build_metadata_authorization_header(&metadata_token(), &extensions);
+        assert_eq!(
+            parse_presented_token(&header).unwrap(),
+            PresentedToken::Metadata(metadata_token(), extensions.clone())
+        );
+        let blind = build_authorization_header(&blind_token());
+        assert_eq!(
+            parse_presented_token(&blind).unwrap(),
+            PresentedToken::Blind(blind_token())
+        );
+        let encoded_extensions = Base64Url::encode_string(&extensions.serialize());
+        let encoded_metadata = Base64Url::encode_string(&metadata_token().to_bytes());
+        for bad in [
+            // A type-2 token with extensions, and a type-0xDA7A token without them.
+            format!("{blind}, extensions=\"{encoded_extensions}\""),
+            format!("PrivateToken token=\"{encoded_metadata}\""),
+            // Repeated or non-canonical extensions.
+            format!("{header}, extensions=\"{encoded_extensions}\""),
+            format!(
+                "PrivateToken token=\"{encoded_metadata}\", extensions=\"{}\"",
+                encoded_extensions.trim_end_matches('=')
+            ),
+            // Extensions that do not parse.
+            format!("PrivateToken token=\"{encoded_metadata}\", extensions=\"AAEA\""),
+        ] {
+            assert!(parse_presented_token(&bad).is_err(), "{bad}");
+        }
+        // The type-2 parser still skips `extensions` like any other parameter, as before.
+        for skipped in [encoded_extensions.as_str(), "not base64", "AAEA"] {
+            assert_eq!(
+                parse_authorization_header(&format!("{blind}, extensions=\"{skipped}\"")).unwrap(),
+                blind_token()
+            );
+        }
+        assert!(parse_authorization_header(&header).is_err());
+    }
+
+    #[test]
+    fn challenges_can_suggest_extensions() {
+        let challenge =
+            TokenChallenge::new_typed(0xDA7A, "issuer.test", &[9; 32], "origin.test").unwrap();
+        let extensions = Extensions::scope(b"pool:7").unwrap();
+        let header = build_challenge_header_with_extensions(&challenge, b"spki", &extensions, 60);
+        assert!(header.starts_with("PrivateToken challenge=\""));
+        assert!(header.contains(&format!(
+            "extensions=\"{}\"",
+            Base64Url::encode_string(&extensions.serialize())
+        )));
+        assert!(header.ends_with(", max-age=60"));
     }
 }
