@@ -304,8 +304,8 @@ superseded keys. Release requires independent cryptographic review.
 ## Unsupported schemas require a fresh state directory.
 
 Initialize a fresh state directory if startup refuses an unsupported schema.
-Older experimental state such as the Issuer's `signing.pk8` or schema-v1 key
-or Origin stores is refused. The error states that migration is unavailable
+Older experimental state such as the Issuer's `signing.pk8`, a schema-v1 key
+store, or a schema-v1 or schema-v2 Origin store is refused. The error states that migration is unavailable
 and that you must initialize fresh state. The existing file is not changed
 or reset.
 

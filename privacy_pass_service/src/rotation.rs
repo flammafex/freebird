@@ -212,11 +212,14 @@ fn history(path: &Path, issuer: bool) -> Result<Vec<Value>> {
         [],
         |row| row.get(0),
     )?;
-    ensure!(version == 2, "unsupported key store version");
+    ensure!(
+        version == if issuer { 2 } else { 3 },
+        "unsupported key store version"
+    );
     let query = if issuer {
         "SELECT key_id, spki, activation_hour, pkcs8 IS NOT NULL FROM keys"
     } else {
-        "SELECT key_id, spki, activation_hour, retired FROM origin_keys"
+        "SELECT key_id, spki, activation_hour, retired, token_type FROM origin_keys"
     };
     let mut statement = db.prepare(query)?;
     let mut rows = statement.query([])?;
@@ -236,6 +239,12 @@ fn history(path: &Path, issuer: bool) -> Result<Vec<Value>> {
         if issuer {
             entry["has_private"] = (flag != 0).into();
         } else {
+            let token_type: u16 = row.get(4)?;
+            ensure!(
+                matches!(token_type, 2 | 55930),
+                "unsupported origin token type"
+            );
+            entry["token_type"] = token_type.into();
             ensure!(
                 hour.is_some() && matches!(flag, 0 | 1),
                 "malformed Origin key row"

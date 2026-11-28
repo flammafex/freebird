@@ -30,13 +30,14 @@ class CatalogTests(unittest.TestCase):
         for path, issuer in ((self.issuer, True), (self.origin, False)):
             with closing(sqlite3.connect(path)) as db, db:
                 db.execute("CREATE TABLE metadata(singleton INTEGER, version INTEGER, high_water INTEGER)")
-                db.execute("INSERT INTO metadata VALUES(1,2,100)")
+                db.execute("INSERT INTO metadata VALUES(1,?,100)", (2 if issuer else 3,))
                 db.execute("CREATE TABLE " + ("keys(key_id BLOB, spki BLOB, activation_hour INTEGER, pkcs8 BLOB)"
-                           if issuer else "origin_keys(key_id BLOB, spki BLOB, activation_hour INTEGER, retired INTEGER)"))
+                           if issuer else "origin_keys(key_id BLOB, spki BLOB, activation_hour INTEGER, retired INTEGER, token_type INTEGER)"))
                 for n in (1, 2):
                     db.execute("INSERT INTO " + ("keys" if issuer else "origin_keys") +
-                               " VALUES(?,?,?,?)", (bytes([n]) * 32, b"public" + bytes([n]),
-                                                    n, b"PRIVATE-SECRET" if issuer else 0))
+                               (" VALUES(?,?,?,?)" if issuer else " VALUES(?,?,?,?,?)"),
+                               (bytes([n]) * 32, b"public" + bytes([n]), n, b"PRIVATE-SECRET")
+                               if issuer else (bytes([n]) * 32, b"public" + bytes([n]), n, 0, 2))
 
     def cli(self, action, success=True, catalog=None):
         result = subprocess.run([sys.executable, str(SCRIPT), action, str(self.issuer),

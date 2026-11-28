@@ -104,7 +104,7 @@ The [recovery runbook](../recovery.md) specifies the supported backup and restor
 
 ## Both roles schedule rotation for the same UTC hour
 
-Each role stores key state in a schema-v2 SQLite manifest. The Issuer uses `issuer-keys.sqlite`, and the Origin uses `origin.sqlite`.
+Each role stores key state in a SQLite manifest: schema v2 for the Issuer's `issuer-keys.sqlite` and schema v3 for the Origin's `origin.sqlite`, whose key rows also record their token type.
 Each key row stores its full key ID, which is the SHA-256 hash of its canonical SPKI, and the exact SPKI bytes.
 The row also stores an activation time in whole UTC hours, expressed as Unix seconds divisible by 3600.
 Issuer staging and activation support one local instance and require the lifetime lock while the Issuer is offline.

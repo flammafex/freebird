@@ -225,6 +225,8 @@ issuer_ca = "{issuer_ca}"
 # An IP address to connect to instead of looking up the Issuer's host, or "" to use DNS.
 # TLS still checks the certificate against issuer_name.
 issuer_address = "{issuer_address}"
+# Require metadata tokens on scoped routes (experimental).
+public_metadata = {public_metadata}
 "#,
             issuer_name = self.issuer_name,
             origin_name = self.origin_name,
@@ -236,6 +238,7 @@ issuer_address = "{issuer_address}"
             key_notice_hours = self.key_notice_hours,
             issuer_ca = self.issuer_ca,
             issuer_address = self.issuer_address,
+            public_metadata = self.public_metadata,
         )
     }
 }

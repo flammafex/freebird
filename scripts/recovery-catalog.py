@@ -50,11 +50,11 @@ def history(path, issuer):
         require(len(metadata) == 1)
         singleton, version, high_water = metadata[0]
         require(type(singleton) is int and singleton == 1)
-        require(type(version) is int and version == 2)
+        require(type(version) is int and version == (2 if issuer else 3))
         integer(high_water)
         query = ("SELECT key_id, spki, activation_hour, "
                  "typeof(pkcs8), length(pkcs8) FROM keys" if issuer else
-                 "SELECT key_id, spki, activation_hour, retired FROM origin_keys")
+                  "SELECT key_id, spki, activation_hour, retired, token_type FROM origin_keys")
         rows = connection.execute(query).fetchall()
         require(bool(rows))
         result, ids, hours = [], set(), set()
@@ -66,8 +66,9 @@ def history(path, issuer):
             ids.add(key_id)
             if hour is not None:
                 integer(hour, MAX_HOUR)
-                require(hour not in hours)
-                hours.add(hour)
+                series_hour = hour if issuer else (row[4], hour)
+                require(series_hour not in hours)
+                hours.add(series_hour)
             entry = dict(key_id=key_id.hex(),
                          spki_sha256=hashlib.sha256(spki).hexdigest(),
                          activation_hour=hour)
@@ -78,6 +79,8 @@ def history(path, issuer):
                 require(kind != "null" or hour is not None)
                 entry["has_private"] = kind != "null"
             else:
+                require(type(row[4]) is int and row[4] in (2, 55930))
+                entry["token_type"] = row[4]
                 require(hour is not None)
                 require(type(row[3]) is int and row[3] in (0, 1))
                 entry["retired"] = bool(row[3])

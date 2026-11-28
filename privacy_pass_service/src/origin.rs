@@ -11,9 +11,12 @@ use axum::{
     Router,
 };
 use freebird_common::privacy_pass::{
-    build_challenge_header, parse_authorization_header, Token, TokenChallenge,
+    build_challenge_header, build_challenge_header_with_extensions, extensions::Extensions,
+    parse_authorization_header, parse_presented_token, public_metadata::METADATA_TOKEN_TYPE,
+    PresentedToken, Token, TokenChallenge,
 };
 use freebird_crypto::privacy_pass::PublicKey;
+use freebird_crypto::public_metadata::MetadataPublicKey;
 use fs2::FileExt;
 use hmac::{Hmac, Mac};
 use rand::RngCore;
@@ -29,7 +32,7 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-const SCHEMA_VERSION: i64 = 2;
+const SCHEMA_VERSION: i64 = 3;
 const HOUR: u64 = 3600;
 /// A challenge expires this many seconds after its issuance hour ends.
 const GRACE: u64 = 300;
@@ -38,17 +41,20 @@ const RETIRE_MARGIN: u64 = 120;
 const PRUNE_BATCH: i64 = 256;
 const ORIGIN_CAPACITY: usize = 2;
 const V1_REFUSAL: &str = "origin schema v1 unsupported; no migration — initialize fresh state";
-const SCHEMA_V2: &str = "CREATE TABLE metadata (
+const V2_REFUSAL: &str = "origin schema v2 unsupported; no migration — initialize fresh state";
+const SCHEMA_V3: &str = "CREATE TABLE metadata (
         singleton INTEGER PRIMARY KEY CHECK(singleton=1),
-        version INTEGER NOT NULL CHECK(version=2),
+        version INTEGER NOT NULL CHECK(version=3),
         secret_hash BLOB NOT NULL,
         high_water INTEGER NOT NULL CHECK(high_water>=0),
         names BLOB);
      CREATE TABLE origin_keys (
         key_id BLOB PRIMARY KEY NOT NULL CHECK(length(key_id)=32),
         spki BLOB NOT NULL,
-        activation_hour INTEGER NOT NULL UNIQUE CHECK(activation_hour>=0),
-        retired INTEGER NOT NULL DEFAULT 0 CHECK(retired IN (0,1)));
+        activation_hour INTEGER NOT NULL CHECK(activation_hour>=0),
+        retired INTEGER NOT NULL DEFAULT 0 CHECK(retired IN (0,1)),
+        token_type INTEGER NOT NULL CHECK(token_type IN (2,55930)),
+        UNIQUE(token_type,activation_hour));
      CREATE TABLE challenges (
         key_id BLOB NOT NULL, digest BLOB NOT NULL, deadline INTEGER NOT NULL,
         PRIMARY KEY(key_id,digest));
@@ -64,6 +70,7 @@ pub struct Origin {
     secret: [u8; 32],
     issuer: String,
     name: String,
+    public_metadata: bool,
 }
 
 /// Keeps the connection and the parsed key schedule under one lock, so a request sees the
@@ -72,11 +79,12 @@ struct Store {
     conn: Connection,
     /// The non-retired keys in ascending order by activation hour, parsed from committed rows.
     keys: Vec<LiveKey>,
+    metadata_keys: Vec<LiveKey>,
 }
 
 struct LiveKey {
     key_id: [u8; 32],
-    key: PublicKey,
+    key: VerificationKey,
     hour: u64,
 }
 
@@ -90,6 +98,7 @@ pub enum OriginKeyState {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OriginKeyRecord {
+    pub token_type: u16,
     pub key_id: [u8; 32],
     pub spki: Vec<u8>,
     /// The store records activation in whole hours. Multiply by 3,600 to get seconds.
@@ -112,10 +121,39 @@ pub struct OriginStatus {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct StoredKey {
+    token_type: u16,
     key_id: [u8; 32],
     spki: Vec<u8>,
     hour: u64,
     retired: bool,
+}
+
+enum VerificationKey {
+    Blind(PublicKey),
+    Metadata(MetadataPublicKey),
+}
+
+impl VerificationKey {
+    fn to_spki(&self) -> &[u8] {
+        match self {
+            Self::Blind(key) => key.to_spki(),
+            Self::Metadata(key) => key.to_spki(),
+        }
+    }
+    fn verify(&self, token: &Token, extensions: Option<&Extensions>) -> bool {
+        match (self, extensions) {
+            (Self::Blind(key), None) => key
+                .verify(&token.token_input(), &token.authenticator)
+                .is_ok(),
+            (Self::Metadata(key), Some(extensions)) => {
+                let mut input = token.token_input();
+                input[..2].copy_from_slice(&METADATA_TOKEN_TYPE.to_be_bytes());
+                key.verify(&extensions.serialize(), &input, &token.authenticator)
+                    .is_ok()
+            }
+            _ => false,
+        }
+    }
 }
 
 fn connect(path: &Path, initialize: bool) -> Result<Connection> {
@@ -212,15 +250,15 @@ fn invalidate_context_for_restore_inner(
         .try_into()
         .map_err(|_| anyhow::anyhow!("invalid context secret"))?;
     let now_i64 = i64::try_from(now)?;
-    require_v2(db_path)?;
+    require_v3(db_path)?;
     let mut db = connect(db_path, false)?;
     integrity(&db)?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     require_plain_schema(&tx)?;
-    // Compare table definitions with `SCHEMA_V2` so that a mismatch stops the
+    // Compare table definitions with `SCHEMA_V3` so that a mismatch stops the
     // restore before any evidence of corruption is erased.
     let canonical = Connection::open_in_memory()?;
-    canonical.execute_batch(SCHEMA_V2)?;
+    canonical.execute_batch(SCHEMA_V3)?;
     for table in ["metadata", "origin_keys", "challenges", "spent"] {
         let sql = |db: &Connection| -> Result<String> {
             Ok(db.query_row(
@@ -301,7 +339,7 @@ fn invalidate_context_for_restore_inner(
 /// Check the schema version with a read-only connection so that an unsupported
 /// database is left untouched.
 /// For example, switching a v1 database to WAL mode could rewrite its file header.
-fn require_v2(path: &Path) -> Result<()> {
+fn require_v3(path: &Path) -> Result<()> {
     let probe = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     let version: i64 = probe
         .query_row("SELECT version FROM metadata WHERE singleton=1", [], |r| {
@@ -315,6 +353,7 @@ fn check_version(version: i64) -> Result<()> {
     match version {
         SCHEMA_VERSION => Ok(()),
         1 => bail!(V1_REFUSAL),
+        2 => bail!(V2_REFUSAL),
         _ => bail!("unsupported Origin schema version"),
     }
 }
@@ -342,6 +381,21 @@ fn checked_key(spki: &[u8], key_id: [u8; 32]) -> Result<PublicKey> {
     Ok(key)
 }
 
+fn checked_typed_key(spki: &[u8], key_id: [u8; 32], token_type: u16) -> Result<VerificationKey> {
+    let key = match token_type {
+        2 => VerificationKey::Blind(checked_key(spki, key_id)?),
+        METADATA_TOKEN_TYPE => {
+            // Public material cannot prove safe primes. Series membership comes from
+            // the directory's token-type and the Issuer's separate key stores.
+            let key = MetadataPublicKey::from_spki(spki)?;
+            ensure!(key.key_id() == key_id, "origin key id does not match SPKI");
+            VerificationKey::Metadata(key)
+        }
+        _ => bail!("unsupported origin token type"),
+    };
+    Ok(key)
+}
+
 /// Accept an hour only if its start and the time `GRACE` seconds later fit in an `i64`.
 fn hour_fits(hour: u64) -> bool {
     hour.checked_mul(HOUR)
@@ -350,7 +404,7 @@ fn hour_fits(hour: u64) -> bool {
         .is_some()
 }
 
-/// Return the hash of the secret, the high-water mark, and the pinned names from v2 metadata.
+/// Return the hash of the secret, the high-water mark, and the pinned names from v3 metadata.
 fn read_metadata(db: &Connection) -> Result<(Vec<u8>, u64, Option<Vec<u8>>)> {
     let (version, hash, high, names): (i64, Vec<u8>, i64, Option<Vec<u8>>) = db.query_row(
         "SELECT version,secret_hash,high_water,names FROM metadata WHERE singleton=1",
@@ -365,7 +419,7 @@ fn read_metadata(db: &Connection) -> Result<(Vec<u8>, u64, Option<Vec<u8>>)> {
 /// and replay rows. These checks do not depend on the clock.
 fn read_keys(db: &Connection) -> Result<Vec<StoredKey>> {
     let mut stmt = db.prepare(
-        "SELECT key_id,spki,activation_hour,retired FROM origin_keys ORDER BY activation_hour",
+        "SELECT key_id,spki,activation_hour,retired,token_type FROM origin_keys ORDER BY token_type,activation_hour",
     )?;
     let rows = stmt.query_map([], |r| {
         Ok((
@@ -373,32 +427,44 @@ fn read_keys(db: &Connection) -> Result<Vec<StoredKey>> {
             r.get::<_, Vec<u8>>(1)?,
             r.get::<_, i64>(2)?,
             r.get::<_, i64>(3)?,
+            r.get::<_, u16>(4)?,
         ))
     })?;
     let mut keys = Vec::new();
     for row in rows {
-        let (key_id, spki, hour, retired) = row?;
+        let (key_id, spki, hour, retired, token_type) = row?;
         let key_id: [u8; 32] = key_id
             .try_into()
             .map_err(|_| anyhow::anyhow!("corrupt Origin key"))?;
         ensure!(retired == 0 || retired == 1, "corrupt Origin key");
         let hour = u64::try_from(hour).context("corrupt Origin key")?;
         ensure!(hour_fits(hour), "corrupt Origin key");
-        ensure!(
-            PublicKey::from_spki(&spki)?.key_id() == key_id,
-            "corrupt Origin key: key_id is not SHA256(SPKI)"
-        );
+        checked_typed_key(&spki, key_id, token_type)?;
         keys.push(StoredKey {
+            token_type,
             key_id,
             spki,
             hour,
             retired: retired == 1,
         });
     }
-    let live = keys.iter().filter(|k| !k.retired).count();
+    let live = keys
+        .iter()
+        .filter(|k| !k.retired && k.token_type == 2)
+        .count();
     ensure!((1..=3).contains(&live), "corrupt Origin key set");
     let mut seen_live = false;
+    let mut previous_type = None;
     for key in &keys {
+        if previous_type != Some(key.token_type) {
+            seen_live = false;
+            previous_type = Some(key.token_type);
+            let live = keys
+                .iter()
+                .filter(|k| !k.retired && k.token_type == key.token_type)
+                .count();
+            ensure!((1..=3).contains(&live), "corrupt Origin key set");
+        }
         if key.retired {
             ensure!(
                 !seen_live,
@@ -450,15 +516,29 @@ fn validate_replay(db: &Connection) -> Result<()> {
         "corrupt Origin store: inconsistent replay deadlines"
     );
     let mut stmt = db.prepare(
-        "SELECT key_id,activation_hour,retired FROM origin_keys ORDER BY activation_hour",
+        "SELECT key_id,activation_hour,retired,token_type FROM origin_keys ORDER BY token_type,activation_hour",
     )?;
     let mut rows = stmt.query([])?;
     let mut previous: Option<([u8; 32], u64)> = None;
     let mut live = 0usize;
+    let mut previous_type = None;
     while let Some(row) = rows.next()? {
         let key_id: [u8; 32] = row.get_ref(0)?.as_blob()?.try_into()?;
         let hour = u64::try_from(row.get::<_, i64>(1)?)?;
         let retired: i64 = row.get(2)?;
+        let token_type: u16 = row.get(3)?;
+        ensure!(
+            matches!(token_type, 2 | METADATA_TOKEN_TYPE),
+            "corrupt Origin token type"
+        );
+        if previous_type != Some(token_type) {
+            if previous_type.is_some() {
+                ensure!((1..=3).contains(&live), "corrupt Origin key set");
+            }
+            previous = None;
+            live = 0;
+            previous_type = Some(token_type);
+        }
         ensure!(hour_fits(hour), "corrupt Origin key");
         ensure!(retired == 0 || retired == 1, "corrupt Origin key");
         if retired == 1 {
@@ -515,7 +595,7 @@ fn validate_replay(db: &Connection) -> Result<()> {
 
 fn advance_high_water(db: &Connection, now: i64, high: u64) -> Result<()> {
     let changed = db.execute(
-        "UPDATE metadata SET high_water=?1 WHERE singleton=1 AND version=2 AND high_water=?2",
+        "UPDATE metadata SET high_water=?1 WHERE singleton=1 AND version=3 AND high_water=?2",
         params![now, i64::try_from(high)?],
     )?;
     ensure!(changed == 1, "clock update did not affect exactly one row");
@@ -645,14 +725,14 @@ fn ensure_replay_digest(
 }
 
 /// Parses the non-retired keys for the in-memory schedule, in the stored activation order.
-fn live_keys(stored: &[StoredKey]) -> Result<Vec<LiveKey>> {
+fn live_keys(stored: &[StoredKey], token_type: u16) -> Result<Vec<LiveKey>> {
     stored
         .iter()
-        .filter(|k| !k.retired)
+        .filter(|k| !k.retired && k.token_type == token_type)
         .map(|k| -> Result<LiveKey> {
             Ok(LiveKey {
                 key_id: k.key_id,
-                key: PublicKey::from_spki(&k.spki)?,
+                key: checked_typed_key(&k.spki, k.key_id, token_type)?,
                 hour: k.hour,
             })
         })
@@ -685,15 +765,40 @@ fn install_in(
     at: u64,
     now: u64,
 ) -> Result<Vec<StoredKey>> {
-    let at_hour = install_checks(spki, expected_key_id, at, now)?;
+    install_typed_in(tx, spki, expected_key_id, at, now, 2, false)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn install_typed_in(
+    tx: &Connection,
+    spki: &[u8],
+    expected_key_id: [u8; 32],
+    at: u64,
+    now: u64,
+    token_type: u16,
+    first: bool,
+) -> Result<Vec<StoredKey>> {
+    checked_typed_key(spki, expected_key_id, token_type)?;
+    ensure!(at.is_multiple_of(HOUR), "activation must be hour-aligned");
+    ensure!(first || at > now, "activation must be in the future");
+    let at_hour = at / HOUR;
+    ensure!(hour_fits(at_hour), "activation out of range");
     let now_sql = i64::try_from(now)?;
     require_plain_schema(tx)?;
     let (_, high, _) = read_metadata(tx)?;
     ensure!(now >= high, "clock regression");
     let keys = read_keys(tx)?;
+    let series: Vec<_> = keys.iter().filter(|k| k.token_type == token_type).collect();
+    ensure!(
+        !first || series.is_empty(),
+        "origin series already has keys"
+    );
     let replay_before = replay_digest(tx, None)?;
     let hour = now / HOUR;
     match keys.iter().find(|k| k.key_id == expected_key_id) {
+        Some(existing) if existing.token_type != token_type => {
+            bail!("origin key already belongs to another token type")
+        }
         Some(existing) if existing.retired => {
             bail!("retired origin key cannot be reinstalled")
         }
@@ -702,7 +807,8 @@ fn install_in(
             // Move only this key's activation time, and keep it after every
             // other key's activation.
             ensure!(
-                keys.iter()
+                series
+                    .iter()
                     .all(|k| k.key_id == expected_key_id || k.hour < at_hour),
                 "activation must follow existing origin keys"
             );
@@ -715,22 +821,31 @@ fn install_in(
             }
         }
         None => {
-            let live: Vec<u64> = keys.iter().filter(|k| !k.retired).map(|k| k.hour).collect();
+            let live: Vec<u64> = series
+                .iter()
+                .filter(|k| !k.retired)
+                .map(|k| k.hour)
+                .collect();
             ensure!(
                 live.iter().all(|h| *h <= hour),
                 "another origin key is installed"
             );
             ensure!(
-                live.iter().filter(|h| **h <= hour).count() == 1,
+                first || live.iter().filter(|h| **h <= hour).count() == 1,
                 "superseded origin key must be retired first"
             );
             ensure!(
-                keys.iter().all(|k| k.hour < at_hour),
+                series.iter().all(|k| k.hour < at_hour),
                 "activation must follow existing origin keys"
             );
             let inserted = tx.execute(
-                "INSERT INTO origin_keys VALUES(?1,?2,?3,0)",
-                params![expected_key_id.as_slice(), spki, i64::try_from(at_hour)?],
+                "INSERT INTO origin_keys VALUES(?1,?2,?3,0,?4)",
+                params![
+                    expected_key_id.as_slice(),
+                    spki,
+                    i64::try_from(at_hour)?,
+                    token_type
+                ],
             )?;
             ensure!(inserted == 1, "installation did not insert exactly one key");
         }
@@ -742,7 +857,10 @@ fn install_in(
         .find(|k| k.key_id == expected_key_id)
         .context("installed key missing")?;
     ensure!(
-        target.spki == spki && target.hour == at_hour && !target.retired,
+        target.spki == spki
+            && target.hour == at_hour
+            && !target.retired
+            && target.token_type == token_type,
         "installation did not persist target"
     );
     ensure!(
@@ -763,6 +881,15 @@ fn install_in(
 /// Applies the retirement rules inside an open transaction without committing, and returns
 /// the stored keys after the change. The offline command and the live Origin share these rules.
 fn retire_in(tx: &Connection, key_id: [u8; 32], now: u64) -> Result<Vec<StoredKey>> {
+    retire_typed_in(tx, key_id, now, 2)
+}
+
+fn retire_typed_in(
+    tx: &Connection,
+    key_id: [u8; 32],
+    now: u64,
+    token_type: u16,
+) -> Result<Vec<StoredKey>> {
     let now_sql = i64::try_from(now)?;
     require_plain_schema(tx)?;
     let (_, high, _) = read_metadata(tx)?;
@@ -772,12 +899,14 @@ fn retire_in(tx: &Connection, key_id: [u8; 32], now: u64) -> Result<Vec<StoredKe
     let keys = read_keys(tx)?;
     let target = keys
         .iter()
-        .find(|k| k.key_id == key_id)
+        .find(|k| k.key_id == key_id && k.token_type == token_type)
         .context("unknown origin key")?;
     ensure!(!target.retired, "origin key already retired");
     let successor = keys
         .iter()
-        .find(|k| !k.retired && k.hour > target.hour && k.hour <= now / HOUR)
+        .find(|k| {
+            k.token_type == token_type && !k.retired && k.hour > target.hour && k.hour <= now / HOUR
+        })
         .context("origin key has no active successor")?;
     let retire_at = successor
         .hour
@@ -809,7 +938,10 @@ fn retire_in(tx: &Connection, key_id: [u8; 32], now: u64) -> Result<Vec<StoredKe
         .find(|k| k.key_id == key_id)
         .context("retired key missing")?;
     ensure!(
-        retired.retired && retired.spki == target.spki && retired.hour == target.hour,
+        retired.retired
+            && retired.spki == target.spki
+            && retired.hour == target.hour
+            && retired.token_type == token_type,
         "retirement did not persist retired target"
     );
     ensure!(
@@ -837,14 +969,13 @@ fn system_now() -> Result<u64> {
 
 /// Use the activation schedule and `hour` to report each key's state without changing the store.
 fn derive(keys: &[StoredKey], hour: u64) -> Vec<OriginKeyRecord> {
-    let advertising = keys
-        .iter()
-        .filter(|k| !k.retired && k.hour <= hour)
-        .max_by_key(|k| k.hour)
-        .map(|k| k.key_id);
     keys.iter()
-        .enumerate()
-        .map(|(i, key)| {
+        .map(|key| {
+            let advertising = keys
+                .iter()
+                .filter(|k| k.token_type == key.token_type && !k.retired && k.hour <= hour)
+                .max_by_key(|k| k.hour)
+                .map(|k| k.key_id);
             let state = if key.retired {
                 OriginKeyState::Retired
             } else if key.hour > hour {
@@ -854,8 +985,12 @@ fn derive(keys: &[StoredKey], hour: u64) -> Vec<OriginKeyRecord> {
             } else {
                 OriginKeyState::Verifying
             };
-            let issuance_end = keys.get(i + 1).map(|next| next.hour * HOUR);
+            let issuance_end = keys
+                .iter()
+                .find(|next| next.token_type == key.token_type && next.hour > key.hour)
+                .map(|next| next.hour * HOUR);
             OriginKeyRecord {
+                token_type: key.token_type,
                 key_id: key.key_id,
                 spki: key.spki.clone(),
                 activation_hour: key.hour,
@@ -868,6 +1003,123 @@ fn derive(keys: &[StoredKey], hour: u64) -> Vec<OriginKeyRecord> {
 }
 
 impl Origin {
+    /// Enable metadata-scoped requests only when a metadata key is active.
+    pub fn with_public_metadata(mut self, enabled: bool, now: u64) -> Result<Self> {
+        if enabled {
+            let store = self
+                .db
+                .lock()
+                .map_err(|_| anyhow::anyhow!("store poisoned"))?;
+            ensure!(
+                advertising(&store.metadata_keys, now / HOUR).is_some(),
+                "public_metadata requires an active metadata Origin key"
+            );
+        }
+        self.public_metadata = enabled;
+        Ok(self)
+    }
+
+    /// Install a typed key at a future activation time.
+    pub fn install_key_typed(
+        db_path: impl AsRef<Path>,
+        token_type: u16,
+        spki: &[u8],
+        key_id: [u8; 32],
+        at: u64,
+        now: u64,
+    ) -> Result<()> {
+        Self::install_offline(db_path.as_ref(), token_type, spki, key_id, at, now, false)
+    }
+
+    /// Bootstrap an empty series at its real activation time, which may be in the past.
+    pub fn install_first_key(
+        db_path: impl AsRef<Path>,
+        token_type: u16,
+        spki: &[u8],
+        key_id: [u8; 32],
+        at: u64,
+        now: u64,
+    ) -> Result<()> {
+        Self::install_offline(db_path.as_ref(), token_type, spki, key_id, at, now, true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn install_offline(
+        path: &Path,
+        token_type: u16,
+        spki: &[u8],
+        key_id: [u8; 32],
+        at: u64,
+        now: u64,
+        first: bool,
+    ) -> Result<()> {
+        checked_typed_key(spki, key_id, token_type)?;
+        let _owner = ownership(path, false)?;
+        require_v3(path)?;
+        let mut db = connect(path, false)?;
+        integrity(&db)?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        install_typed_in(&tx, spki, key_id, at, now, token_type, first)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn retire_key_typed(
+        path: impl AsRef<Path>,
+        token_type: u16,
+        key_id: [u8; 32],
+        now: u64,
+    ) -> Result<()> {
+        let path = path.as_ref();
+        let _owner = ownership(path, false)?;
+        require_v3(path)?;
+        let mut db = connect(path, false)?;
+        integrity(&db)?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        retire_typed_in(&tx, key_id, now, token_type)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn install_key_typed_live_at(
+        &self,
+        token_type: u16,
+        spki: &[u8],
+        key_id: [u8; 32],
+        at: u64,
+        now: u64,
+    ) -> Result<()> {
+        self.change_keys(
+            || Ok(now),
+            |tx, now| install_typed_in(tx, spki, key_id, at, now, token_type, false),
+        )
+    }
+
+    pub fn install_first_key_live_at(
+        &self,
+        token_type: u16,
+        spki: &[u8],
+        key_id: [u8; 32],
+        at: u64,
+        now: u64,
+    ) -> Result<()> {
+        self.change_keys(
+            || Ok(now),
+            |tx, now| install_typed_in(tx, spki, key_id, at, now, token_type, true),
+        )
+    }
+
+    pub fn retire_key_typed_live_at(
+        &self,
+        token_type: u16,
+        key_id: [u8; 32],
+        now: u64,
+    ) -> Result<()> {
+        self.change_keys(
+            || Ok(now),
+            |tx, now| retire_typed_in(tx, key_id, now, token_type),
+        )
+    }
     /// Create a store only if the first key's SPKI is canonical and its SHA-256
     /// matches `expected_key_id`. Both checks run before any files are created.
     /// If setup fails after creating files, the operator must clean them up before retrying.
@@ -901,15 +1153,15 @@ impl Origin {
         let mut db = connect(db_path, true)?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         require_plain_schema(&tx)?;
-        tx.execute_batch(SCHEMA_V2)?;
+        tx.execute_batch(SCHEMA_V3)?;
         tx.execute(
-            "INSERT INTO metadata VALUES(1,2,?1,0,NULL)",
+            "INSERT INTO metadata VALUES(1,3,?1,0,NULL)",
             params![&Sha256::digest(secret)[..]],
         )?;
         // Activate the first key at hour 0 in the same transaction so that the
         // store always has a key.
         tx.execute(
-            "INSERT INTO origin_keys VALUES(?1,?2,0,0)",
+            "INSERT INTO origin_keys VALUES(?1,?2,0,0,2)",
             params![expected_key_id.as_slice(), genesis_spki],
         )?;
         tx.commit()?;
@@ -936,7 +1188,7 @@ impl Origin {
         let secret: [u8; 32] = std::fs::read(context_secret_path)?
             .try_into()
             .map_err(|_| anyhow::anyhow!("invalid context secret"))?;
-        require_v2(db_path)?;
+        require_v3(db_path)?;
         let mut db = connect(db_path, false)?;
         integrity(&db)?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -957,14 +1209,20 @@ impl Origin {
         }
         let stored = read_keys(&tx)?;
         tx.commit()?;
-        let keys = live_keys(&stored)?;
+        let keys = live_keys(&stored, 2)?;
+        let metadata_keys = live_keys(&stored, METADATA_TOKEN_TYPE)?;
         Ok(Self {
-            db: Mutex::new(Store { conn: db, keys }),
+            db: Mutex::new(Store {
+                conn: db,
+                keys,
+                metadata_keys,
+            }),
             workers: Arc::new(tokio::sync::Semaphore::new(ORIGIN_CAPACITY)),
             _ownership: owner,
             secret,
             issuer: issuer_name.into(),
             name: origin_name.into(),
+            public_metadata: false,
         })
     }
 
@@ -973,7 +1231,7 @@ impl Origin {
     pub fn status(db_path: impl AsRef<Path>, now: u64) -> Result<OriginStatus> {
         let db_path = db_path.as_ref();
         let _owner = ownership(db_path, false)?;
-        require_v2(db_path)?;
+        require_v3(db_path)?;
         let mut db = connect(db_path, false)?;
         integrity(&db)?;
         let tx = db.transaction()?;
@@ -1000,7 +1258,7 @@ impl Origin {
         let db_path = db_path.as_ref();
         install_checks(spki, expected_key_id, at, now)?;
         let _owner = ownership(db_path, false)?;
-        require_v2(db_path)?;
+        require_v3(db_path)?;
         let mut db = connect(db_path, false)?;
         integrity(&db)?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -1016,7 +1274,7 @@ impl Origin {
     pub fn retire_key(db_path: impl AsRef<Path>, key_id: [u8; 32], now: u64) -> Result<()> {
         let db_path = db_path.as_ref();
         let _owner = ownership(db_path, false)?;
-        require_v2(db_path)?;
+        require_v3(db_path)?;
         let mut db = connect(db_path, false)?;
         integrity(&db)?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -1081,7 +1339,11 @@ impl Origin {
             .db
             .lock()
             .map_err(|_| anyhow::anyhow!("store poisoned"))?;
-        let Store { conn, keys } = &mut *store;
+        let Store {
+            conn,
+            keys,
+            metadata_keys,
+        } = &mut *store;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let now = clock()?;
         require_plain_schema(&tx)?;
@@ -1089,9 +1351,11 @@ impl Origin {
         self.check_metadata(&tx)?;
         validate_replay(&tx)?;
         let after = change(&tx, now)?;
-        let schedule = live_keys(&after)?;
+        let schedule = live_keys(&after, 2)?;
+        let metadata_schedule = live_keys(&after, METADATA_TOKEN_TYPE)?;
         tx.commit()?;
         *keys = schedule;
+        *metadata_keys = metadata_schedule;
         Ok(())
     }
 
@@ -1147,7 +1411,12 @@ impl Origin {
                 mac.update(scope);
             }
         }
-        Ok(TokenChallenge::new(
+        Ok(TokenChallenge::new_typed(
+            if self.public_metadata && scope.is_some() {
+                METADATA_TOKEN_TYPE
+            } else {
+                2
+            },
             &self.issuer,
             &mac.finalize().into_bytes(),
             &self.name,
@@ -1222,12 +1491,74 @@ impl Origin {
         clock: impl FnOnce() -> Result<u64>,
         after_prune: impl FnOnce(&Connection) -> Result<()>,
     ) -> Result<Option<String>> {
+        self.request_core(token, scope, None, clock, after_prune)
+    }
+
+    /// Process a parsed token, including metadata extensions, with a supplied time.
+    pub fn request_presented_at(
+        &self,
+        token: Option<&PresentedToken>,
+        scope: Option<&[u8]>,
+        now: u64,
+    ) -> Result<Option<String>> {
+        self.request_presented_with_clock(token, scope, || Ok(now))
+    }
+
+    fn request_presented_with_clock(
+        &self,
+        token: Option<&PresentedToken>,
+        scope: Option<&[u8]>,
+        clock: impl FnOnce() -> Result<u64>,
+    ) -> Result<Option<String>> {
+        match token {
+            Some(PresentedToken::Metadata(token, extensions))
+                if self.public_metadata && scope.is_some() =>
+            {
+                let ordinary = Token {
+                    nonce: token.nonce,
+                    challenge_digest: token.challenge_digest,
+                    token_key_id: token.token_key_id,
+                    authenticator: token.authenticator,
+                };
+                self.request_core(Some(&ordinary), scope, Some(extensions), clock, |_| Ok(()))
+            }
+            Some(PresentedToken::Blind(token)) => {
+                self.request_core(Some(token), scope, None, clock, |_| Ok(()))
+            }
+            _ => self.request_core(None, scope, None, clock, |_| Ok(())),
+        }
+    }
+
+    fn request_core(
+        &self,
+        token: Option<&Token>,
+        scope: Option<&[u8]>,
+        extensions: Option<&Extensions>,
+        clock: impl FnOnce() -> Result<u64>,
+        after_prune: impl FnOnce(&Connection) -> Result<()>,
+    ) -> Result<Option<String>> {
         ensure!(scope.is_none_or(valid_scope), "invalid scope");
         let mut store = self
             .db
             .lock()
             .map_err(|_| anyhow::anyhow!("store poisoned"))?;
-        let Store { conn, keys } = &mut *store;
+        let Store {
+            conn,
+            keys,
+            metadata_keys,
+        } = &mut *store;
+        let metadata = self.public_metadata && scope.is_some();
+        let keys = if metadata { metadata_keys } else { keys };
+        let expected_extensions = if metadata {
+            Some(Extensions::scope(scope.context("missing scope")?)?)
+        } else {
+            None
+        };
+        let token = if extensions == expected_extensions.as_ref() {
+            token
+        } else {
+            None
+        };
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let now = clock()?;
         let now_sql = i64::try_from(now)?;
@@ -1252,10 +1583,7 @@ impl Origin {
                 if let Some(deadline) = deadline {
                     if now_sql < deadline
                         && self.issued_for(&token.challenge_digest, deadline, scope)
-                        && live
-                            .key
-                            .verify(&token.token_input(), &token.authenticator)
-                            .is_ok()
+                        && live.key.verify(token, extensions)
                     {
                         accepted = tx.execute(
                             "INSERT OR IGNORE INTO spent VALUES(?1,?2,?3,?4)",
@@ -1283,11 +1611,17 @@ impl Origin {
                     i64::try_from(deadline)?
                 ],
             )?;
-            Some(build_challenge_header(
-                &challenge,
-                advertising.key.to_spki(),
-                deadline - now,
-            ))
+            Some(match expected_extensions {
+                Some(extensions) => build_challenge_header_with_extensions(
+                    &challenge,
+                    advertising.key.to_spki(),
+                    &extensions,
+                    deadline - now,
+                ),
+                None => {
+                    build_challenge_header(&challenge, advertising.key.to_spki(), deadline - now)
+                }
+            })
         };
         ensure!(
             read_metadata(&tx)?.1 == now,
@@ -1377,7 +1711,16 @@ async fn protected_with_request(
     };
     let mut fields = headers.get_all(header::AUTHORIZATION).iter();
     let first = fields.next();
-    let token = if fields.next().is_none() {
+    let single = fields.next().is_none();
+    let metadata_mode = origin.public_metadata && scope.is_some();
+    let presented = if single && metadata_mode {
+        first
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| parse_presented_token(v).ok())
+    } else {
+        None
+    };
+    let token = if single {
         first
             .and_then(|v| v.to_str().ok())
             .and_then(|v| parse_authorization_header(v).ok())
@@ -1389,7 +1732,11 @@ async fn protected_with_request(
     // Do not refund a token after a lost response because its redemption may have committed.
     let result = tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        request(&origin, token.as_ref(), scope.as_deref())
+        if metadata_mode {
+            origin.request_presented_with_clock(presented.as_ref(), scope.as_deref(), system_now)
+        } else {
+            request(&origin, token.as_ref(), scope.as_deref())
+        }
     })
     .await;
     match result {
@@ -1445,6 +1792,213 @@ mod tests {
 
     fn paths(dir: &Path) -> (PathBuf, PathBuf) {
         (dir.join("origin.db"), dir.join("context"))
+    }
+
+    fn metadata_signer(
+        second: bool,
+    ) -> Result<freebird_crypto::public_metadata::MetadataSecretKey> {
+        let der: &[u8] = if second {
+            include_bytes!(
+                "../../common/test-fixtures/privacy-pass/freebird-test-metadata-key-1.pk8"
+            )
+        } else {
+            include_bytes!(
+                "../../common/test-fixtures/privacy-pass/partially-blind-rsa-02-test-key.pk8"
+            )
+        };
+        Ok(freebird_crypto::public_metadata::MetadataSecretKey::from_pkcs8(der)?)
+    }
+
+    #[test]
+    fn v2_refusal_leaves_file_unchanged() -> Result<()> {
+        let _spawn_guard = crate::SPAWN_LOCK.blocking_read();
+        let dir = tempfile::tempdir()?;
+        let (db, secret) = paths(dir.path());
+        std::fs::write(dir.path().join("origin.db.lock"), b"")?;
+        std::fs::write(&secret, [7u8; 32])?;
+        Connection::open(&db)?.execute_batch(
+            "CREATE TABLE metadata(singleton INTEGER PRIMARY KEY, version INTEGER,
+             secret_hash BLOB, high_water INTEGER, names BLOB);
+             INSERT INTO metadata VALUES(1,2,zeroblob(32),0,NULL);
+             CREATE TABLE origin_keys(key_id BLOB PRIMARY KEY, spki BLOB,
+             activation_hour INTEGER NOT NULL UNIQUE, retired INTEGER);",
+        )?;
+        let before = std::fs::read(&db)?;
+        let err = Origin::open(&db, &secret, "issuer", "origin")
+            .err()
+            .context("v2 accepted")?;
+        assert_eq!(err.to_string(), V2_REFUSAL);
+        assert!(Origin::status(&db, 0).is_err());
+        assert!(invalidate_context_for_restore(&db, &secret, 0).is_err());
+        assert_eq!(std::fs::read(&db)?, before);
+        Ok(())
+    }
+
+    #[test]
+    fn typed_series_install_retire_and_cross_series_reuse() -> Result<()> {
+        let _spawn_guard = crate::SPAWN_LOCK.blocking_read();
+        let dir = tempfile::tempdir()?;
+        let (db, context) = paths(dir.path());
+        let (_, ordinary) = signer()?;
+        Origin::initialize(&db, &context, ordinary.to_spki(), ordinary.key_id())?;
+        let first = metadata_signer(false)?.public_key()?;
+        let second = metadata_signer(true)?.public_key()?;
+        assert!(Origin::install_first_key(
+            &db,
+            METADATA_TOKEN_TYPE,
+            ordinary.to_spki(),
+            ordinary.key_id(),
+            HOUR,
+            S
+        )
+        .is_err());
+        let mut malformed = first.to_spki().to_vec();
+        malformed.push(0);
+        let malformed_id = Sha256::digest(&malformed).into();
+        assert!(Origin::install_first_key(
+            &db,
+            METADATA_TOKEN_TYPE,
+            &malformed,
+            malformed_id,
+            HOUR,
+            S
+        )
+        .is_err());
+        Origin::install_first_key(
+            &db,
+            METADATA_TOKEN_TYPE,
+            first.to_spki(),
+            first.key_id(),
+            HOUR,
+            S,
+        )?;
+        assert!(Origin::install_first_key(
+            &db,
+            METADATA_TOKEN_TYPE,
+            second.to_spki(),
+            second.key_id(),
+            HOUR,
+            S
+        )
+        .is_err());
+        assert!(Origin::install_key(&db, first.to_spki(), first.key_id(), S + HOUR, S).is_err());
+        Origin::install_key_typed(
+            &db,
+            METADATA_TOKEN_TYPE,
+            second.to_spki(),
+            second.key_id(),
+            S + HOUR,
+            S,
+        )?;
+        let origin =
+            Origin::open(&db, &context, "issuer", "origin")?.with_public_metadata(true, S)?;
+        assert!(origin
+            .retire_key_live_at(ordinary.key_id(), S + HOUR + 420)
+            .is_err());
+        assert!(origin
+            .retire_key_typed_live_at(METADATA_TOKEN_TYPE, first.key_id(), S + HOUR + 419)
+            .is_err());
+        origin.retire_key_typed_live_at(METADATA_TOKEN_TYPE, first.key_id(), S + HOUR + 420)?;
+        let status = origin.status_live(S + HOUR + 420)?;
+        assert_eq!(
+            status
+                .keys
+                .iter()
+                .find(|k| k.key_id == first.key_id())
+                .unwrap()
+                .state,
+            OriginKeyState::Retired
+        );
+        assert_eq!(
+            status
+                .keys
+                .iter()
+                .find(|k| k.key_id == ordinary.key_id())
+                .unwrap()
+                .state,
+            OriginKeyState::Advertising
+        );
+        drop(origin);
+        assert!(Origin::install_key_typed(
+            &db,
+            METADATA_TOKEN_TYPE,
+            first.to_spki(),
+            first.key_id(),
+            S + 2 * HOUR,
+            S + HOUR + 420
+        )
+        .is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn metadata_scoped_redemption_rejects_wrong_types_extensions_and_replay() -> Result<()> {
+        let _spawn_guard = crate::SPAWN_LOCK.blocking_read();
+        let dir = tempfile::tempdir()?;
+        let (db, context) = paths(dir.path());
+        let (ordinary_secret, ordinary) = signer()?;
+        Origin::initialize(&db, &context, ordinary.to_spki(), ordinary.key_id())?;
+        assert!(Origin::open(&db, &context, "issuer", "origin")?
+            .with_public_metadata(true, S)
+            .is_err());
+        let secret = metadata_signer(false)?;
+        let public = secret.public_key()?;
+        Origin::install_first_key(
+            &db,
+            METADATA_TOKEN_TYPE,
+            public.to_spki(),
+            public.key_id(),
+            HOUR,
+            S,
+        )?;
+        let off = Origin::open(&db, &context, "issuer", "origin")?;
+        let off_challenge = off.challenge_scoped(S, Some(b"ballot:1"))?.0;
+        assert_eq!(&off_challenge.serialize()[..2], &[0, 2]);
+        drop(off);
+        let origin =
+            Origin::open(&db, &context, "issuer", "origin")?.with_public_metadata(true, S)?;
+        let scope = Some(b"ballot:1".as_slice());
+        let header = origin.request_presented_at(None, scope, S)?.unwrap();
+        assert!(header.contains("extensions="));
+        let challenge = origin.challenge_scoped(S, scope)?.0;
+        let digest = challenge.digest();
+        let ordinary_token = token(&ordinary_secret, &ordinary, digest, 7)?;
+        assert!(origin
+            .request_presented_at(Some(&PresentedToken::Blind(ordinary_token)), scope, S)?
+            .is_some());
+        let extensions = Extensions::scope(b"ballot:1")?;
+        let mut token = freebird_common::privacy_pass::public_metadata::MetadataToken {
+            nonce: [8; 32],
+            challenge_digest: digest,
+            token_key_id: public.key_id(),
+            authenticator: [0; 256],
+        };
+        let (request, state) = public.blind(&extensions.serialize(), &token.token_input())?;
+        token.authenticator = public.finalize(
+            state,
+            &secret.blind_sign(&extensions.serialize(), &request)?,
+        )?;
+        let wrong = PresentedToken::Metadata(token.clone(), Extensions::scope(b"ballot:2")?);
+        assert!(origin
+            .request_presented_at(Some(&wrong), scope, S)?
+            .is_some());
+        let token = PresentedToken::Metadata(token, extensions);
+        assert!(origin
+            .request_presented_at(Some(&token), None, S)?
+            .is_some());
+        assert!(origin
+            .request_presented_at(Some(&token), scope, S)?
+            .is_none());
+        assert!(origin
+            .request_presented_at(Some(&token), scope, S)?
+            .is_some());
+        assert!(origin
+            .request_presented_at(Some(&token), Some(b"ballot:2"), S)?
+            .is_some());
+        drop(origin);
+        let off = Origin::open(&db, &context, "issuer", "origin")?;
+        assert!(off.request_presented_at(Some(&token), scope, S)?.is_some());
+        Ok(())
     }
 
     fn signer() -> Result<(SecretKey, PublicKey)> {
@@ -1934,7 +2488,7 @@ mod tests {
         let p = dir("version")?;
         let (db, secret) = fresh(&p, &k1, Some(&k2))?;
         raw(&db)?
-            .execute_batch("PRAGMA ignore_check_constraints=ON; UPDATE metadata SET version=3")?;
+            .execute_batch("PRAGMA ignore_check_constraints=ON; UPDATE metadata SET version=4")?;
         refused(&db, &secret)?;
 
         let p = dir("no-live")?;
@@ -2017,11 +2571,11 @@ mod tests {
         let p = dir("four-live")?;
         let (db, secret) = fresh(&p, &k1, Some(&k2))?;
         raw(&db)?.execute(
-            "INSERT INTO origin_keys VALUES(?1,?2,?3,0)",
+            "INSERT INTO origin_keys VALUES(?1,?2,?3,0,2)",
             params![k3.key_id().as_slice(), k3.to_spki(), (2 * H) as i64],
         )?;
         raw(&db)?.execute(
-            "INSERT INTO origin_keys VALUES(?1,?2,?3,0)",
+            "INSERT INTO origin_keys VALUES(?1,?2,?3,0,2)",
             params![k4.key_id().as_slice(), k4.to_spki(), (3 * H) as i64],
         )?;
         refused(&db, &secret)?;
@@ -2935,8 +3489,11 @@ mod tests {
     fn pruning_cutoff_is_checked_and_does_not_overflow_in_sql() -> Result<()> {
         let _spawn_guard = crate::SPAWN_LOCK.blocking_read();
         let db = Connection::open_in_memory()?;
-        db.execute_batch(SCHEMA_V2)?;
-        db.execute("INSERT INTO origin_keys VALUES(zeroblob(32),x'00',0,0)", [])?;
+        db.execute_batch(SCHEMA_V3)?;
+        db.execute(
+            "INSERT INTO origin_keys VALUES(zeroblob(32),x'00',0,0,2)",
+            [],
+        )?;
         for (digest, deadline) in [(numbered(0), 0), (numbered(1), i64::MAX)] {
             db.execute(
                 "INSERT INTO challenges VALUES(zeroblob(32),?1,?2)",
@@ -3103,7 +3660,7 @@ mod tests {
     fn replay_digest_is_deterministic_scoped_and_covers_every_column_and_row() -> Result<()> {
         let _spawn_guard = crate::SPAWN_LOCK.blocking_read();
         let mut db = Connection::open_in_memory()?;
-        db.execute_batch(SCHEMA_V2)?;
+        db.execute_batch(SCHEMA_V3)?;
         for key in [[1; 32], [2; 32]] {
             db.execute(
                 "INSERT INTO challenges VALUES(?1,?2,?3)",
@@ -3200,7 +3757,7 @@ mod tests {
                 )?;
             } else {
                 tx.execute(
-                    "INSERT INTO origin_keys VALUES(?1,?2,?3,0)",
+                    "INSERT INTO origin_keys VALUES(?1,?2,?3,0,2)",
                     params![next.key_id().as_slice(), next.to_spki(), H as i64],
                 )?;
             }

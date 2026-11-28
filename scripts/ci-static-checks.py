@@ -79,7 +79,9 @@ def check_tree() -> list[str]:
     production = origin.split("\n#[cfg(test)]\nmod tests", 1)[0]
     # Match known API names to flag possible changes in how the Origin handles keys.
     # Text matching cannot verify how the code uses those keys.
-    for marker in ("PublicKey::from_spki(&k.spki)", "key: PublicKey"):
+    for marker in ("let key = PublicKey::from_spki(spki)?;",
+                   "let key = MetadataPublicKey::from_spki(spki)?;",
+                   "key: VerificationKey"):
         if marker not in production:
             errors.append(f"Origin public-SPKI tripwire missing: {marker}")
     for marker in ("SecretKey", "RsaPrivateKey", "from_pkcs8", "BEGIN PRIVATE KEY"):

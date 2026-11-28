@@ -468,6 +468,7 @@ mod tests {
         end: Option<u64>,
     ) -> OriginKeyRecord {
         OriginKeyRecord {
+            token_type: 2,
             key_id: key.key_id(),
             spki: key.to_spki().to_vec(),
             activation_hour: hour,

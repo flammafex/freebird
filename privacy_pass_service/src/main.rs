@@ -104,6 +104,7 @@ partial failures are never reset automatically.";
 const HOUR: u64 = 3600;
 const KEY_V1: &str = "key schema v1 unsupported; no migration — initialize fresh state";
 const ORIGIN_V1: &str = "origin schema v1 unsupported; no migration — initialize fresh state";
+const ORIGIN_V2: &str = "origin schema v2 unsupported; no migration — initialize fresh state";
 const INVALID_KEY_ID: &str = "invalid key ID (expected 64 hex digits)";
 const INVALID_TIME: &str = "invalid activation time (expected decimal Unix seconds)";
 
@@ -155,6 +156,7 @@ fn surface(error: &anyhow::Error, generic: &'static str) -> &'static str {
     match error.to_string().as_str() {
         KEY_V1 => KEY_V1,
         ORIGIN_V1 => ORIGIN_V1,
+        ORIGIN_V2 => ORIGIN_V2,
         _ => generic,
     }
 }
@@ -356,7 +358,16 @@ fn origin_key_status(dir: &Path) -> Result<()> {
     let mut rows = Vec::with_capacity(status.keys.len());
     for key in &status.keys {
         rows.push(StatusRow {
-            state: origin_state(key.state),
+            state: if key.token_type == 2 {
+                origin_state(key.state)
+            } else {
+                match key.state {
+                    OriginKeyState::Installed => "metadata-installed",
+                    OriginKeyState::Advertising => "metadata-advertising",
+                    OriginKeyState::Verifying => "metadata-verifying",
+                    OriginKeyState::Retired => "metadata-retired",
+                }
+            },
             key_id: key.key_id,
             activation: Some(
                 key.activation_hour
@@ -491,6 +502,7 @@ async fn serve_origin(
     origin_name: &str,
     bind: SocketAddr,
     follower: Option<Follower>,
+    public_metadata: Option<bool>,
 ) -> Result<()> {
     let db = dir.join("origin.sqlite");
     let now = unix_now()?;
@@ -508,7 +520,7 @@ async fn serve_origin(
     if !status
         .keys
         .iter()
-        .any(|key| key.state == OriginKeyState::Advertising)
+        .any(|key| key.token_type == 2 && key.state == OriginKeyState::Advertising)
     {
         return Err("no advertising origin key at this time (see origin-key-status)");
     }
@@ -519,7 +531,10 @@ async fn serve_origin(
                 "cannot open origin (invalid configuration/state or already owned)",
             )
         })?;
-    let origin = Arc::new(origin);
+    let metadata_on =
+        public_metadata.unwrap_or_else(|| status.keys.iter().any(|key| key.token_type == 55930));
+    let origin = Arc::new(origin.with_public_metadata(metadata_on, now)
+        .map_err(|_| "public_metadata requires an active metadata Origin key; install the Issuer metadata key first")?);
     if let Some(follower) = follower {
         tokio::spawn(follower.run(origin.clone()));
     }
@@ -1170,6 +1185,30 @@ fn setup_both(path: &Path, config: &Config, created: bool) -> Result<()> {
         )
         .map_err(|_| "cannot pin the Origin's names; partial state retained")?,
     );
+    if config.public_metadata {
+        let now = unix_now()?;
+        let store = MetadataKeyStore::open(issuer.join("issuer-metadata-keys.sqlite"))
+            .map_err(|_| "cannot open new metadata key; partial state retained")?;
+        let manifest = store
+            .manifest(now)
+            .map_err(|_| "cannot read new metadata key; partial state retained")?;
+        let key = manifest
+            .keys
+            .iter()
+            .find(|key| key.state == KeyState::Active)
+            .ok_or("no active metadata key; partial state retained")?;
+        Origin::install_first_key(
+            origin.join("origin.sqlite"),
+            55930,
+            &key.spki,
+            key.key_id,
+            key.activation_hour
+                .ok_or("metadata key has no activation")?
+                * HOUR,
+            now,
+        )
+        .map_err(|_| "metadata Origin key installation failed; partial state retained")?;
+    }
     if let Some((issuer_owner, origin_owner)) = owners {
         chown_tree(issuer, issuer_owner)
             .map_err(|_| "cannot give Issuer state to its service user; partial state retained")?;
@@ -1452,6 +1491,7 @@ async fn run(args: &[String]) -> Result<()> {
                 &config.origin_name,
                 config.origin_listen,
                 follower,
+                Some(config.public_metadata),
             )
             .await
         }
@@ -1498,6 +1538,7 @@ async fn run(args: &[String]) -> Result<()> {
                 issuer_name,
                 origin_name,
                 loopback_bind(bind)?,
+                None,
                 None,
             )
             .await

@@ -86,7 +86,7 @@ SQLite `secure_delete=ON` and the Issuer's best-effort `wal_checkpoint(TRUNCATE)
 A failed or busy checkpoint neither undoes committed retirement nor changes the reported success. Journal copies, backups, snapshots, and process memory are outside the cleanup guarantee.
 Retirement does not guarantee zeroization or forensic erasure.
 
-The services reject legacy `signing.pk8` state and schema-v1 key or Origin stores without migration or reset. Fresh state uses the private `issuer-keys.sqlite` store.
+The services reject legacy `signing.pk8` state, schema-v1 Issuer key stores, and schema-v1 or schema-v2 Origin stores without migration or reset. Fresh state uses the private `issuer-keys.sqlite` store.
 Freebird does not support HSM-backed keys, online Issuer rotation, multiple instances per role, or zeroization of superseded key memory.
 
 ## Tests meet the other release gates
