@@ -40,12 +40,13 @@ def main():
         require(len(os.fsencode(tmp / "issuer-state/control.sock")) < 104,
                 "temporary base too long for control socket")
 
-        def run(args, data=b"", timeout=600):
+        def run(args, data=b"", timeout=600, succeeds=True):
             result = subprocess.run(list(map(str, args)), cwd=root, input=data,
                                     capture_output=True, timeout=timeout)
             diagnostics.append(result.stderr)
-            require(result.returncode == 0, "command failed (diagnostics suppressed)")
-            return result.stdout
+            require((result.returncode == 0) == succeeds,
+                    "command failed (diagnostics suppressed)")
+            return result.stdout if succeeds else result.stderr
 
         def start(role):
             path = tmp / f"{role}-{len(logs)}.diagnostic"
@@ -242,6 +243,136 @@ def main():
                     all(e["not-before"] == activation for e in scheduled_entries),
                     "scheduled directory activation mismatch")
             print("public metadata rotation: passed", flush=True)
+            phase = "fetch-ahead"
+            stop()
+            fetch = tmp / "f"
+            fetch.mkdir(mode=0o700)
+            issuer, origin = fetch / "i", fetch / "o"
+            require(len(os.fsencode(issuer / "control.sock")) < 104,
+                    "fetch-ahead control socket path too long")
+            issuer_port, origin_port = port(), port()
+            require(issuer_port != origin_port, "fetch-ahead port allocation collision")
+            fetch_backup = fetch / "backup"
+            fetch_backup.mkdir(mode=0o700)
+            config = fetch / "freebird.toml"
+            fetch_text = text
+            fetch_values = {
+                "issuer_state": "i", "origin_state": "o",
+                "issuer_listen": f"127.0.0.1:{issuer_port}",
+                "origin_listen": f"127.0.0.1:{origin_port}",
+                "backup_dir": str(fetch_backup), "max_token_lifetime_hours": 48,
+            }
+            for key, value in fetch_values.items():
+                literal = str(value) if isinstance(value, int) else json.dumps(value)
+                pattern = rf"^{key}\s*=.*$"
+                line = f"{key} = {literal}"
+                if re.search(pattern, fetch_text, re.MULTILINE):
+                    fetch_text = re.sub(pattern, lambda _: line, fetch_text, flags=re.MULTILINE)
+                else:
+                    fetch_text += "\n" + line + "\n"
+            config.write_text(fetch_text)
+            phase = "fetch-ahead setup"
+            run([binary, "setup", config])
+            start("serve-issuer")
+            ready(issuer_port)
+            start("serve-origin")
+            ready(origin_port)
+            phase = "fetch-ahead admission"
+            app_output = run([binary, "app-add", issuer, "fetch", "10"]).strip()
+            match = re.search(rb"fba_[A-Za-z0-9_-]+", app_output)
+            require(match is not None, "fetch-ahead app credential missing")
+            app_key = match.group()
+            secrets.append(app_key)
+            now = int(time.time())
+            expiry = (now // 3600 + 30) * 3600
+
+            def expiring_code(expires=None, expected=200):
+                headers = {"Authorization": "Bearer " + app_key.decode(),
+                           "Freebird-Scope": "ballot:7"}
+                if expires is not None:
+                    headers["Freebird-Expires"] = str(expires)
+                status, _, body = request(issuer_port, "POST",
+                                         "/freebird/app/admission", b"", headers)
+                require(status == expected, "fetch-ahead admission status mismatch")
+                if expected != 200:
+                    return
+                document = json.loads(body)
+                secrets.append(document["admission"].encode())
+                require(document["scope"] == "ballot:7", "fetch-ahead scope mismatch")
+                if expires is not None:
+                    require(document["expires"] == expires, "fetch-ahead expiry mismatch")
+                return document
+
+            first = expiring_code(expiry)
+            before = int(time.time())
+            default = expiring_code()["expires"]
+            require(default % 3600 == 0 and int(time.time()) + 3600 <= default
+                    <= before + 48 * 3600, "default expiry outside allowed range")
+            expiring_code(expiry + 1, 400)
+            expiring_code((now // 3600 + 49) * 3600, 400)
+            code_file = fetch / "code"
+            fd = os.open(code_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "w") as stream:
+                stream.write(first["admission"] + "\n")
+            output_dir = fetch / "interop"
+            output_dir.mkdir(mode=0o700)
+            phase = "fetch-ahead interop"
+            output = run(["node", root / "interop/ts/issue.mjs",
+                          f"http://127.0.0.1:{issuer_port}",
+                          f"http://127.0.0.1:{origin_port}/private-token/protected",
+                          code_file, output_dir, "--metadata", "ballot:7", "--expires", expiry])
+            require(output == b"public metadata: fixed challenge ok\n"
+                    b"public metadata: issuance 200; finalization ok\n"
+                    b"public metadata: redemption 200; replay 401\n",
+                    "fetch-ahead interop status mismatch")
+            phase = "fetch-ahead issuer checks"
+            entry = next(e for e in directory_keys()
+                         if e["token-type"] == 55930 and "not-before" not in e)
+            truncated = hashlib.sha256(decode(entry["token-key"])).digest()[-1:]
+            blinded, scope_extensions = extended("ballot:7")
+            require(issue(expiring_code(expiry)["admission"],
+                          blinded + scope_extensions)[0] == 400,
+                    "fetch-ahead scope-only extensions accepted")
+            code = expiring_code(expiry)["admission"]
+
+            def expiry_extensions(expires):
+                expiration = (b"\x00\x01\x00\x10" + (3600).to_bytes(8, "big") +
+                              expires.to_bytes(8, "big"))
+                entries = expiration + scope_extensions[2:]
+                return len(entries).to_bytes(2, "big") + entries
+
+            require(issue(code, blinded + expiry_extensions(expiry + 3600))[0] == 403,
+                    "wrong expiry accepted")
+            status, _, body = issue(code, blinded + expiry_extensions(expiry))
+            require(status == 200 and len(body) == 256,
+                    "wrong expiry consumed admission")
+            challenges = []
+            phase = "fetch-ahead origin checks"
+            for _ in range(2):
+                status, headers, _ = request(origin_port, "GET", "/private-token/protected",
+                                             headers={"Freebird-Scope": "ballot:7"})
+                match = re.search(r'challenge="([^"]+)"', headers.get("www-authenticate", ""))
+                require(status == 401 and match is not None, "fixed challenge missing")
+                challenges.append(match.group(1))
+            require(challenges[0] == challenges[1], "fetch-ahead challenge changed")
+            challenge = decode(challenges[0])
+            issuer_length = int.from_bytes(challenge[2:4], "big")
+            require(challenge.startswith(b"\xda\x7a") and
+                    len(challenge) > 4 + issuer_length and challenge[4 + issuer_length] == 32,
+                    "fetch-ahead challenge context mismatch")
+            stop()
+            phase = "fetch-ahead lifetime change"
+            config.write_text(re.sub(r"^max_token_lifetime_hours\s*=.*$",
+                                     "max_token_lifetime_hours = 24", fetch_text,
+                                     flags=re.MULTILINE))
+            try:
+                error = run([binary, "serve-origin", "--config", config],
+                            succeeds=False, timeout=30)
+                require(b"cannot change after setup" in error,
+                        "lifetime change not refused")
+            finally:
+                config.write_text(fetch_text)
+            print("public metadata fetch-ahead: passed", flush=True)
         except RuntimeError as error:
             raise RuntimeError(f"{phase}: {error}") from None
         except (OSError, ValueError, KeyError, subprocess.SubprocessError):

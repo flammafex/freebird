@@ -2,6 +2,29 @@
 
 ## Scoped tokens with public metadata (experimental)
 
+### Fetch ahead with an expiration
+
+`obtainToken(challengeHeader, { …, expires? })` accepts a positive whole-hour
+Unix timestamp. An admission callback may instead return
+`{ admission, expires }`; if both supply an expiry, they must match.
+The client prepends Expiration (precision 3600) to the suggested scope.
+It rejects malformed or stale explicit expiry options before invoking the
+admission callback. Local validation allows five minutes of clock skew
+(`E > localNow - 300`); this does not extend the Origin's strict `now < E`
+acceptance window. Callback-provided expiry is validated after the callback.
+
+`fetchToken(url, { issuer, admission, expires?, …options })` GETs a scoped
+route for its challenge and returns `{ token, extensions, expires? }`
+without redeeming it. Store that result securely. Later, either use
+`authorizationHeader(result)` or
+`fetchWithToken(url, { issuer, token: result, …options })`. Providing `token`
+presents it directly, without obtaining a new admission or token.
+The stored object can be serialized and restored, but the token itself is
+still **single-use**, not reusable across successful redemptions.
+
+For the live metadata harness, append `--expires E` after `--metadata SCOPE`.
+It checks two consecutive challenges are identical before issuing.
+
 `obtainToken(challengeHeader, options)` now dispatches on token type. For
 0xDA7A it validates exactly one Freebird scope extension and uses
 `ClientWithMetadata` in PSS mode. The return value is

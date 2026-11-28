@@ -4,7 +4,7 @@ import { createHash } from 'node:crypto';
 import { open, stat, readFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { publicVerif, TokenChallenge, genericBatched, Extensions } from '@cloudflare/privacypass-ts';
+import { publicVerif, TokenChallenge, genericBatched, Extensions, Extension } from '@cloudflare/privacypass-ts';
 import { parsePrivateTokenChallenge, scopeFromExtensions, checkDirectory, checkChallenge } from '../../packages/freebird-client/src/protocol.mjs';
 import { verifyKeyHistory, verifyTokenOffline } from '../../packages/freebird-server/src/index.mjs';
 
@@ -85,11 +85,13 @@ async function request(base, path, limit, headers = {}, payload) {
 export async function main(args) {
   assert.ok(Number(process.versions.node.split('.')[0]) >= 20);
   assert.ok(args.length === 4 || (args.length === 5 && args[4] === '--batch')
-    || (args.length === 6 && args[4] === '--metadata'));
+    || (args.length === 6 && args[4] === '--metadata')
+    || (args.length === 8 && args[4] === '--metadata' && args[6] === '--expires'));
   const [issuerArg, originArg, invitationFile, outputDir] = args;
   const issuer = loopbackBase(issuerArg);
   if (args[4] === '--metadata') {
-    return metadataPhase(issuer, originArg, invitationFile, args[5]);
+    return metadataPhase(issuer, originArg, invitationFile, args[5],
+      args.length === 8 ? Number(args[7]) : undefined);
   }
   const origin = loopbackBase(originArg);
   const out = await stat(outputDir);
@@ -204,7 +206,7 @@ export async function main(args) {
 // Metadata-only opt-in: the second positional argument is the Origin's loopback URL, and the
 // invitation file contains a code authorized for the supplied scope. In a deployment nginx sets
 // `Freebird-Scope` on the protected route; on loopback this harness sets it in nginx's place.
-async function metadataPhase(issuer, scopedURL, invitationFile, scope) {
+async function metadataPhase(issuer, scopedURL, invitationFile, scope, expires) {
   const target = new URL(scopedURL);
   loopbackBase(target.origin);
   assert.ok(!target.username && !target.password && !target.hash);
@@ -213,6 +215,21 @@ async function metadataPhase(issuer, scopedURL, invitationFile, scope) {
   assert.equal(response.status, 401);
   const parsed = parsePrivateTokenChallenge(response.headers['www-authenticate']);
   assert.equal(scopeFromExtensions(parsed.extensions), scope);
+  let extensions = Extensions.deserialize(Uint8Array.from(parsed.extensions));
+  if (expires !== undefined) {
+    assert.ok(Number.isSafeInteger(expires) && expires > Date.now() / 1000 && expires % 3600 === 0);
+    const again = await request(target, target.pathname + target.search, 4096, scoped);
+    assert.equal(again.status, 401);
+    assert.equal(again.headers['www-authenticate'], response.headers['www-authenticate']);
+    console.log('public metadata: fixed challenge ok');
+    const data = new Uint8Array(16);
+    const view = new DataView(data.buffer);
+    view.setBigUint64(0, 3600n);
+    view.setBigUint64(8, BigInt(expires));
+    extensions = new Extensions([
+      new Extension(1, data), new Extension(0xfb01, new TextEncoder().encode(scope)),
+    ]);
+  }
   const challenge = TokenChallenge.deserialize(Uint8Array.from(parsed.bytes));
   assert.equal(challenge.tokenType, 55930);
   const directoryResponse = await request(issuer, '/.well-known/private-token-issuer-directory', 65536);
@@ -223,7 +240,7 @@ async function metadataPhase(issuer, scopedURL, invitationFile, scope) {
   const directory = checkDirectory(doc, new URL('/.well-known/private-token-issuer-directory', advertised).href);
   checkChallenge(challenge, parsed.spki, directory);
   const client = new publicVerif.ClientWithMetadata(publicVerif.PartiallyBlindRSAMode.PSS,
-    Extensions.deserialize(Uint8Array.from(parsed.extensions)));
+    extensions);
   const tokenRequest = await client.createTokenRequest(challenge, parsed.spki);
   const invitation = await open(invitationFile, 'r');
   let code;
@@ -240,7 +257,7 @@ async function metadataPhase(issuer, scopedURL, invitationFile, scope) {
   const token = await client.finalize(publicVerif.TokenResponse.deserialize(Uint8Array.from(issued.body)));
   console.log('public metadata: issuance 200; finalization ok');
   const padded = b => Buffer.from(b).toString('base64').replaceAll('+', '-').replaceAll('/', '_');
-  const headers = { ...scoped, Authorization: `PrivateToken token="${padded(token.serialize())}", extensions="${padded(parsed.extensions)}"` };
+  const headers = { ...scoped, Authorization: `PrivateToken token="${padded(token.serialize())}", extensions="${padded(extensions.serialize())}"` };
   for (const status of [200, 401]) {
     const redemption = await request(target, target.pathname + target.search, 4096, headers);
     assert.equal(redemption.status, status);

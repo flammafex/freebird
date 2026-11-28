@@ -41,10 +41,12 @@ export class FreebirdError extends Error {
  *   fetch?: typeof fetch,
  *   allowInsecureLoopback?: boolean,
  *   scope?: string,
+ *   expires?: number,
  * }} options
  *   Set `issuer` to an HTTPS origin with no path, query, or credentials.
  *   Set `allowInsecureLoopback` to permit `http://127.0.0.1` in tests.
- * @returns {Promise<string>} The promise resolves to a 43-character code.
+ * @returns {Promise<string | { admission: string, scope: string, expires?: number }>}
+ *   Unscoped requests resolve to a 43-character code; scoped requests return the admission details.
  *   Give it to one user because the code can be used once and expires after 24 hours.
  */
 export async function requestAdmission({
@@ -53,6 +55,7 @@ export async function requestAdmission({
   fetch: fetchImpl = globalThis.fetch,
   allowInsecureLoopback = false,
   scope,
+  expires,
 } = {}) {
   const origin = issuerOrigin(issuer, allowInsecureLoopback === true);
   const match = typeof key === 'string' ? KEY.exec(key) : null;
@@ -61,13 +64,16 @@ export async function requestAdmission({
   if (scope !== undefined && (typeof scope !== 'string' || !/^[\x21-\x7e]{1,128}$/.test(scope))) {
     throw new TypeError('The scope must be 1–128 visible ASCII bytes.');
   }
+  if (expires !== undefined && (scope === undefined || !Number.isSafeInteger(expires)
+      || expires <= 0 || expires % 3600)) throw new TypeError('Expiry requires a scope and a positive whole-hour timestamp.');
 
   let response;
   try {
     response = await fetchImpl(new URL('/freebird/app/admission', origin), {
       method: 'POST',
       headers: { Authorization: `Bearer ${key}`, Accept: 'application/json',
-        ...(scope === undefined ? {} : { 'Freebird-Scope': scope }) },
+        ...(scope === undefined ? {} : { 'Freebird-Scope': scope }),
+        ...(expires === undefined ? {} : { 'Freebird-Expires': String(expires) }) },
       redirect: 'error',
       signal: AbortSignal.timeout(TIMEOUT_MS),
     });
@@ -100,12 +106,17 @@ export async function requestAdmission({
   const json = parseJSON(text);
   if (!json || typeof json !== 'object' || text.length > MAX_RESPONSE_CHARS
       || typeof json.admission !== 'string' || !CODE.test(json.admission)
-       || !canonical(json.admission) || (scope !== undefined && json.scope !== scope)) {
+       || !canonical(json.admission) || (scope !== undefined && json.scope !== scope)
+       || (expires !== undefined && json.expires !== expires)
+       || (json.expires !== undefined && (!Number.isSafeInteger(json.expires)
+         || json.expires <= 0 || json.expires % 3600))) {
     throw new FreebirdError('Invalid admission response.', {
       stage: 'admission', status: 200, reason: 'protocol',
     });
   }
-  return json.admission;
+  return scope === undefined ? json.admission : {
+    admission: json.admission, scope, ...(json.expires === undefined ? {} : { expires: json.expires }),
+  };
 }
 
 function refusalMessage(status) {

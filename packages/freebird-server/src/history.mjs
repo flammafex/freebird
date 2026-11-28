@@ -69,20 +69,34 @@ export function verifyTokenOffline(token, history, { at, extensions } = {}) {
   const tokenType = bytes.readUInt16BE(0);
   const keyId = bytes.subarray(66, 98).toString('hex');
   const key = history.keys.find(entry => entry.keyId === keyId && (entry.tokenType ?? 2) === tokenType);
-  if (!key || (at !== undefined && (!Number.isFinite(at) || at < key.notBefore
-      || (key.issuanceEnd !== null && at >= key.issuanceEnd + 300)))) fail();
+  if (!key || (at !== undefined && (!Number.isFinite(at) || at < key.notBefore))) fail();
   const publicKey = createPublicKey({ key: Buffer.from(key.spki), format: 'der', type: 'spki' });
+  let expires;
   if (tokenType === 55930) {
     const info = typeof extensions === 'string' ? decode(extensions)
       : extensions instanceof Uint8Array ? Buffer.from(extensions) : fail();
-    if (info.length < 7 || info.length > 134 || info.readUInt16BE(0) !== info.length - 2
-        || info.readUInt16BE(2) !== 0xfb01 || info.readUInt16BE(4) !== info.length - 6
-        || !info.subarray(6).every(b => b >= 0x21 && b <= 0x7e)) fail();
+    if (info.length < 7 || info.readUInt16BE(0) !== info.length - 2) fail();
+    let offset = 2;
+    if (info.readUInt16BE(offset) === 1) {
+      if (info.length < 27 || info.readUInt16BE(4) !== 16 || info.readBigUInt64BE(6) !== 3600n) fail();
+      const expiry = info.readBigUInt64BE(14);
+      if (expiry <= 0n || expiry % 3600n || expiry > BigInt(Number.MAX_SAFE_INTEGER)) fail();
+      expires = Number(expiry);
+      if (at !== undefined && at >= expires) fail();
+      offset = 22;
+    }
+    const scopeLength = info.length - offset - 4;
+    if (scopeLength < 1 || scopeLength > 128 || info.readUInt16BE(offset) !== 0xfb01
+        || info.readUInt16BE(offset + 2) !== scopeLength
+        || !info.subarray(offset + 4).every(b => b >= 0x21 && b <= 0x7e)) fail();
     if (!verifyPartiallyBlind(publicKey, bytes.subarray(0, 98), info, bytes.subarray(98))) fail();
   } else if (!verify('sha384', bytes.subarray(0, 98), {
     key: publicKey, padding: constants.RSA_PKCS1_PSS_PADDING, saltLength: 48,
   }, bytes.subarray(98))) fail();
-  return { keyId, notBefore: key.notBefore, issuanceEnd: key.issuanceEnd };
+  if (expires === undefined && at !== undefined
+      && key.issuanceEnd !== null && at >= key.issuanceEnd + 300) fail();
+  return { keyId, notBefore: key.notBefore, issuanceEnd: key.issuanceEnd,
+    ...(expires === undefined ? {} : { expires }) };
 }
 
 // Draft partially-blind-rsa-02: metadata-dependent exponent and prefixed message.

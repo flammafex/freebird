@@ -14,9 +14,27 @@ test('scoped admission sends scope and requires the matching response', async ()
     assert.equal(init.headers['Freebird-Scope'], 'ballot:42');
     return Response.json({ admission: CODE, scope: 'ballot:42' });
   };
-  assert.equal(await requestAdmission({ issuer: ISSUER, key: KEY, scope: 'ballot:42', fetch }), CODE);
+  assert.deepEqual(await requestAdmission({ issuer: ISSUER, key: KEY, scope: 'ballot:42', fetch }),
+    { admission: CODE, scope: 'ballot:42' });
   await assert.rejects(requestAdmission({ issuer: ISSUER, key: KEY, scope: 'ballot:42',
     fetch: async () => Response.json({ admission: CODE, scope: 'other' }) }));
+});
+
+test('scoped expiry request and default expiry response', async () => {
+  const expires = 86400;
+  const options = { issuer: ISSUER, key: KEY, scope: 'pool:7' };
+  const fetch = async (url, init) => {
+    assert.equal(init.headers['Freebird-Expires'], String(expires));
+    return Response.json({ admission: CODE, scope: options.scope, expires });
+  };
+  assert.deepEqual(await requestAdmission({ ...options, expires, fetch }),
+    { admission: CODE, scope: options.scope, expires });
+  assert.equal((await requestAdmission({ ...options,
+    fetch: async () => Response.json({ admission: CODE, scope: options.scope, expires }) })).expires, expires);
+  for (const returned of [undefined, expires + 3600, '86400']) {
+    await assert.rejects(requestAdmission({ ...options, expires,
+      fetch: async () => Response.json({ admission: CODE, scope: options.scope, expires: returned }) }));
+  }
 });
 assert.equal(KEY.length, 47);
 assert.equal(CODE.length, 43);

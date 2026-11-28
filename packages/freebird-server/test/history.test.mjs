@@ -6,6 +6,62 @@ import { historyChain } from '../src/history.mjs';
 import { verifyPartiallyBlind } from '../src/history.mjs';
 import { readFile } from 'node:fs/promises';
 import { createPublicKey } from 'node:crypto';
+import { createPrivateKey, hkdfSync } from 'node:crypto';
+
+test('expiring metadata tokens bind both extensions and enforce expiry', async () => {
+  const load = async name => JSON.parse(await readFile(new URL(`../../../common/test-fixtures/privacy-pass/${name}`, import.meta.url)));
+  const { vectors: [v] } = await load('partially-blind-rsa-02-b.json');
+  const { exchange: x } = await load('public-metadata-03-privacypass-ts.json');
+  const info = Buffer.from('001e000100100000000000000e100000000000015180fb010006706f6f6c3a37', 'hex');
+  const expanded = Buffer.from(hkdfSync('sha384', Buffer.concat([Buffer.from('key'), info, Buffer.of(0)]),
+    Buffer.from(v.n, 'hex'), Buffer.from('PBRSA'), 144));
+  expanded[0] &= 63;
+  expanded[127] |= 1;
+  const exponent = BigInt(`0x${expanded.subarray(0, 128).toString('hex')}`);
+  const p = BigInt(`0x${v.p}`);
+  const q = BigInt(`0x${v.q}`);
+  const inverse = (a, m) => {
+    let [r, next, s, t] = [m, a % m, 0n, 1n];
+    while (next) {
+      const quotient = r / next;
+      [r, next, s, t] = [next, r - quotient * next, t, s - quotient * t];
+    }
+    return (s % m + m) % m;
+  };
+  const d = inverse(exponent, (p - 1n) * (q - 1n));
+  const b64 = value => {
+    let hex = value.toString(16);
+    if (hex.length % 2) hex = `0${hex}`;
+    return Buffer.from(hex, 'hex').toString('base64url');
+  };
+  const privateKey = createPrivateKey({ format: 'jwk', key: {
+    kty: 'RSA', n: b64(p * q), e: b64(exponent), d: b64(d), p: b64(p), q: b64(q),
+    dp: b64(d % (p - 1n)), dq: b64(d % (q - 1n)), qi: b64(inverse(q, p)),
+  } });
+  const spki = Buffer.from(x.token_key, 'hex');
+  const input = Buffer.alloc(98);
+  input.writeUInt16BE(55930);
+  createHash('sha256').update(spki).digest().copy(input, 66);
+  const length = Buffer.alloc(4);
+  length.writeUInt32BE(info.length);
+  const sig = sign('sha384', Buffer.concat([Buffer.from('msg'), length, info, input]),
+    { key: privateKey, padding: constants.RSA_PKCS1_PSS_PADDING, saltLength: 48 });
+  const token = Buffer.concat([input, sig]);
+  const chain = historyChain('issuer.test', [{ spki, notBefore: 0, tokenType: 55930 }])[0];
+  const history = verifyKeyHistory({
+    format: 'freebird-key-history-v1', 'issuer-name': 'issuer.test', head: chain,
+    keys: [{ 'token-type': 55930, 'token-key': padded(spki), 'not-before': 0, chain }],
+  }, { issuerName: 'issuer.test' });
+  assert.equal(verifyTokenOffline(token, history, { extensions: info, at: 86399 }).expires, 86400);
+  const retired = { ...history, keys: history.keys.map(key => ({ ...key, issuanceEnd: 3600 })) };
+  assert.equal(verifyTokenOffline(token, retired, { extensions: info, at: 86399 }).expires, 86400);
+  for (const at of [86400, 90000]) {
+    assert.throws(() => verifyTokenOffline(token, history, { extensions: info, at }));
+  }
+  const changed = Buffer.from(info);
+  changed[21] ^= 1;
+  assert.throws(() => verifyTokenOffline(token, history, { extensions: changed }));
+});
 
 test('mixed chain vector shared with Rust', () => {
   assert.deepEqual(historyChain('issuer.test', [

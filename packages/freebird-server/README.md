@@ -72,7 +72,15 @@ but the advisory for its transitive `sjcl` dependency remains unresolved:
 
 `requestAdmission({ issuer, key, scope, ...options })` accepts an optional
 scope of 1–128 visible ASCII bytes. It sends `Freebird-Scope` and requires
-the response's scope to match before returning the admission code.
+the response's scope to match. **Breaking change (unpublished package):**
+scoped calls return `{ admission, scope, expires? }`, not a bare code.
+Unscoped calls still return a code string.
+
+`requestAdmission({ issuer, key, scope, expires?, …options })` optionally
+sends `Freebird-Expires` as a positive whole-hour Unix timestamp. When
+requested, the response must include the same expiry. If omitted, the
+Issuer may choose a default, returned as `expires`. The Issuer enforces
+its configured lifetime window.
 
 `verifyKeyHistory(doc, options)` accepts both type 2 and 0xDA7A (55930),
 ordered by activation time then token type. Returned keys include
@@ -86,6 +94,13 @@ derives the metadata-dependent public exponent with HKDF-SHA384 and
 checks RSA-PSS/SHA-384 with a 48-byte salt over the prefixed message.
 Missing, malformed or changed extensions are rejected. These experimental
 tokens retain the verification and single-spend limitations below.
+
+It also accepts `[Expiration, Scope]` metadata with precision 3600 and a
+positive hourly expiry, returning `expires` alongside the key information.
+When `at` is supplied, `at >= expires` is rejected with no clock-skew grace.
+Expiring tokens use their signed expiry rather than the old key's
+300-second retirement grace as the upper time bound. Omitting `at` checks
+the signature and metadata structure, not whether the token has expired.
 
 ```js
 import {

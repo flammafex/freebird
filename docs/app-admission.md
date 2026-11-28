@@ -142,6 +142,23 @@ repeated header returns 400, and so does any scope when `public_metadata`
 is off. The Issuer sees the scope of every code and request, so use scopes
 that many users share.
 
+### Set when a scoped token expires.
+
+When the operator sets `max_token_lifetime_hours`, users can obtain scoped
+tokens ahead of time and use them until they expire. Add one
+`Freebird-Expires` header with a Unix time on a whole hour, between one hour
+and `max_token_lifetime_hours` ahead, such as the time a ballot closes:
+
+```http
+Freebird-Scope: ballot:42
+Freebird-Expires: 1767225600
+```
+
+The response adds `"expires":1767225600`. Without the header, the code
+expires at the latest UTC midnight within the maximum. Give every code for
+one scope the same expiry, so that the expiry does not distinguish users.
+Pass the expiry to the user with the code; the browser package needs both.
+
 ## Recovery revokes every application key.
 
 During [stopped recovery](recovery.md), `recover-issuer-admission` revokes

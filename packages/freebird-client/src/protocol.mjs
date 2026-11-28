@@ -95,6 +95,44 @@ export function scopeFromExtensions(bytes) {
   return new TextDecoder().decode(bytes.subarray(6));
 }
 
+export function validateExpiry(expires, now = Date.now() / 1000) {
+  if (!Number.isSafeInteger(expires) || expires <= 0 || expires % 3600
+      || expires <= now - 300) {
+    throw protocolError('admission', 'Expiry must be a future whole-hour Unix timestamp (five-minute clock tolerance).');
+  }
+  return expires;
+}
+
+export function expirationExtensions(scope, expires, now = Date.now() / 1000) {
+  scopeFromExtensions(scope);
+  validateExpiry(expires, now);
+  const bytes = new Uint8Array(scope.length + 20);
+  const view = new DataView(bytes.buffer);
+  view.setUint16(0, bytes.length - 2);
+  view.setUint16(2, 1);
+  view.setUint16(4, 16);
+  view.setBigUint64(6, 3600n);
+  view.setBigUint64(14, BigInt(expires));
+  bytes.set(scope.subarray(2), 22);
+  return bytes;
+}
+
+function checkAuthorizationExtensions(bytes) {
+  if (bytes.length >= 27 && bytes[2] === 0 && bytes[3] === 1) {
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    const expires = view.getBigUint64(14);
+    if (view.getUint16(0) !== bytes.length - 2 || view.getUint16(4) !== 16
+        || view.getBigUint64(6) !== 3600n || expires <= 0n || expires % 3600n
+        || expires > BigInt(Number.MAX_SAFE_INTEGER)) {
+      throw protocolError('challenge', 'Invalid expiration extension.');
+    }
+    const scope = new Uint8Array(bytes.length - 20);
+    new DataView(scope.buffer).setUint16(0, scope.length - 2);
+    scope.set(bytes.subarray(22), 2);
+    scopeFromExtensions(scope);
+  } else scopeFromExtensions(bytes);
+}
+
 // `tokenKeys` and `metadataKeys` list their own series' usable keys at `now` (Unix seconds).
 // RFC 9578 Section 4 allows
 // a scheduled key with a future `not-before` time before the current key, so that key is not usable yet.
@@ -172,7 +210,7 @@ export function authorizationHeader(token) {
   }
   if (bytes.length !== 354) throw new TypeError('The token must be a 354-byte type-2 token.');
   if (bytes[0] === 0xda && bytes[1] === 0x7a) {
-    scopeFromExtensions(decodePaddedBase64url(extensions));
+    checkAuthorizationExtensions(decodePaddedBase64url(extensions));
     return `PrivateToken token="${token}", extensions="${extensions}"`;
   }
   return `PrivateToken token="${token}"`;

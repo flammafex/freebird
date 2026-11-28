@@ -263,6 +263,10 @@ then generates a separate signing key for scoped tokens, which takes from
 a few seconds to a minute, and installs it on the Origin. Applications can
 then request codes for one scope, as described in
 [scoped tokens](integration.md#limit-who-can-get-a-token-for-each-scope).
+To let users obtain scoped tokens ahead of time, also set
+`max_token_lifetime_hours` (2 to 2160) before `setup`; it cannot change
+later. The Origin then keeps each old scoped-token key until its tokens
+expire, so rotations happen at most once every `max_token_lifetime_hours`.
 
 The Issuer refuses to start if the file enables a method whose state is
 missing. Render the nginx file again, run `nginx -t`, reload nginx, and start

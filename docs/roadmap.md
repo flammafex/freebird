@@ -10,9 +10,7 @@ Freebird implements Privacy Pass drafts that applications using Freebird need, a
 
 **Public-metadata issuance** from [draft-ietf-privacypass-public-metadata-issuance-03](https://datatracker.ietf.org/doc/draft-ietf-privacypass-public-metadata-issuance/), with partially blind RSA from [draft-irtf-cfrg-partially-blind-rsa-02](https://datatracker.ietf.org/doc/draft-irtf-cfrg-partially-blind-rsa/), is implemented as token type `0xDA7A`. It binds a public label into the token's signature. With `public_metadata = true`, the label is the route's scope, such as a ballot. An application server requests an admission code for one scope, and a token obtained with that code works only at that scope. An application can therefore limit each ballot, or any other scoped resource, to the users it chooses. The Issuer, Origin, follower, rotation, recovery catalogs, and the browser and server packages support it, and `@cloudflare/privacypass-ts` 0.9.0 obtains and redeems scoped tokens from a live Freebird. Remaining work: a fuzzing campaign for the new parsers, and scoped codes from invitations and the puzzle, which today only app admission issues.
 
-The planned draft:
-
-- **The expiration extension** would give tokens a lifetime independent of key rotation, which long-lived scoped tokens need.
+**The expiration extension** from [draft-ietf-privacypass-expiration-extension-00](https://datatracker.ietf.org/doc/draft-ietf-privacypass-expiration-extension/) is implemented for scoped tokens. With `max_token_lifetime_hours`, the application sets each scoped code's expiry, and users can obtain a scoped token ahead of time and redeem it before it expires. The Origin offers one fixed challenge per scope and keeps old keys until their tokens expire. No independent implementation of this draft exists to test against.
 
 Later candidates are the reverse-flow drafts, for exchanging spent tokens for new ones, and anonymous credit tokens, for balances.
 

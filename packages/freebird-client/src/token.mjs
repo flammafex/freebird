@@ -6,6 +6,7 @@ import { publicVerif, TokenChallenge, Extensions } from './privacypass.mjs';
 import {
   DIRECTORY_PATH, authorizationHeader, checkChallenge, checkDirectory, isAdmissionCode,
   parseJSON, parsePrivateTokenChallenge, transportAllowed,
+  expirationExtensions, validateExpiry,
 } from './protocol.mjs';
 import { configure, discard, readBytes, readText, refusal, send } from './transport.mjs';
 import { encodeBatchRequests, parseBatchResponse } from './batch.mjs';
@@ -44,10 +45,15 @@ async function obtain(challengeHeader, options, batch) {
   if (typeof admission !== 'string' && typeof admission !== 'function') {
     throw new TypeError('admission must be an admission code string or a function that returns one.');
   }
-  const { bytes, spki, extensions } = parsePrivateTokenChallenge(challengeHeader);
+  const { bytes, spki, extensions: suggested } = parsePrivateTokenChallenge(challengeHeader);
+  let extensions = suggested;
   const challenge = parseChallenge(bytes);
   if (batch && extensions) {
     throw protocolError('issuance', 'Batching metadata tokens is not supported.');
+  }
+  if (options.expires !== undefined) {
+    validateExpiry(options.expires);
+    if (!extensions) throw protocolError('admission', 'Expiry requires a scoped metadata token.');
   }
 
   const directoryURL = new URL(DIRECTORY_PATH, config.origin);
@@ -61,6 +67,18 @@ async function obtain(challengeHeader, options, batch) {
   notify(config, 'challenged');
 
   let code = typeof admission === 'function' ? await admission() : admission;
+  let expires = options.expires;
+  if (code && typeof code === 'object') {
+    if (expires !== undefined && code.expires !== undefined && expires !== code.expires) {
+      throw protocolError('admission', 'Admission expiry does not match the requested expiry.');
+    }
+    expires ??= code.expires;
+    code = code.admission;
+  }
+  if (expires !== undefined) {
+    if (!extensions) throw protocolError('admission', 'Expiry requires a scoped metadata token.');
+    extensions = expirationExtensions(extensions, expires);
+  }
   if (!isAdmissionCode(code)) throw protocolError('admission', 'The admission code is malformed.');
   notify(config, 'admitted');
 
@@ -113,7 +131,8 @@ async function obtain(challengeHeader, options, batch) {
     const serialized = token.serialize();
     if (serialized.length !== TOKEN_LENGTH) throw protocolError('issuance', 'Invalid type-2 token length.');
     const encoded = encodePaddedBase64url(serialized);
-    tokens.push(extensions ? { token: encoded, extensions: encodePaddedBase64url(extensions) } : encoded);
+    tokens.push(extensions ? { token: encoded, extensions: encodePaddedBase64url(extensions),
+      ...(expires === undefined ? {} : { expires }) } : encoded);
   }
   notify(config, 'issued');
   return tokens;
@@ -130,12 +149,15 @@ export async function fetchWithToken(url, options = {}) {
   const config = configure(options);
   const target = protectedURL(url, config.allowInsecureLoopback);
   const init = requestInit(options.init);
-  const first = await send('access', target, init, config);
-  if (first.status !== 401) return first;
-  const challenge = first.headers.get('WWW-Authenticate');
-  await discard(first);
+  let token = options.token;
+  if (token === undefined) {
+    const first = await send('access', target, init, config);
+    if (first.status !== 401) return first;
+    const challenge = first.headers.get('WWW-Authenticate');
+    await discard(first);
 
-  const token = await obtainToken(challenge, options);
+    token = await obtainToken(challenge, options);
+  }
   const headers = new Headers(init.headers);
   headers.set('Authorization', authorizationHeader(token));
   const response = await send('access', target, { ...init, headers }, config);
@@ -146,6 +168,22 @@ export async function fetchWithToken(url, options = {}) {
     });
   }
   return response;
+}
+
+// Fetch only a challenge; do not spend the resulting token at the Origin.
+export async function fetchToken(url, options = {}) {
+  const config = configure(options);
+  if (options.expires !== undefined) validateExpiry(options.expires);
+  const response = await send('access', protectedURL(url, config.allowInsecureLoopback),
+    { method: 'GET' }, config);
+  const header = response.headers.get('WWW-Authenticate');
+  const status = response.status;
+  await discard(response);
+  if (status !== 401) throw protocolError('challenge', 'Fetch-ahead requires an Origin challenge (HTTP 401).');
+  if (!parsePrivateTokenChallenge(header).extensions) {
+    throw protocolError('challenge', 'Fetch-ahead requires a scoped metadata token.');
+  }
+  return obtainToken(header, options);
 }
 
 function notify(config, stage) {

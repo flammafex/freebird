@@ -96,6 +96,19 @@ new challenge and token automatically. The Issuer sees each token's scope,
 so a token is unlinkable only among the tokens for that scope. Use scopes
 that many users share.
 
+### Let users obtain scoped tokens ahead of time.
+
+With `max_token_lifetime_hours` also set before `setup`, scoped tokens
+carry an expiry, and each scoped route offers the same challenge to every
+user for as long as its key lasts. A user can obtain a token when the
+application approves them and redeem it later, for example vote days
+after becoming eligible. This also separates the time a user obtains a
+token from the time they use it, which makes the two harder to
+correlate. The application sets the expiry when it requests the code, as
+described in [app admission](app-admission.md#set-when-a-scoped-token-expires).
+The browser package's fetch-ahead helper obtains a token that the page
+stores and presents later.
+
 ## The application server requests an admission code for one user.
 
 Register the application once with `app-add` for

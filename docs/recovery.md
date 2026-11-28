@@ -59,7 +59,10 @@ With scoped tokens (`public_metadata = true`), the script also finds
 scoped-token keys in `origin.sqlite`. It records and checks that key history
 the same way. A check fails if the catalog and the restored state disagree on
 whether scoped-token keys exist at either role, so a deleted file cannot
-shrink the history that the catalog protects.
+shrink the history that the catalog protects. The catalog also records the
+Origin's `max_token_lifetime_hours`. Context recovery invalidates every
+scoped token that users obtained ahead of time, so applications must give
+those users new codes.
 
 Keep a copy of the catalog and the record of which backup and catalog are
 current outside any whole-VPS snapshot that you might restore. Do not keep
