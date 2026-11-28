@@ -16,6 +16,8 @@ successful parses re-encode to identical bytes.
 | `presented_token` | `parse_presented_token` for type `0x0002` and type `0xDA7A` with `extensions` |
 | `extended_token_request` | `ExtendedTokenRequest::from_bytes` and `to_bytes` |
 | `metadata_public_key_spki` | `MetadataPublicKey::from_spki` with canonical bytes only |
+| `credit_token_challenge` | `CreditTokenChallenge::parse`, `serialize`, and the check that the digest is deterministic |
+| `credit_token` | `CreditToken::from_bytes` and `to_bytes` for type `0xE5AD` |
 
 ## A nightly toolchain builds and runs the fuzz targets
 

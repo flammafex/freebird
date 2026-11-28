@@ -18,6 +18,8 @@ TARGETS = (
     "presented_token",
     "extended_token_request",
     "metadata_public_key_spki",
+    "credit_token_challenge",
+    "credit_token",
 )
 
 
@@ -155,6 +157,28 @@ def main():
         "duplicate-token": b'PrivateToken token="AA==", TOKEN="AA=="',
     }.items():
         seed("authorization_header", name, value)
+
+    # Type 0xE5AD challenges: an empty and a 32-byte credential_context, one or several origins.
+    for context in (b"", bytes(32)):
+        for origins in (b"", b"origin.example"):
+            credit = (
+                b"\xe5\xad"
+                + len(b"issuer.example").to_bytes(2, "big")
+                + b"issuer.example"
+                + bytes([0])
+                + len(origins).to_bytes(2, "big")
+                + origins
+                + bytes([len(context)])
+                + context
+            )
+            seed("credit_token_challenge", f"handmade-{len(context)}-{len(origins)}", credit)
+            seed("credit_token_challenge", f"handmade-{len(context)}-{len(origins)}-trailing", credit + b"\x00")
+    seed("credit_token_challenge", "wrong-type", b"\x00\x02" + bytes(20))
+    seed("credit_token", "zero-body", b"\xe5\xad" + bytes(96))
+    seed("credit_token", "type-only", b"\xe5\xad")
+    seed("credit_token", "too-short", b"\xe5\xad" + bytes(65))
+    seed("credit_token", "minimal", b"\xe5\xad" + bytes(66))
+    seed("credit_token", "wrong-type", b"\x00\x02" + bytes(96))
 
     size = sum(path.stat().st_size for path in (FUZZ / "corpus").glob("*/*"))
     assert size < 1_000_000, size

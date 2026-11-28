@@ -378,6 +378,7 @@ pub fn build_challenge_header_with_extensions(
 }
 
 pub mod batch;
+pub mod credit;
 pub mod extensions;
 pub mod public_metadata;
 

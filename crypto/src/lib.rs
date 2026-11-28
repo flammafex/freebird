@@ -3,5 +3,6 @@
 
 //! Freebird uses these cryptographic primitives to issue and verify Privacy Pass tokens.
 
+pub mod credit;
 pub mod privacy_pass;
 pub mod public_metadata;

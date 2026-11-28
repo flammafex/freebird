@@ -19,6 +19,8 @@ Maintainers must monitor the pin, review upstream changes and advisories, and re
 Changes to the fork or its resolved backend require a fresh source diff, RFC vector and integration tests, and security review before changing the pin.
 There is no accepted upstream compatibility patch.
 
+The lockfile also pins `anonymous-credit-tokens 0.4.2` from crates.io, for experimental anonymous credit tokens (type `0xE5AD`). Its author also wrote the drafts it implements, and it describes itself as experimental and unaudited. It brings in `curve25519-dalek`, `blake3`, and `ciborium`. No service path uses it yet. The independent review must cover it and Freebird's wrapper in `crypto/src/credit.rs` before any service enables credit tokens.
+
 On 2026-11-16, an unsuppressed `cargo audit` of this lockfile exited 0 with three allowed warnings:
 
 - The `pin-utils` crate is unmaintained, as recorded in `RUSTSEC-2026-0441`.
