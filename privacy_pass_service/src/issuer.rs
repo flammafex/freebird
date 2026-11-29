@@ -75,14 +75,22 @@ pub(crate) struct Keys {
     /// Every key with a start time, in start order, including retired keys. The published history
     /// lists the ones that have started.
     history: Vec<Entry>,
-    /// Records of every series for the reverse flow and standing tokens, with successor windows.
+    /// Records of the type-2 and metadata series for the reverse flow and standing tokens, with
+    /// successor windows. Credit keys are verified privately, so they are not listed.
     pub(crate) records: Vec<(u16, KeyRecord)>,
+    /// Anonymous-credit private keys in activation order. Empty when credits are off.
+    pub(crate) credit: Vec<CreditSigningKey>,
 }
 
 impl Keys {
     /// Reads every series from its store, as startup does. The stores are locked by the caller's
     /// Issuer, so the result is consistent with the stores' high-water marks.
-    fn load(blind: &KeyStore, metadata: Option<&MetadataKeyStore>, now: u64) -> Result<Self> {
+    fn load(
+        blind: &KeyStore,
+        metadata: Option<&MetadataKeyStore>,
+        credit: Option<&CreditKeyStore>,
+        now: u64,
+    ) -> Result<Self> {
         let blind_manifest = blind.manifest(now)?;
         let blind_keys = blind.signing_keys(now)?;
         let mut history = key_history::started(&blind_manifest.keys, u64::MAX, 2);
@@ -106,11 +114,16 @@ impl Keys {
                     .map(|key| (METADATA_TOKEN_TYPE, key)),
             );
         }
+        let credit_keys = match credit {
+            Some(store) => store.signing_keys(now)?,
+            None => Vec::new(),
+        };
         Ok(Self {
             blind: blind_keys,
             metadata: metadata_keys,
             history,
             records,
+            credit: credit_keys,
         })
     }
 }
@@ -143,12 +156,13 @@ impl LiveKeys {
     }
 }
 
-/// A key series that operators can change while the Issuer runs. The anonymous-credit series is
-/// not live yet: it keeps its startup keys until a later change adds its rotation.
+/// A key series that operators can change while the Issuer runs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LiveSeries {
     Blind,
     Metadata,
+    /// Anonymous credits. A credit key starts only at an epoch boundary.
+    Credit,
 }
 
 /// Why a live key change did not complete. `Refused` means nothing changed, and its message is the
@@ -164,6 +178,10 @@ pub const RELOAD_FAILED: &str =
     "key change committed, but the running issuer could not reload its keys; restart the issuer before relying on it";
 pub const METADATA_STATUS_UNREADABLE: &str = "cannot read public metadata key status";
 pub const CREDIT_STATUS_UNREADABLE: &str = "cannot read credit key status";
+pub const CREDIT_OFF: &str =
+    "anonymous credits are off on this issuer, so it has no credit key series";
+pub const CREDIT_NOT_BOUNDARY: &str =
+    "a credit key starts at an epoch boundary: choose a whole epoch start in Unix seconds";
 pub const METADATA_OFF: &str =
     "public metadata is off on this issuer, so it has no metadata key series";
 
@@ -174,6 +192,8 @@ pub struct Issuer {
     /// The optional type `0xDA7A` key series, also locked while the issuer serves. It shares
     /// the latch with the type-2 series.
     metadata_store: Option<Arc<MetadataKeyStore>>,
+    /// The anonymous-credit key series, when credits are on. It is locked while the issuer serves.
+    credit_store: Option<Arc<CreditKeyStore>>,
     /// The signing keys, history, and records for the reverse flow and standing tokens. A live
     /// change swaps in a new snapshot, and requests keep the one they started with.
     live: Arc<LiveKeys>,
@@ -188,10 +208,6 @@ pub struct Issuer {
     max_token_lifetime: u64,
     /// Standing tokens, when enabled. They are checked before the request's admission code.
     standing: Option<Arc<Standing>>,
-    /// The credit key series (token type 0xE5AD), when `credit_amount` is set. Its store stays
-    /// locked while the issuer serves.
-    _credit_store: Option<CreditKeyStore>,
-    pub(crate) credit_keys: Arc<Vec<CreditSigningKey>>,
     pub(crate) credit: Option<CreditIssuing>,
     /// The spend state for anonymous credits, opened at startup when credits are on.
     pub(crate) credit_db: Option<Arc<crate::credit_spend::CreditDb>>,
@@ -347,7 +363,7 @@ impl Issuer {
         let key_store = Arc::new(KeyStore::open(key_path)?);
         // Credit keys are deliberately absent: credit tokens are verified privately by the Issuer,
         // so an offline verifier of the published history could not check them.
-        let keys = Keys::load(&key_store, None, now)?;
+        let keys = Keys::load(&key_store, None, None, now)?;
         let hour = now / SECONDS_PER_HOUR;
         let hours: Vec<u64> = keys.blind.iter().map(|k| k.activation_hour).collect();
         ensure!(
@@ -357,6 +373,7 @@ impl Issuer {
         Ok(Self {
             key_store,
             metadata_store: None,
+            credit_store: None,
             live: Arc::new(LiveKeys::new(keys)),
             latch: AtomicU64::new(hour),
             admission,
@@ -366,8 +383,6 @@ impl Issuer {
             batch_size: 1,
             max_token_lifetime: 0,
             standing: None,
-            _credit_store: None,
-            credit_keys: Arc::new(Vec::new()),
             credit: None,
             credit_db: None,
         })
@@ -396,41 +411,47 @@ impl Issuer {
         let params = CreditParams::new(&self.issuer_name)?;
         CreditTokenChallenge::new(&self.issuer_name, &[], origin_name, &[0; 32])
             .context("invalid origin name for credit challenges")?;
-        let store = CreditKeyStore::open(path)?;
-        let keys = store.signing_keys(now)?;
-        let hour = self.latch.load(Ordering::SeqCst);
-        let hours: Vec<u64> = keys.iter().map(|key| key.activation_hour).collect();
-        ensure!(
-            select_active(&hours, hour).is_some(),
-            "no active credit issuer key at this time"
-        );
+        let store = Arc::new(CreditKeyStore::open(path)?);
         self.credit = Some(CreditIssuing {
             params,
             amount,
             epoch_seconds: epoch_days * SECONDS_PER_DAY,
             origin_name: origin_name.to_owned(),
         });
-        self.credit_keys = Arc::new(keys);
-        self._credit_store = Some(store);
+        self.credit_store = Some(store.clone());
+        let keys = Keys::load(
+            &self.key_store,
+            self.metadata_store.as_deref(),
+            Some(store.as_ref()),
+            now,
+        )?;
+        let hour = self.latch.load(Ordering::SeqCst);
+        let hours: Vec<u64> = keys.credit.iter().map(|key| key.activation_hour).collect();
+        ensure!(
+            select_active(&hours, hour).is_some(),
+            "no active credit issuer key at this time"
+        );
+        self.live.replace(keys);
         Ok(self)
     }
 
-    /// The credit key selected at `now`, with the same latch as the other series.
-    pub(crate) fn selected_credit(&self, now: u64) -> Option<usize> {
+    /// The credit key selected at `now` in `keys`, with the same latch as the other series.
+    pub(crate) fn selected_credit(&self, keys: &Keys, now: u64) -> Option<usize> {
         let hour = now / SECONDS_PER_HOUR;
         let effective = self.latch.fetch_max(hour, Ordering::SeqCst).max(hour);
-        let hours: Vec<u64> = self
-            .credit_keys
-            .iter()
-            .map(|key| key.activation_hour)
-            .collect();
+        let hours: Vec<u64> = keys.credit.iter().map(|key| key.activation_hour).collect();
         select_active(&hours, effective)
     }
 
     /// Enables the separate public-metadata key series, keeping its store locked.
     pub fn with_metadata_keys(mut self, path: impl AsRef<Path>, now: u64) -> Result<Self> {
         let store = Arc::new(MetadataKeyStore::open(path)?);
-        let keys = Keys::load(&self.key_store, Some(store.as_ref()), now)?;
+        let keys = Keys::load(
+            &self.key_store,
+            Some(store.as_ref()),
+            self.credit_store.as_deref(),
+            now,
+        )?;
         let hour = self.latch.load(Ordering::SeqCst);
         let hours: Vec<_> = keys
             .metadata
@@ -450,7 +471,12 @@ impl Issuer {
     /// change, so `now` is at or after each store's high-water mark. The latch rules are unchanged:
     /// the active key must exist at the later of the latch and `now`, for each enabled series.
     pub(crate) fn reload(&self, now: u64) -> Result<()> {
-        let keys = Keys::load(&self.key_store, self.metadata_store.as_deref(), now)?;
+        let keys = Keys::load(
+            &self.key_store,
+            self.metadata_store.as_deref(),
+            self.credit_store.as_deref(),
+            now,
+        )?;
         let effective = self
             .latch
             .load(Ordering::SeqCst)
@@ -471,6 +497,13 @@ impl Issuer {
                 "no active metadata issuer key at this time"
             );
         }
+        if self.credit_store.is_some() {
+            let hours: Vec<u64> = keys.credit.iter().map(|key| key.activation_hour).collect();
+            ensure!(
+                select_active(&hours, effective).is_some(),
+                "no active credit issuer key at this time"
+            );
+        }
         self.live.replace(keys);
         Ok(())
     }
@@ -479,6 +512,12 @@ impl Issuer {
         self.metadata_store
             .as_deref()
             .ok_or(LiveError::Refused(METADATA_OFF))
+    }
+
+    fn credit_store(&self) -> std::result::Result<&CreditKeyStore, LiveError> {
+        self.credit_store
+            .as_deref()
+            .ok_or(LiveError::Refused(CREDIT_OFF))
     }
 
     /// Swaps in the stores' current state after a committed change.
@@ -496,6 +535,7 @@ impl Issuer {
         let id = match series {
             LiveSeries::Blind => self.key_store.stage(now),
             LiveSeries::Metadata => self.metadata_store()?.stage(now),
+            LiveSeries::Credit => self.credit_store()?.stage(now),
         }
         .map_err(|_| LiveError::Refused(STAGE_REFUSED))?;
         self.commit(now)?;
@@ -513,6 +553,18 @@ impl Issuer {
         match series {
             LiveSeries::Blind => schedule_in(&self.key_store, key_id, at, now)?,
             LiveSeries::Metadata => schedule_in(self.metadata_store()?, key_id, at, now)?,
+            LiveSeries::Credit => {
+                // Credit keys change only at an epoch boundary, so that no credential spans two keys.
+                let epoch = self
+                    .credit
+                    .as_ref()
+                    .ok_or(LiveError::Refused(CREDIT_OFF))?
+                    .epoch_seconds;
+                if !at.is_multiple_of(epoch) {
+                    return Err(LiveError::Refused(CREDIT_NOT_BOUNDARY));
+                }
+                schedule_in(self.credit_store()?, key_id, at, now)?
+            }
         }
         self.commit(now)
     }
@@ -527,6 +579,7 @@ impl Issuer {
         match series {
             LiveSeries::Blind => self.key_store.retire(key_id, now),
             LiveSeries::Metadata => self.metadata_store()?.retire(key_id, now),
+            LiveSeries::Credit => self.credit_store()?.retire(key_id, now),
         }
         .map_err(|_| LiveError::Refused(RETIRE_REFUSED))?;
         self.commit(now)
@@ -549,7 +602,7 @@ impl Issuer {
                 key_status::metadata_state,
             )?);
         }
-        if let Some(store) = &self._credit_store {
+        if let Some(store) = &self.credit_store {
             let credit = store.manifest(now).map_err(|_| CREDIT_STATUS_UNREADABLE)?;
             rows.extend(key_status::rows(&credit.keys, key_status::credit_state)?);
         }
@@ -641,7 +694,7 @@ impl Issuer {
                     .chain(std::iter::once(entry(&keys.metadata[index], false))),
             );
         }
-        if let Some(index) = self.selected_credit(now) {
+        if let Some(index) = self.selected_credit(keys, now) {
             let entry = |key: &CreditSigningKey, scheduled: bool| {
                 let mut entry = serde_json::json!({
                     "token-type": CREDIT_TOKEN_TYPE,
@@ -654,11 +707,11 @@ impl Issuer {
                 entry
             };
             token_keys.extend(
-                self.credit_keys[index + 1..]
+                keys.credit[index + 1..]
                     .iter()
                     .rev()
                     .map(|key| entry(key, true))
-                    .chain(std::iter::once(entry(&self.credit_keys[index], false))),
+                    .chain(std::iter::once(entry(&keys.credit[index], false))),
             );
         }
         serde_json::json!({
@@ -698,8 +751,8 @@ impl Issuer {
             .and_then(|index| keys.metadata.get(index + 1))
             .map(|key| key.activation_hour);
         let next_credit = self
-            .selected_credit(now)
-            .and_then(|index| self.credit_keys.get(index + 1))
+            .selected_credit(keys, now)
+            .and_then(|index| keys.credit.get(index + 1))
             .map(|key| key.activation_hour);
         next_type_two
             .into_iter()
@@ -982,7 +1035,8 @@ impl Issuer {
         let Some(credit) = self.credit.as_ref() else {
             return StatusCode::NOT_FOUND.into_response();
         };
-        let Some(index) = self.selected_credit(now) else {
+        let keys = self.snapshot();
+        let Some(index) = self.selected_credit(&keys, now) else {
             return StatusCode::SERVICE_UNAVAILABLE.into_response();
         };
         let epoch = now / credit.epoch_seconds;
@@ -999,7 +1053,7 @@ impl Issuer {
         };
         let header = build_credit_issuance_challenge_header(
             &challenge,
-            self.credit_keys[index].public.to_bytes(),
+            keys.credit[index].public.to_bytes(),
         );
         match HeaderValue::from_str(&header) {
             Ok(value) => (
@@ -1031,10 +1085,11 @@ impl Issuer {
             Ok(request) => request,
             Err(_) => return StatusCode::UNPROCESSABLE_ENTITY.into_response(),
         };
-        let Some(index) = self.selected_credit(now) else {
+        let keys = self.snapshot();
+        let Some(index) = self.selected_credit(&keys, now) else {
             return StatusCode::SERVICE_UNAVAILABLE.into_response();
         };
-        let key_id = self.credit_keys[index].public.key_id();
+        let key_id = keys.credit[index].public.key_id();
         if request.truncated_issuer_key_id != truncated_credit_key_id(&key_id) {
             return StatusCode::UNPROCESSABLE_ENTITY.into_response();
         }
@@ -1055,12 +1110,11 @@ impl Issuer {
         else {
             return StatusCode::INTERNAL_SERVER_ERROR.into_response();
         };
-        let keys = self.credit_keys.clone();
         let params = credit.params.clone();
         let amount = credit.amount;
         let encoded = request.encoded_request;
         let sign = move || {
-            keys[index]
+            keys.credit[index]
                 .secret
                 .issue(&params, &encoded, amount, &ctx)
                 .map(|encoded_response| CreditTokenResponse { encoded_response })
@@ -2005,6 +2059,7 @@ mod tests {
                 metadata: Vec::new(),
                 history: Vec::new(),
                 records: Vec::new(),
+                credit: Vec::new(),
             })),
             latch: AtomicU64::new(0),
             admission: adm.clone(),
@@ -2014,8 +2069,7 @@ mod tests {
             batch_size: 1,
             max_token_lifetime: 0,
             standing: None,
-            _credit_store: None,
-            credit_keys: Arc::new(Vec::new()),
+            credit_store: None,
             credit: None,
             credit_db: None,
         };

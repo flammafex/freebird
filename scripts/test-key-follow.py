@@ -297,6 +297,63 @@ def main():
                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60)
             require(due.returncode == 1, "rotation-due must report nothing due after the backup")
             print("key follow live rotation: passed")
+
+            phase = "credit rotation at an epoch boundary, offline and live"
+            credit = tmp / "credit"
+            credit.mkdir()
+            credit_config = credit / "freebird.toml"
+            credit_issuer_port = port()
+            backups = credit / "backups"
+            backups.mkdir()
+            # With credits on before setup, setup creates the credit key store with the other stores.
+            credit_config.write_text(
+                'issuer_name = "issuer.test"\norigin_name = "origin.test"\n'
+                "credit_amount = 100\ncredit_epoch_days = 1\nkey_notice_hours = 2\n"
+                "follow_issuer = true\n"
+                'issuer_state = "issuer-state"\norigin_state = "origin-state"\n'
+                f'backup_dir = "{backups}"\n'
+                f'issuer_listen = "127.0.0.1:{credit_issuer_port}"\n'
+                f'origin_listen = "127.0.0.1:{port()}"\n')
+            run([binary, "setup", credit_config])
+            # The offline rotation runs with both services stopped, and it writes the catalog too.
+            offline = run([binary, "rotate", credit_config]).decode()
+            match = re.search(r"^Started credit rotation: key ([0-9a-f]{64}) starts at epoch "
+                              r"boundary (\d+),", offline, re.MULTILINE)
+            require(match is not None, "offline rotate did not start a credit rotation")
+            offline_key, boundary = match.group(1), int(match.group(2))
+            # The backup just written includes the credit store, so nothing is due yet.
+            due = subprocess.run([str(binary), "rotation-due", str(credit_config)], cwd=tmp,
+                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60)
+            require(due.returncode == 1, "rotation-due must be quiet after the credit backup")
+            now = int(time.time())
+            # A credit key starts at a whole-day boundary at least 15 minutes away, within one day more.
+            require(boundary % 86400 == 0 and now + 900 <= boundary <= now + 2 * 86400,
+                    "credit boundary is not the first day boundary at least 15 minutes away")
+            issuer, _ = start([binary, "serve-issuer", "--config", credit_config], "issuer-credit")
+            wait_ready(credit_issuer_port, issuer)
+            # The live rotation finds the same pending boundary, so it changes nothing.
+            live = run([binary, "rotate-live", credit_config]).decode()
+            require(f"epoch boundary {boundary} (Unix seconds)" in live,
+                    "live rotation reports a different credit boundary than the offline rotation")
+            status = run([binary, "issuer-key-status-live", credit / "issuer-state"]).decode()
+            require(re.search(rf"^credit-scheduled {offline_key} {boundary} - -$", status,
+                              re.MULTILINE) is not None,
+                    "live status lacks the scheduled credit key")
+            status, document = http_get(credit_issuer_port, DIRECTORY)
+            require(status == 200, "directory status mismatch")
+            credit_keys = [key for key in json.loads(document)["token-keys"]
+                           if key["token-type"] == 58797]
+            require(len(credit_keys) == 2 and credit_keys[0].get("not-before") == boundary
+                    and "not-before" not in credit_keys[1],
+                    "directory must list the scheduled credit key first, with its boundary")
+            require(issuer.poll() is None, "issuer stopped during the credit rotation")
+            issuer.terminate()
+            issuer.wait(timeout=10)
+            stopped = run([binary, "issuer-key-status", credit / "issuer-state"]).decode()
+            require(re.search(rf"^credit-scheduled {offline_key} {boundary} - -$", stopped,
+                              re.MULTILINE) is not None,
+                    "offline status lacks the scheduled credit key")
+            print("key follow credit rotation: passed")
         except (RuntimeError, OSError, subprocess.SubprocessError) as error:
             detail = str(error) if type(error) is RuntimeError else type(error).__name__
             raise RuntimeError(f"{phase}: {detail}") from None

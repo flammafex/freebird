@@ -50,6 +50,9 @@ const ACCEPTANCE_GRACE: u64 = 300;
 pub trait KeyKind: Send + Sync + 'static {
     const VERSION: i64;
     const TOKEN_TYPE: u16;
+    /// Seconds after a successor starts before a superseded key may lose its private material.
+    /// Most series retire at once. Credit keys wait a day, for refunds of spends made in their epoch.
+    const RETIRE_GRACE: u64 = 0;
     type Secret;
     type Public;
     fn generate() -> Result<Self::Secret>;
@@ -111,6 +114,8 @@ pub struct CreditKind;
 impl KeyKind for CreditKind {
     const VERSION: i64 = CREDIT_TOKEN_TYPE as i64;
     const TOKEN_TYPE: u16 = CREDIT_TOKEN_TYPE;
+    // A spend row lives until a day after its epoch, and its refund needs this key until then.
+    const RETIRE_GRACE: u64 = 86_400;
     type Secret = CreditSecretKey;
     type Public = CreditPublicKey;
     fn generate() -> Result<Self::Secret> {
@@ -918,7 +923,8 @@ impl<K: KeyKind> Store<K> {
                         successor > hour
                             && successor
                                 .checked_mul(SECONDS_PER_HOUR)
-                                .is_some_and(|at| at <= now)
+                                .and_then(|at| at.checked_add(K::RETIRE_GRACE))
+                                .is_some_and(|end| end <= now)
                     })
             }),
             "key has not been superseded by the local clock"

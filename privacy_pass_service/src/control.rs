@@ -6,8 +6,8 @@ use crate::app_admission::{
     self, AppClients, AppRow, ExpiryRefusal, ScopedError, ScopedPolicy, MAX_DAILY_CAP,
 };
 use crate::issuer::{
-    Issuer, LiveError, LiveSeries, CREDIT_STATUS_UNREADABLE, METADATA_OFF,
-    METADATA_STATUS_UNREADABLE, RELOAD_FAILED,
+    Issuer, LiveError, LiveSeries, CREDIT_NOT_BOUNDARY, CREDIT_OFF, CREDIT_STATUS_UNREADABLE,
+    METADATA_OFF, METADATA_STATUS_UNREADABLE, RELOAD_FAILED,
 };
 use crate::key_status;
 use crate::key_store::{
@@ -68,6 +68,8 @@ const KEY_MESSAGES: &[&str] = &[
     METADATA_OFF,
     METADATA_STATUS_UNREADABLE,
     CREDIT_STATUS_UNREADABLE,
+    CREDIT_OFF,
+    CREDIT_NOT_BOUNDARY,
     RELOAD_FAILED,
     KEY_ERROR,
 ];
@@ -166,6 +168,7 @@ fn series_named(text: &str) -> Option<LiveSeries> {
     match text {
         "blind" => Some(LiveSeries::Blind),
         "metadata" => Some(LiveSeries::Metadata),
+        "credit" => Some(LiveSeries::Credit),
         _ => None,
     }
 }
@@ -1470,6 +1473,10 @@ mod tests {
             Some(KeyCommand::Stage(LiveSeries::Metadata))
         );
         assert_eq!(
+            parse_key(b"stage-key credit\n"),
+            Some(KeyCommand::Stage(LiveSeries::Credit))
+        );
+        assert_eq!(
             parse_key(format!("schedule-key blind {id} 7200\n").as_bytes()),
             Some(KeyCommand::Schedule {
                 series: LiveSeries::Blind,
@@ -1486,7 +1493,7 @@ mod tests {
         );
         for invalid in [
             "key-status".to_owned(),
-            "stage-key credit\n".to_owned(),
+            "stage-key unknown\n".to_owned(),
             "stage-key blind extra\n".to_owned(),
             format!("schedule-key blind {id} +7200\n"),
             format!("schedule-key blind {id}\n"),

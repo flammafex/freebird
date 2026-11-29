@@ -13,7 +13,7 @@ use crate::{
     config::Config,
     follow::hex,
     issuer::LiveSeries,
-    key_store::{KeyKind, KeyState, KeyStore, MetadataKeyStore, Store},
+    key_store::{CreditKeyStore, CreditKind, KeyKind, KeyState, KeyStore, MetadataKeyStore, Store},
     origin::{Origin, OriginKeyState},
 };
 use anyhow::{bail, ensure, Context, Result};
@@ -34,6 +34,8 @@ const ORIGIN_RETIRE_AFTER: u64 = 420;
 /// the directory, which it checks every five minutes, with the full notice still ahead.
 pub const SCHEDULE_MARGIN: u64 = 15 * 60;
 const CATALOG: &str = "key-history.json";
+/// The schema version of a credit key store, which is the credit token type.
+const CREDIT_VERSION: i64 = 58797;
 const BACKUP_PREFIX: &str = "freebird-";
 
 /// What one run changed.
@@ -49,6 +51,96 @@ pub struct Report {
     pub metadata_retired_origin: Vec<[u8; 32]>,
     pub metadata_started: Option<([u8; 32], u64)>,
     pub metadata_pending: Option<([u8; 32], u64)>,
+    /// The anonymous-credit series, which has no follower: only the Issuer's own keys change.
+    pub credit: CreditReport,
+}
+
+/// What one run changed in the credit series.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct CreditReport {
+    pub retired: Vec<[u8; 32]>,
+    /// The key that this run scheduled, with the epoch boundary at which it starts.
+    pub started: Option<([u8; 32], u64)>,
+    pub pending: Option<([u8; 32], u64)>,
+}
+
+/// The seconds that a superseded credit key keeps its private material after its successor starts:
+/// a spend held in its epoch can still be settled and refunded for a day after the boundary.
+pub const CREDIT_RETIRE_GRACE: u64 = <CreditKind as KeyKind>::RETIRE_GRACE;
+
+/// The first credit epoch boundary at least 15 minutes after `now`. A credit key starts there, so
+/// that the operators have time to see it in the directory before it signs.
+pub fn credit_activation(now: u64, epoch_seconds: u64) -> u64 {
+    now.saturating_add(SCHEDULE_MARGIN)
+        .div_ceil(epoch_seconds)
+        .saturating_mul(epoch_seconds)
+}
+
+/// Retires credit keys whose grace has passed, and, if `start`, schedules the next credit key at the
+/// epoch boundary from `credit_activation`. A key still in its grace blocks a new rotation, because
+/// the store refuses a schedule while a superseded key keeps private material.
+fn advance_credit(
+    store: &CreditKeyStore,
+    epoch_seconds: u64,
+    now: u64,
+    start: bool,
+) -> Result<CreditReport> {
+    let mut report = CreditReport::default();
+    for key in store.manifest(now)?.keys {
+        let due = key.state == KeyState::RetiredForIssuance
+            && key
+                .issuance_end
+                .is_some_and(|end| end.saturating_add(CREDIT_RETIRE_GRACE) <= now);
+        if due {
+            store
+                .retire(key.key_id, now)
+                .with_context(|| format!("cannot retire credit key {}", hex(&key.key_id)))?;
+            report.retired.push(key.key_id);
+        }
+    }
+    let manifest = store.manifest(now)?;
+    if let Some(ready) = manifest
+        .keys
+        .iter()
+        .filter(|key| key.state == KeyState::RetiredForIssuance)
+        .filter_map(|key| key.issuance_end)
+        .map(|end| end.saturating_add(CREDIT_RETIRE_GRACE))
+        .min()
+    {
+        if start {
+            bail!("the previous credit key is kept until its refunds settle, at {ready} UTC Unix seconds; run rotate again after that time");
+        }
+    }
+    if let Some(key) = manifest
+        .keys
+        .iter()
+        .find(|key| key.state == KeyState::Scheduled)
+    {
+        let at = key.activation_hour.unwrap_or(0).saturating_mul(HOUR);
+        report.pending = Some((key.key_id, at));
+        return Ok(report);
+    }
+    if !start {
+        return Ok(report);
+    }
+    let key_id = match manifest
+        .keys
+        .iter()
+        .find(|key| key.state == KeyState::Staged)
+    {
+        Some(key) => key.key_id,
+        None => store.stage(now).context("cannot stage a new credit key")?,
+    };
+    let at = credit_activation(now, epoch_seconds);
+    let scheduled = store
+        .schedule_activation(at, now)
+        .context("cannot schedule the credit key")?;
+    ensure!(
+        scheduled == key_id,
+        "the credit Issuer scheduled a different key"
+    );
+    report.started = Some((key_id, at));
+    Ok(report)
 }
 
 /// Returns the first whole hour at least `notice` plus the margin after `now`.
@@ -146,6 +238,16 @@ fn advance_with_metadata_stage(
         report.metadata_started = extra.started;
         report.metadata_pending = extra.pending;
         agree(&metadata, &origin, now)?;
+    }
+    if config.credit_amount > 0 {
+        let store = CreditKeyStore::open(config.issuer_state.join("issuer-credit-keys.sqlite"))
+            .context("cannot open credit Issuer keys; stop the Issuer first")?;
+        report.credit = advance_credit(
+            &store,
+            config.credit_epoch_days.saturating_mul(86_400),
+            now,
+            start,
+        )?;
     }
     Ok(report)
 }
@@ -373,6 +475,11 @@ pub fn catalog(issuer_db: &Path, origin_db: &Path) -> Result<Value> {
     if metadata.try_exists()? {
         catalog["issuer_metadata"] = json!(history(&metadata, true, 55930)?);
     }
+    // Credit keys are recorded like the metadata keys: present in the catalog exactly when the store exists.
+    let credit = issuer_db.with_file_name("issuer-credit-keys.sqlite");
+    if credit.try_exists()? {
+        catalog["issuer_credit"] = json!(history(&credit, true, CREDIT_VERSION)?);
+    }
     Ok(catalog)
 }
 
@@ -531,7 +638,18 @@ fn retirement_due_for(catalog: &Value, now: u64, metadata: bool) -> bool {
                         <= now
             })
     });
-    issuer_due || origin_due
+    let credit = hours(&catalog["issuer_credit"]);
+    let credit_due = credit.iter().any(|(hour, key)| {
+        key["has_private"] == true
+            && credit.iter().any(|(next, _)| {
+                next > hour
+                    && next
+                        .saturating_mul(HOUR)
+                        .saturating_add(CREDIT_RETIRE_GRACE)
+                        <= now
+            })
+    });
+    issuer_due || origin_due || credit_due
 }
 
 /// Reports whether `retire` should run: a retirement is due, or the live key history differs
@@ -549,9 +667,12 @@ pub struct LiveSeriesPlan {
     /// Superseded keys whose private material the Issuer removes first.
     pub retire: Vec<[u8; 32]>,
     pub action: LiveAction,
+    /// When the series' new key starts: the shared time of the type-2 and metadata series, or the
+    /// epoch boundary of the credit series.
+    pub at: u64,
 }
 
-/// The change that a series needs before the shared start time is scheduled.
+/// The change that a series needs before its start time is scheduled.
 #[derive(Debug, PartialEq, Eq)]
 pub enum LiveAction {
     Nothing,
@@ -561,10 +682,9 @@ pub enum LiveAction {
     Schedule([u8; 32]),
 }
 
-/// The live rotation: the shared start time S and each series' steps.
+/// The live rotation for every enabled series.
 #[derive(Debug, PartialEq, Eq)]
 pub struct LivePlan {
-    pub at: u64,
     pub series: Vec<LiveSeriesPlan>,
 }
 
@@ -573,9 +693,10 @@ struct StatusLine {
     state: String,
     key_id: [u8; 32],
     activation: Option<u64>,
+    issuance_end: Option<u64>,
 }
 
-/// Reads the key status listing. Credit lines are skipped, because credit keys do not rotate live yet.
+/// Reads the key status listing, which has one line per key in each enabled series.
 fn status_lines(status: &str) -> Result<Vec<StatusLine>> {
     let mut lines = Vec::new();
     for line in status.lines() {
@@ -586,35 +707,40 @@ fn status_lines(status: &str) -> Result<Vec<StatusLine>> {
         ensure!(fields.len() == 5, "invalid key status line");
         let (series, state) = match fields[0].strip_prefix("metadata-") {
             Some(state) => (LiveSeries::Metadata, state),
-            None if fields[0].starts_with("credit-") => continue,
-            None => (LiveSeries::Blind, fields[0]),
+            None => match fields[0].strip_prefix("credit-") {
+                Some(state) => (LiveSeries::Credit, state),
+                None => (LiveSeries::Blind, fields[0]),
+            },
         };
         let key_id =
             crate::key_status::parse_key_id(fields[1]).context("invalid key ID in status")?;
-        let activation = match fields[2] {
-            "-" => None,
-            text => Some(
-                text.parse::<u64>()
-                    .context("invalid activation in status")?,
-            ),
+        let number = |text: &str| -> Result<Option<u64>> {
+            match text {
+                "-" => Ok(None),
+                text => Ok(Some(text.parse::<u64>().context("invalid time in status")?)),
+            }
         };
         lines.push(StatusLine {
             series,
             state: state.to_owned(),
             key_id,
-            activation,
+            activation: number(fields[2])?,
+            issuance_end: number(fields[3])?,
         });
     }
     Ok(lines)
 }
 
-/// Plans a live rotation from the key status, with the offline `rotate` rules for the Issuer side:
-/// the pending schedule of each series, the shared start time, the two-series checks, and the
-/// interrupted-run continuation. The Origin side is not checked, because a running Origin does not
-/// expose its state to another process. The following Origin installs the key from the directory.
+/// Plans a live rotation from the key status, with the offline `rotate` rules: the pending schedule
+/// of each series, the shared start time of the type-2 and metadata series, the two-series checks, and
+/// the interrupted-run continuation. The credit series has its own start time, the epoch boundary from
+/// `credit_activation`, so it does not join those checks. The Origin side is not checked, because a
+/// running Origin does not expose its state to another process. The following Origin installs the
+/// key from the directory.
 pub fn live_plan(
     status: &str,
     metadata: bool,
+    credit_epoch: Option<u64>,
     now: u64,
     notice: u64,
     start: bool,
@@ -656,18 +782,29 @@ pub fn live_plan(
         &of(LiveSeries::Blind),
         LiveSeries::Blind,
         start,
+        at,
     )];
     if metadata {
         series.push(plan_series(
             &of(LiveSeries::Metadata),
             LiveSeries::Metadata,
             start,
+            at,
         ));
     }
-    Ok(LivePlan { at, series })
+    if let Some(epoch) = credit_epoch {
+        let credit = of(LiveSeries::Credit);
+        let credit_at = credit
+            .iter()
+            .find(|line| line.state == "scheduled")
+            .and_then(|line| line.activation)
+            .unwrap_or_else(|| credit_activation(now, epoch));
+        series.push(plan_credit(&credit, now, start, credit_at)?);
+    }
+    Ok(LivePlan { series })
 }
 
-fn plan_series(lines: &[&StatusLine], series: LiveSeries, start: bool) -> LiveSeriesPlan {
+fn plan_series(lines: &[&StatusLine], series: LiveSeries, start: bool, at: u64) -> LiveSeriesPlan {
     let retire = lines
         .iter()
         .filter(|line| line.state == "retired-for-issuance")
@@ -684,7 +821,37 @@ fn plan_series(lines: &[&StatusLine], series: LiveSeries, start: bool) -> LiveSe
         series,
         retire,
         action,
+        at,
     }
+}
+
+/// Credit keys keep their private material for a day after their successor starts, so a rotation
+/// waits for the earliest such retirement that is still ahead.
+fn plan_credit(lines: &[&StatusLine], now: u64, start: bool, at: u64) -> Result<LiveSeriesPlan> {
+    let grace = CREDIT_RETIRE_GRACE;
+    let due = |line: &StatusLine| {
+        line.state == "retired-for-issuance"
+            && line
+                .issuance_end
+                .is_some_and(|end| end.saturating_add(grace) <= now)
+    };
+    if start {
+        let blocked = lines
+            .iter()
+            .filter(|line| !due(line) && line.state == "retired-for-issuance")
+            .filter_map(|line| line.issuance_end.map(|end| end.saturating_add(grace)))
+            .min();
+        if let Some(ready) = blocked {
+            bail!("the previous credit key is kept until its refunds settle, at {ready} UTC Unix seconds; run rotate-live again after that time");
+        }
+    }
+    let mut plan = plan_series(lines, LiveSeries::Credit, start, at);
+    plan.retire = lines
+        .iter()
+        .filter(|line| due(line))
+        .map(|line| line.key_id)
+        .collect();
+    Ok(plan)
 }
 
 #[cfg(test)]
@@ -1031,6 +1198,7 @@ mod live_plan_tests {
 
     const NOW: u64 = 100 * HOUR + 1234;
     const NOTICE: u64 = 2 * HOUR;
+    const DAY: u64 = 24 * HOUR;
 
     fn id(byte: u8) -> String {
         format!("{byte:02x}").repeat(32)
@@ -1040,15 +1208,19 @@ mod live_plan_tests {
         [byte; 32]
     }
 
+    fn series(plan: &LivePlan, which: LiveSeries) -> &LiveSeriesPlan {
+        plan.series.iter().find(|s| s.series == which).unwrap()
+    }
+
     #[test]
     fn a_fresh_rotation_stages_and_schedules_at_the_normal_start_time() {
         let status = format!("now {NOW}\nhigh-water {NOW}\nactive {} 0 - -\n", id(1));
-        let plan = live_plan(&status, false, NOW, NOTICE, true).unwrap();
-        assert_eq!(plan.at, activation_for(NOW, NOTICE));
+        let plan = live_plan(&status, false, None, NOW, NOTICE, true).unwrap();
+        let blind = series(&plan, LiveSeries::Blind);
+        assert_eq!(blind.at, activation_for(NOW, NOTICE));
+        assert_eq!(blind.action, LiveAction::Stage);
+        assert!(blind.retire.is_empty());
         assert_eq!(plan.series.len(), 1);
-        assert_eq!(plan.series[0].series, LiveSeries::Blind);
-        assert_eq!(plan.series[0].action, LiveAction::Stage);
-        assert!(plan.series[0].retire.is_empty());
     }
 
     #[test]
@@ -1058,17 +1230,20 @@ mod live_plan_tests {
             id(1),
             id(2)
         );
-        let plan = live_plan(&staged, false, NOW, NOTICE, true).unwrap();
-        assert_eq!(plan.series[0].action, LiveAction::Schedule(bytes(2)));
+        let plan = live_plan(&staged, false, None, NOW, NOTICE, true).unwrap();
+        assert_eq!(
+            series(&plan, LiveSeries::Blind).action,
+            LiveAction::Schedule(bytes(2))
+        );
         let pending_at = 200 * HOUR;
         let scheduled = format!(
             "active {} 0 - -\nscheduled {} {pending_at} - -\n",
             id(1),
             id(2)
         );
-        let plan = live_plan(&scheduled, false, NOW, NOTICE, true).unwrap();
-        assert_eq!(plan.at, pending_at);
-        assert_eq!(plan.series[0].action, LiveAction::Nothing);
+        let plan = live_plan(&scheduled, false, None, NOW, NOTICE, true).unwrap();
+        assert_eq!(series(&plan, LiveSeries::Blind).at, pending_at);
+        assert_eq!(series(&plan, LiveSeries::Blind).action, LiveAction::Nothing);
     }
 
     #[test]
@@ -1079,24 +1254,33 @@ mod live_plan_tests {
             id(1),
             id(3)
         );
-        let plan = live_plan(&status, false, NOW, NOTICE, false).unwrap();
-        assert_eq!(plan.series[0].retire, vec![bytes(1)]);
-        assert_eq!(plan.series[0].action, LiveAction::Nothing);
+        let plan = live_plan(&status, false, None, NOW, NOTICE, false).unwrap();
+        assert_eq!(series(&plan, LiveSeries::Blind).retire, vec![bytes(1)]);
+        assert_eq!(series(&plan, LiveSeries::Blind).action, LiveAction::Nothing);
     }
 
     #[test]
-    fn both_series_share_one_start_time_and_credit_lines_are_ignored() {
+    fn both_type_two_series_share_one_start_time_and_credit_lines_join_their_own() {
         let status = format!(
             "active {} 0 - -\nmetadata-active {} 0 - -\ncredit-active {} 0 - -\n",
             id(1),
             id(5),
             id(6)
         );
-        let plan = live_plan(&status, true, NOW, NOTICE, true).unwrap();
-        assert_eq!(plan.at, activation_for(NOW, NOTICE));
+        let plan = live_plan(&status, true, None, NOW, NOTICE, true).unwrap();
+        assert_eq!(
+            series(&plan, LiveSeries::Blind).at,
+            activation_for(NOW, NOTICE)
+        );
+        assert_eq!(
+            series(&plan, LiveSeries::Metadata).at,
+            activation_for(NOW, NOTICE)
+        );
+        assert_eq!(
+            series(&plan, LiveSeries::Metadata).action,
+            LiveAction::Stage
+        );
         assert_eq!(plan.series.len(), 2);
-        assert_eq!(plan.series[1].series, LiveSeries::Metadata);
-        assert_eq!(plan.series[1].action, LiveAction::Stage);
     }
 
     #[test]
@@ -1108,7 +1292,7 @@ mod live_plan_tests {
             id(2),
             201 * HOUR
         );
-        let error = live_plan(&status, true, NOW, NOTICE, true).unwrap_err();
+        let error = live_plan(&status, true, None, NOW, NOTICE, true).unwrap_err();
         assert!(error.to_string().contains("at different UTC Unix seconds"));
     }
 
@@ -1116,15 +1300,148 @@ mod live_plan_tests {
     fn a_lone_pending_schedule_too_soon_for_the_other_series_is_refused() {
         let soon = NOW + HOUR;
         let status = format!("scheduled {} {} - -\n", id(1), soon.div_ceil(HOUR) * HOUR);
-        let error = live_plan(&status, true, NOW, NOTICE, true).unwrap_err();
+        let error = live_plan(&status, true, None, NOW, NOTICE, true).unwrap_err();
         assert!(error.to_string().contains("too soon"));
         // Without a start, nothing is scheduled, so the same status is only checked for retirement.
-        assert!(live_plan(&status, true, NOW, NOTICE, false).is_ok());
+        assert!(live_plan(&status, true, None, NOW, NOTICE, false).is_ok());
     }
 
     #[test]
     fn malformed_status_lines_are_refused() {
-        assert!(live_plan("active only-two\n", false, NOW, NOTICE, true).is_err());
-        assert!(live_plan("active nothex 0 - -\n", false, NOW, NOTICE, true).is_err());
+        assert!(live_plan("active only-two\n", false, None, NOW, NOTICE, true).is_err());
+        assert!(live_plan("active nothex 0 - -\n", false, None, NOW, NOTICE, true).is_err());
+    }
+
+    #[test]
+    fn a_credit_key_starts_at_the_first_boundary_at_least_fifteen_minutes_away() {
+        let epoch = DAY;
+        // The boundary 10 minutes away is too near, so the next one is used.
+        let now = 100 * DAY - 600;
+        assert_eq!(credit_activation(now, epoch), 101 * DAY);
+        // A boundary exactly 15 minutes away is far enough.
+        assert_eq!(
+            credit_activation(100 * DAY - SCHEDULE_MARGIN, epoch),
+            100 * DAY
+        );
+        let status = format!("active {} 0 - -\ncredit-active {} 0 - -\n", id(1), id(7));
+        let plan = live_plan(&status, false, Some(epoch), now, NOTICE, true).unwrap();
+        let credit = series(&plan, LiveSeries::Credit);
+        assert_eq!(credit.at, 101 * DAY);
+        assert_eq!(credit.action, LiveAction::Stage);
+        // The credit start does not depend on the type-2 start, which uses the notice.
+        assert_eq!(
+            series(&plan, LiveSeries::Blind).at,
+            activation_for(now, NOTICE)
+        );
+    }
+
+    #[test]
+    fn a_pending_credit_schedule_is_kept_and_a_superseded_credit_key_waits_for_its_grace() {
+        let epoch = DAY;
+        let boundary = 100 * DAY;
+        // The previous key is superseded at the boundary, and it keeps its key for a day.
+        let waiting = format!(
+            "credit-active {} {} - -\ncredit-retired-for-issuance {} 0 {boundary} {}\n",
+            id(8),
+            boundary,
+            id(7),
+            boundary + 300
+        );
+        let before = boundary + DAY - 1;
+        // Without a start, nothing is scheduled, so the waiting key blocks nothing.
+        assert!(live_plan(&waiting, false, Some(epoch), before, NOTICE, false).is_ok());
+        let error = live_plan(&waiting, false, Some(epoch), before, NOTICE, true).unwrap_err();
+        assert!(error.to_string().contains("kept until its refunds settle"));
+        // After the grace, the key is retired and the next credit key may be staged.
+        let plan = live_plan(&waiting, false, Some(epoch), boundary + DAY, NOTICE, true).unwrap();
+        let credit = series(&plan, LiveSeries::Credit);
+        assert_eq!(credit.retire, vec![bytes(7)]);
+        assert_eq!(credit.action, LiveAction::Stage);
+        // A pending credit schedule keeps its boundary, whatever the other series do.
+        let pending = format!(
+            "active {} 0 - -\ncredit-scheduled {} {} - -\n",
+            id(1),
+            id(9),
+            103 * DAY
+        );
+        let plan = live_plan(
+            &pending,
+            false,
+            Some(epoch),
+            now_for_pending(),
+            NOTICE,
+            true,
+        )
+        .unwrap();
+        assert_eq!(series(&plan, LiveSeries::Credit).at, 103 * DAY);
+        assert_eq!(
+            series(&plan, LiveSeries::Credit).action,
+            LiveAction::Nothing
+        );
+    }
+
+    fn now_for_pending() -> u64 {
+        100 * DAY
+    }
+
+    #[test]
+    fn credit_is_absent_when_credits_are_off() {
+        let status = format!("active {} 0 - -\ncredit-active {} 0 - -\n", id(1), id(7));
+        let plan = live_plan(&status, false, None, NOW, NOTICE, true).unwrap();
+        assert!(plan.series.iter().all(|s| s.series != LiveSeries::Credit));
+    }
+}
+
+#[cfg(test)]
+mod credit_rotation_tests {
+    use super::*;
+    use crate::key_store::CreditKeyStore;
+    use serde_json::json;
+
+    const DAY: u64 = 24 * HOUR;
+    const EPOCH: u64 = 30 * DAY;
+
+    /// Offline credit steps: a new key starts at the boundary, a superseded key waits its grace before
+    /// it is retired, and a rotation during the grace is refused.
+    #[test]
+    fn offline_credit_rotation_schedules_at_boundaries_and_retires_after_the_grace() {
+        let _spawn_guard = crate::SPAWN_LOCK.blocking_read();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("issuer-credit-keys.sqlite");
+        CreditKeyStore::initialize_at(&path, 0).unwrap();
+        let store = CreditKeyStore::open(&path).unwrap();
+        let genesis = store.manifest(1000).unwrap().keys[0].key_id;
+        let first = advance_credit(&store, EPOCH, 1000, true).unwrap();
+        let (key, at) = first.started.unwrap();
+        assert_eq!(at, EPOCH);
+        let repeat = advance_credit(&store, EPOCH, 1001, true).unwrap();
+        assert_eq!(repeat.started, None);
+        assert_eq!(repeat.pending, Some((key, EPOCH)));
+        // At the boundary the genesis key is superseded but kept, so a new rotation is refused.
+        assert!(advance_credit(&store, EPOCH, EPOCH, true).is_err());
+        assert!(advance_credit(&store, EPOCH, EPOCH, false)
+            .unwrap()
+            .retired
+            .is_empty());
+        // A day later the genesis key is retired, and the next key starts at the following boundary.
+        let after = advance_credit(&store, EPOCH, EPOCH + DAY, true).unwrap();
+        assert_eq!(after.retired, vec![genesis]);
+        assert_eq!(after.started.unwrap().1, 2 * EPOCH);
+    }
+
+    /// The catalog's due check gives a superseded credit key its grace, as the live rotation does.
+    #[test]
+    fn a_superseded_credit_key_is_due_only_after_its_grace() {
+        let catalog = json!({
+            "issuer": [],
+            "origin": [],
+            "origin_max_token_lifetime": 0,
+            "issuer_credit": [
+                {"key_id": "aa", "spki_sha256": "x", "activation_hour": 0, "has_private": true},
+                {"key_id": "bb", "spki_sha256": "y", "activation_hour": EPOCH / HOUR, "has_private": true},
+            ]
+        });
+        assert!(!retirement_due_for(&catalog, EPOCH + DAY - 1, false));
+        assert!(retirement_due_for(&catalog, EPOCH + DAY, false));
     }
 }

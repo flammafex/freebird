@@ -49,9 +49,9 @@ Usage:
   freebird-privacy-pass-service activate-issuer-key <issuer-state-dir> <key-id-hex> <activation-unix-seconds>
   freebird-privacy-pass-service retire-issuer-key <issuer-state-dir> <key-id-hex>
   freebird-privacy-pass-service issuer-key-status-live <issuer-state-dir>
-  freebird-privacy-pass-service stage-issuer-key-live <issuer-state-dir> [--metadata]
-  freebird-privacy-pass-service activate-issuer-key-live <issuer-state-dir> <key-id-hex> <activation-unix-seconds> [--metadata]
-  freebird-privacy-pass-service retire-issuer-key-live <issuer-state-dir> <key-id-hex> [--metadata]
+  freebird-privacy-pass-service stage-issuer-key-live <issuer-state-dir> [--metadata | --credit]
+  freebird-privacy-pass-service activate-issuer-key-live <issuer-state-dir> <key-id-hex> <activation-unix-seconds> [--metadata | --credit]
+  freebird-privacy-pass-service retire-issuer-key-live <issuer-state-dir> <key-id-hex> [--metadata | --credit]
   freebird-privacy-pass-service rotate-live <config-file>
   freebird-privacy-pass-service retire-live <config-file>
   freebird-privacy-pass-service serve-issuer <issuer-state-dir> <issuer-name> <https-request-url> <loopback-bind>
@@ -82,7 +82,9 @@ enabled one refuses to start without its state.
 rotate (both services stopped) retires due keys, stages a key, installs it on the
 Origin first, schedules the Issuer at the first whole hour key_notice_hours plus
 15 minutes ahead, then writes a cold backup and catalog under backup_dir.
-retire does the same without starting a rotation. rotation-due exits 0 when
+When credit_amount is above 0, credit keys join: a new credit key starts at the first epoch
+boundary at least 15 minutes away, and a superseded one keeps its private material for a day after
+that boundary, for refunds of its epoch's spends. retire does the same without starting a rotation. rotation-due exits 0 when
 retire should run, 1 when nothing is due, and 255 on error.
 With --config and follow_issuer = true, the Origin reads the Issuer directory
 every five minutes, installs each announced key (RFC 9578 not-before) that is
@@ -113,7 +115,8 @@ the offline commands' messages, and the Issuer reloads each change without a res
 issuer-key-status-live prints the lines that issuer-key-status prints. stage-issuer-key-live
 prints the new key's ID; with --metadata it stages a public-metadata key, which can take a
 minute. activate-issuer-key-live and retire-issuer-key-live take the offline arguments, and
---metadata selects the public-metadata series. rotate-live schedules a rotation at the same
+--metadata or --credit selects that series (--credit schedules only at an epoch boundary).
+rotate-live schedules a rotation at the same
 start time as rotate, and needs follow_issuer = true, so that the following origin installs
 each new key from the directory. retire-live retires superseded keys in both series. Neither
 live rotation nor live retirement writes the cold backup or key-history catalog: run retire
@@ -225,20 +228,30 @@ async fn provision_scoped_command(dir: &str, scope: &str, expires: Option<u64>) 
     print_app(&text)
 }
 
-/// The control socket's name for a series: `metadata` for public metadata, `blind` for type 2.
-fn series_name(metadata: bool) -> &'static str {
-    if metadata {
-        "metadata"
-    } else {
-        "blind"
+/// The series argument of a live key command: nothing for type 2, or `--metadata` or `--credit`.
+fn series_arg(rest: &[String]) -> Result<&'static str> {
+    match rest {
+        [] => Ok("blind"),
+        [flag] if flag == "--metadata" => Ok("metadata"),
+        [flag] if flag == "--credit" => Ok("credit"),
+        _ => Err("invalid arguments"),
+    }
+}
+
+/// The control socket's name for a series.
+fn series_word(series: LiveSeries) -> &'static str {
+    match series {
+        LiveSeries::Blind => "blind",
+        LiveSeries::Metadata => "metadata",
+        LiveSeries::Credit => "credit",
     }
 }
 
 /// Stages a key in the running Issuer and prints its ID. A metadata key can take a minute to generate.
-async fn stage_issuer_key_live(dir: &str, metadata: bool) -> Result<()> {
+async fn stage_issuer_key_live(dir: &str, series: &str) -> Result<()> {
     let id = control::key_change_live(
         Path::new(dir),
-        &format!("stage-key {}\n", series_name(metadata)),
+        &format!("stage-key {series}\n"),
         control::KEY_STAGE_TIMEOUT,
     )
     .await?;
@@ -249,16 +262,12 @@ async fn stage_issuer_key_live(dir: &str, metadata: bool) -> Result<()> {
 }
 
 /// Schedules a staged or scheduled key in the running Issuer, with the offline activation's checks.
-async fn activate_issuer_key_live(dir: &str, key_id: &str, at: &str, metadata: bool) -> Result<()> {
+async fn activate_issuer_key_live(dir: &str, key_id: &str, at: &str, series: &str) -> Result<()> {
     let key_id = parse_key_id(key_id)?;
     let at = parse_seconds(at)?;
     control::key_change_live(
         Path::new(dir),
-        &format!(
-            "schedule-key {} {} {at}\n",
-            series_name(metadata),
-            public_id(&key_id)
-        ),
+        &format!("schedule-key {series} {} {at}\n", public_id(&key_id)),
         control::KEY_CHANGE_TIMEOUT,
     )
     .await
@@ -266,15 +275,11 @@ async fn activate_issuer_key_live(dir: &str, key_id: &str, at: &str, metadata: b
 }
 
 /// Retires a superseded key of the running Issuer, with the offline retirement's checks.
-async fn retire_issuer_key_live(dir: &str, key_id: &str, metadata: bool) -> Result<()> {
+async fn retire_issuer_key_live(dir: &str, key_id: &str, series: &str) -> Result<()> {
     let key_id = parse_key_id(key_id)?;
     control::key_change_live(
         Path::new(dir),
-        &format!(
-            "retire-key {} {}\n",
-            series_name(metadata),
-            public_id(&key_id)
-        ),
+        &format!("retire-key {series} {}\n", public_id(&key_id)),
         control::KEY_CHANGE_TIMEOUT,
     )
     .await
@@ -282,7 +287,8 @@ async fn retire_issuer_key_live(dir: &str, key_id: &str, metadata: bool) -> Resu
 }
 
 /// Plans and runs a live rotation (`start`) or retirement (`!start`) through the control socket only.
-/// The following Origin installs each new key from the directory, so the Issuer is not restarted.
+/// The following Origin installs each new type-2 or metadata key from the directory. Credit keys have
+/// no follower. The Issuer is not restarted in either case.
 async fn rotate_live(path: &str, start: bool) -> Result<()> {
     let config = load_config(path)?;
     if config.roles != Roles::Both {
@@ -298,20 +304,21 @@ async fn rotate_live(path: &str, start: bool) -> Result<()> {
     let dir = config.issuer_state.clone();
     let now = unix_now()?;
     let status = control::key_status_live(&dir).await?;
+    let credit_epoch =
+        (config.credit_amount > 0).then(|| config.credit_epoch_days.saturating_mul(86_400));
     let plan = rotation::live_plan(
         &status,
         config.public_metadata,
+        credit_epoch,
         now,
         config.key_notice,
         start,
     )
     .map_err(leak)?;
     let mut retired = 0usize;
+    let mut text = String::new();
     for series in &plan.series {
-        let name = match series.series {
-            LiveSeries::Blind => "blind",
-            LiveSeries::Metadata => "metadata",
-        };
+        let name = series_word(series.series);
         for key_id in &series.retire {
             control::key_change_live(
                 &dir,
@@ -325,8 +332,8 @@ async fn rotate_live(path: &str, start: bool) -> Result<()> {
             continue;
         }
         let key_id = match &series.action {
-            LiveAction::Nothing => continue,
-            LiveAction::Schedule(key_id) => *key_id,
+            LiveAction::Nothing => None,
+            LiveAction::Schedule(key_id) => Some(*key_id),
             LiveAction::Stage => {
                 let id = control::key_change_live(
                     &dir,
@@ -334,22 +341,27 @@ async fn rotate_live(path: &str, start: bool) -> Result<()> {
                     control::KEY_STAGE_TIMEOUT,
                 )
                 .await?;
-                parse_key_id(&id)?
+                Some(parse_key_id(&id)?)
             }
         };
-        control::key_change_live(
-            &dir,
-            &format!("schedule-key {name} {} {}\n", public_id(&key_id), plan.at),
-            control::KEY_CHANGE_TIMEOUT,
-        )
-        .await?;
-    }
-    let mut text = String::new();
-    if start {
-        text.push_str(&format!(
-            "Scheduled the issuer's keys to start at {} (Unix seconds). The following origin installs them from the directory.\n",
-            plan.at
-        ));
+        if let Some(key_id) = key_id {
+            control::key_change_live(
+                &dir,
+                &format!("schedule-key {name} {} {}\n", public_id(&key_id), series.at),
+                control::KEY_CHANGE_TIMEOUT,
+            )
+            .await?;
+        }
+        text.push_str(&match series.series {
+            LiveSeries::Credit => format!(
+                "The credit key starts at the epoch boundary {} (Unix seconds).\n",
+                series.at
+            ),
+            _ => format!(
+                "Scheduled the issuer's {name} keys to start at {} (Unix seconds). The following origin installs them from the directory.\n",
+                series.at
+            ),
+        });
     }
     text.push_str(&format!("Retired {retired} superseded issuer keys live.\n"));
     text.push_str("The cold backup and key-history catalog are not written by a live change. Take them while the services are stopped: run `retire <config-file>` (freebird-retire.timer does this) or a stopped backup.\n");
@@ -1136,6 +1148,22 @@ fn rotate(path: &str, start: bool) -> Result<()> {
             public_id(&key)
         ));
     }
+    for key in &report.credit.retired {
+        summary.push_str(&format!("Retired credit Issuer key: {}\n", public_id(key)));
+    }
+    if let Some((key, at)) = report.credit.started {
+        summary.push_str(&format!(
+            "Started credit rotation: key {} starts at epoch boundary {at}, in {} seconds\n",
+            public_id(&key),
+            at - now
+        ));
+    }
+    if let Some((key, at)) = report.credit.pending {
+        summary.push_str(&format!(
+            "Pending credit rotation: key {} starts at epoch boundary {at}\n",
+            public_id(&key)
+        ));
+    }
     if report == rotation::Report::default() {
         summary.push_str("Nothing to retire or start.\n");
     }
@@ -1610,27 +1638,14 @@ async fn run(args: &[String]) -> Result<()> {
             let text = control::key_status_live(Path::new(dir)).await?;
             print_app(&text)
         }
-        [command, dir] if command == "stage-issuer-key-live" => {
-            stage_issuer_key_live(dir, false).await
+        [command, dir, rest @ ..] if command == "stage-issuer-key-live" => {
+            stage_issuer_key_live(dir, series_arg(rest)?).await
         }
-        [command, dir, flag] if command == "stage-issuer-key-live" && flag == "--metadata" => {
-            stage_issuer_key_live(dir, true).await
+        [command, dir, key_id, at, rest @ ..] if command == "activate-issuer-key-live" => {
+            activate_issuer_key_live(dir, key_id, at, series_arg(rest)?).await
         }
-        [command, dir, key_id, at] if command == "activate-issuer-key-live" => {
-            activate_issuer_key_live(dir, key_id, at, false).await
-        }
-        [command, dir, key_id, at, flag]
-            if command == "activate-issuer-key-live" && flag == "--metadata" =>
-        {
-            activate_issuer_key_live(dir, key_id, at, true).await
-        }
-        [command, dir, key_id] if command == "retire-issuer-key-live" => {
-            retire_issuer_key_live(dir, key_id, false).await
-        }
-        [command, dir, key_id, flag]
-            if command == "retire-issuer-key-live" && flag == "--metadata" =>
-        {
-            retire_issuer_key_live(dir, key_id, true).await
+        [command, dir, key_id, rest @ ..] if command == "retire-issuer-key-live" => {
+            retire_issuer_key_live(dir, key_id, series_arg(rest)?).await
         }
         [command, path] if command == "rotate-live" => rotate_live(path, true).await,
         [command, path] if command == "retire-live" => rotate_live(path, false).await,

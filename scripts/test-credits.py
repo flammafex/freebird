@@ -21,6 +21,7 @@ import subprocess
 import tempfile
 import threading
 import time
+import urllib.error
 import urllib.request
 
 
@@ -50,6 +51,10 @@ def substitute(text, old, new, count):
     return text.replace(old, new)
 
 
+# The application that settles the hold route. nginx sends this name, and the Issuer binds the spend to it.
+APP_NAME = "creditdrill"
+
+
 def credit_example(template, app_port, issuer_port):
     begin, end = "# BEGIN credit example\n", "# END credit example\n"
     require(template.count(begin) == 1 and template.count(end) == 1,
@@ -61,8 +66,24 @@ def credit_example(template, app_port, issuer_port):
     example = "\n".join(lines) + "\n"
     require("listen" not in example and "/credit/fixed/" in example
             and "/credit/hold/" in example, "credit example changed")
+    example = substitute(example, 'Freebird-Credit-App "app-name"',
+                         f'Freebird-Credit-App "{APP_NAME}"', 1)
     example = substitute(example, "127.0.0.1:9000", f"127.0.0.1:{app_port}", 2)
     return substitute(example, "127.0.0.1:8081", f"127.0.0.1:{issuer_port}", 2)
+
+
+def settle_status(issuer_port, app_key, spend, used):
+    """The HTTP status of a settlement, for checks that the Issuer refuses an application."""
+    body = json.dumps({"spend": spend, "used": used}).encode()
+    request = urllib.request.Request(
+        f"http://127.0.0.1:{issuer_port}/freebird/app/credit/settle", data=body, method="POST",
+        headers={"Authorization": f"Bearer {app_key}", "Content-Type": "application/json"})
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(request, timeout=10) as response:
+            return response.status
+    except urllib.error.HTTPError as error:
+        return error.code
 
 
 def settle(issuer_port, app_key, spend, used):
@@ -81,8 +102,9 @@ def settle(issuer_port, app_key, spend, used):
     return refund
 
 
-def application_server(bind_port, issuer_port, app_key):
-    """The sidecar behind the credit routes. It refuses requests that still carry credit headers."""
+def application_server(bind_port, issuer_port, app_key, settled):
+    """The sidecar behind the credit routes. It refuses requests that still carry credit headers, and
+    it records each hold spend that it settled, so that the drill can check the binding afterwards."""
 
     class Handler(http.server.BaseHTTPRequestHandler):
         def reply(self, status, body=b"", headers=()):
@@ -109,6 +131,7 @@ def application_server(bind_port, issuer_port, app_key):
                     refund = settle(issuer_port, app_key, spend, used=2)
                 except (OSError, ValueError, KeyError, RuntimeError):
                     return self.reply(502)
+                settled.append(spend)
                 # Return the Issuer's refund to the client, quoted as in `PrivacyPass-Reverse`.
                 return self.reply(200, b"hold ok\n", [("PrivacyPass-Reverse", f'"{refund}"')])
             return self.reply(404)
@@ -242,11 +265,15 @@ def main():
             start([binary, "serve-issuer", "--config", config], "issuer")
             ready([issuer_port])
             app_key = run([binary, "app-add", tmp / "issuer-state",
-                           "creditdrill", "1000"]).decode().strip()
+                           APP_NAME, "1000"]).decode().strip()
+            other_key = run([binary, "app-add", tmp / "issuer-state",
+                             "otherdrill", "1000"]).decode().strip()
             require(re.fullmatch(r"fba_[A-Za-z0-9_-]{43}", app_key) is not None,
                     "app key output invalid")
             secrets.append(app_key.encode())
-            application = application_server(app_port, issuer_port, app_key)
+            secrets.append(other_key.encode())
+            settled = []
+            application = application_server(app_port, issuer_port, app_key, settled)
             threading.Thread(target=application.serve_forever, daemon=True).start()
             start([nginx, "-p", str(tmp) + "/", "-c", nginx_conf], "nginx")
             ready([http_port, tls, app_port])
@@ -268,6 +295,13 @@ def main():
                               "credits harness: failed")
                 raise RuntimeError(failed)
             require(lines == EXPECTED, "credit client status lines differ from expected")
+            # The hold was settled for its own application. Another application is refused, and the
+            # named one may still settle it, as an idempotent repeat.
+            require(len(settled) == 1, "the sidecar did not settle the hold")
+            require(settle_status(issuer_port, other_key, settled[0], 2) == 403,
+                    "another application settled a held spend")
+            require(settle_status(issuer_port, app_key, settled[0], 2) == 200,
+                    "the named application could not repeat its settlement")
             for line in lines:
                 print(line, flush=True)
         except (RuntimeError, OSError, subprocess.SubprocessError) as error:

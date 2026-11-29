@@ -273,7 +273,9 @@ that users present to the Issuer instead of an admission code.
 creates. Set `credit_amount` (credits per credential) and `credit_epoch_days`
 (how long a credential lasts) before `setup`, then add credit routes from the
 template's commented credit example to the application's server block on the
-Issuer's host. Credit keys do not rotate yet.
+Issuer's host. `rotate` and `rotate-live` schedule a new credit key for the
+next epoch boundary at least 15 minutes away, and retire the old one a day
+after that boundary.
 
 **Scoped tokens** (`public_metadata = true`, experimental) cannot be turned
 on later. Set the option in the config file before running `setup`. Setup

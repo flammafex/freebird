@@ -99,8 +99,10 @@ start at <time>`. The directory now lists the new key first with its
 Restarting the Origin only makes it check at once; otherwise it checks every
 five minutes, and after a failed check it retries after 15 seconds, then
 less often. Without stopping the Issuer, `$compose exec -T issuer
-freebird-privacy-pass-service rotate-live /etc/freebird/freebird.conf` does
-the same rotation over the Issuer's control socket. Starting the Issuer also reruns `init`, which keeps the
+freebird-privacy-pass-service rotate-live /etc/freebird/freebird.conf`
+schedules the new key over the Issuer's control socket. The Origin installs
+it at its next check, within five minutes, or at once after
+`$compose restart origin`. Starting the Issuer also reruns `init`, which keeps the
 existing state and exits.
 
 ## Stop or reset the stack.

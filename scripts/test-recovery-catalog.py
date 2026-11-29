@@ -148,6 +148,32 @@ class CatalogTests(unittest.TestCase):
         self.mutate(metadata, "UPDATE metadata SET version=2")
         self.cli("check", False)
 
+    def credit_state(self):
+        path = self.issuer.with_name("issuer-credit-keys.sqlite")
+        with closing(sqlite3.connect(path)) as db, db:
+            db.execute("CREATE TABLE metadata(singleton INTEGER, version INTEGER, high_water INTEGER)")
+            db.execute("INSERT INTO metadata VALUES(1,58797,100)")
+            db.execute("CREATE TABLE keys(key_id BLOB, spki BLOB, activation_hour INTEGER, pkcs8 BLOB)")
+            db.execute("INSERT INTO keys VALUES(?,?,1,?)", (b"c" * 32, b"credit-public", b"PRIVATE"))
+        return path
+
+    def test_credit_catalog_presence_is_checked_in_both_directions(self):
+        # A catalog without credit keys must reject newly appearing credit state, and the reverse.
+        self.cli("record")
+        credit = self.credit_state()
+        self.cli("check", False)
+        self.catalog.unlink()
+        self.cli("record")
+        self.cli("check")
+        self.assertEqual(len(json.loads(self.catalog.read_text())["issuer_credit"]), 1)
+        saved = credit.read_bytes()
+        credit.unlink()
+        self.cli("check", False)
+        credit.write_bytes(saved)
+        self.cli("check")
+        self.mutate(credit, "UPDATE metadata SET version=2")
+        self.cli("check", False)
+
     def test_origin_metadata_rows_are_checked_in_both_directions(self):
         self.cli("record")
         with closing(sqlite3.connect(self.origin)) as db, db:

@@ -116,6 +116,9 @@ def run(action, issuer, origin, catalog):
     metadata = issuer.with_name("issuer-metadata-keys.sqlite")
     if metadata.exists():
         expected["issuer_metadata"] = history(metadata, True, 55930)
+    credit = issuer.with_name("issuer-credit-keys.sqlite")
+    if credit.exists():
+        expected["issuer_credit"] = history(credit, True, 58797)
     if action == "record":
         data = (json.dumps(expected, sort_keys=True, indent=2) + "\n").encode()
         fd = os.open(catalog, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)

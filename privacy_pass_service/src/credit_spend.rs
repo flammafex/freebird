@@ -14,9 +14,9 @@
 //! The draft does not name a header for an ACT refund. Freebird uses `PrivacyPass-Reverse` from
 //! the reverse-flow HTTP transport, because the reverse-flow draft lists ACT as one of its instances.
 use crate::{
-    app_admission::{bearer_key, now_seconds, AppClients},
+    app_admission::{bearer_key, now_seconds, valid_name, AppClients},
     config::MAX_CREDIT_AMOUNT,
-    issuer::{CreditIssuing, Issuer},
+    issuer::{CreditIssuing, Issuer, Keys},
     reverse::refusal,
 };
 use anyhow::{ensure, Context, Result};
@@ -46,7 +46,7 @@ use std::{
 };
 
 const DB: &str = "credit.sqlite";
-const SPENDS: &str = "CREATE TABLE credit_spends (nullifier BLOB PRIMARY KEY CHECK(length(nullifier)=32), epoch INTEGER NOT NULL, key_id BLOB NOT NULL CHECK(length(key_id)=32), charge INTEGER NOT NULL, proof BLOB NOT NULL, proof_hash BLOB NOT NULL CHECK(length(proof_hash)=32), held_at INTEGER NOT NULL, used INTEGER, refund BLOB, prune_at INTEGER NOT NULL)";
+const SPENDS: &str = "CREATE TABLE credit_spends (nullifier BLOB PRIMARY KEY CHECK(length(nullifier)=32), epoch INTEGER NOT NULL, key_id BLOB NOT NULL CHECK(length(key_id)=32), charge INTEGER NOT NULL, proof BLOB NOT NULL, proof_hash BLOB NOT NULL CHECK(length(proof_hash)=32), held_at INTEGER NOT NULL, used INTEGER, refund BLOB, prune_at INTEGER NOT NULL, app TEXT CHECK(app IS NULL OR (typeof(app)='text' AND length(app) BETWEEN 1 AND 64)))";
 /// A held spend waits this long for its app to settle it before the client may collect a full refund.
 const HOLD_WINDOW: u64 = 300;
 /// A spend row outlives its epoch by a day. Credentials of a finished epoch no longer verify, so the
@@ -148,6 +148,8 @@ pub(crate) struct Spend {
     pub(crate) held_at: u64,
     pub(crate) used: Option<u64>,
     pub(crate) refund: Option<Vec<u8>>,
+    /// The application that must settle a held spend. Fixed spends have none.
+    pub(crate) app: Option<String>,
 }
 
 /// The spend state for anonymous credits. Its lock is held while the Issuer serves, and every
@@ -221,7 +223,7 @@ impl CreditDb {
 fn fetch(db: &Connection, nullifier: &[u8; 32]) -> Result<Option<Spend>> {
     let row = db
         .query_row(
-            "SELECT epoch,key_id,charge,proof,proof_hash,held_at,used,refund FROM credit_spends WHERE nullifier=?1",
+            "SELECT epoch,key_id,charge,proof,proof_hash,held_at,used,refund,app FROM credit_spends WHERE nullifier=?1",
             [nullifier.as_slice()],
             |row| {
                 Ok((
@@ -233,12 +235,13 @@ fn fetch(db: &Connection, nullifier: &[u8; 32]) -> Result<Option<Spend>> {
                     row.get::<_, i64>(5)?,
                     row.get::<_, Option<i64>>(6)?,
                     row.get::<_, Option<Vec<u8>>>(7)?,
+                    row.get::<_, Option<String>>(8)?,
                 ))
             },
         )
         .optional()?;
     row.map(
-        |(epoch, key_id, charge, proof, proof_hash, held_at, used, refund)| -> Result<Spend> {
+        |(epoch, key_id, charge, proof, proof_hash, held_at, used, refund, app)| -> Result<Spend> {
             Ok(Spend {
                 epoch: u64::try_from(epoch)?,
                 key_id: key_id.as_slice().try_into()?,
@@ -248,6 +251,7 @@ fn fetch(db: &Connection, nullifier: &[u8; 32]) -> Result<Option<Spend>> {
                 held_at: u64::try_from(held_at)?,
                 used: used.map(u64::try_from).transpose()?,
                 refund,
+                app,
             })
         },
     )
@@ -257,7 +261,7 @@ fn fetch(db: &Connection, nullifier: &[u8; 32]) -> Result<Option<Spend>> {
 /// Records a spend. Returns `false` if the nullifier is already recorded, which is a replay.
 fn insert(db: &Connection, nullifier: &[u8; 32], spend: &Spend, prune_at: u64) -> Result<bool> {
     let inserted = db.execute(
-        "INSERT OR IGNORE INTO credit_spends VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+        "INSERT OR IGNORE INTO credit_spends VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
         params![
             nullifier.as_slice(),
             i64::try_from(spend.epoch)?,
@@ -269,6 +273,7 @@ fn insert(db: &Connection, nullifier: &[u8; 32], spend: &Spend, prune_at: u64) -
             spend.used.map(i64::try_from).transpose()?,
             spend.refund,
             i64::try_from(prune_at)?,
+            spend.app,
         ],
     )?;
     Ok(inserted == 1)
@@ -369,7 +374,8 @@ impl Issuer {
         let Some(credit) = self.credit.as_ref() else {
             return StatusCode::NOT_FOUND.into_response();
         };
-        let Some(index) = self.selected_credit(now) else {
+        let keys = self.snapshot();
+        let Some(index) = self.selected_credit(&keys, now) else {
             return StatusCode::SERVICE_UNAVAILABLE.into_response();
         };
         let Some(context) = self.credit_context_for(now / credit.epoch_seconds).await else {
@@ -382,7 +388,7 @@ impl Issuer {
         };
         let header = build_credit_challenge_header(
             &challenge,
-            self.credit_keys[index].public.to_bytes(),
+            keys.credit[index].public.to_bytes(),
             cost,
             CHALLENGE_MAX_AGE,
         );
@@ -419,14 +425,27 @@ impl Issuer {
             [value] if value.as_bytes() == b"hold" => true,
             _ => return StatusCode::BAD_REQUEST.into_response(),
         };
+        // A hold names the application that will settle it, so that only that application can.
+        let app = if hold {
+            let Some(name) = one(headers, "freebird-credit-app")
+                .and_then(|value| value.to_str().ok())
+                .filter(|name| valid_name(name))
+            else {
+                return StatusCode::BAD_REQUEST.into_response();
+            };
+            Some(name.to_owned())
+        } else {
+            None
+        };
         let Some(token) = one(headers, "authorization")
             .and_then(|value| value.to_str().ok())
             .and_then(|value| parse_credit_authorization_header(value).ok())
         else {
             return self.credit_refused(cost, now).await;
         };
-        let Some(index) = self
-            .credit_keys
+        let keys = self.snapshot();
+        let Some(index) = keys
+            .credit
             .iter()
             .position(|key| key.public.key_id() == token.issuer_key_id)
         else {
@@ -463,14 +482,13 @@ impl Issuer {
             Ok(permit) => permit,
             Err(_) => return StatusCode::TOO_MANY_REQUESTS.into_response(),
         };
-        let keys = self.credit_keys.clone();
         let params = credit.params.clone();
         let key_id = token.issuer_key_id;
         let proof = token.encoded_spend_proof;
         let result = tokio::task::spawn_blocking(move || -> Result<Recorded> {
             let _permit = permit;
             let proof_hash: [u8; 32] = Sha256::digest(&proof).into();
-            let (nullifier, charge, refund) = match keys[index]
+            let (nullifier, charge, refund) = match keys.credit[index]
                 .secret
                 .verify_and_refund(&params, &proof, &ctx, 0)
             {
@@ -491,6 +509,7 @@ impl Issuer {
                 held_at: now,
                 used: (!hold).then_some(charge),
                 refund: (!hold).then_some(refund),
+                app,
             };
             let inserted = db.transact(now, |tx| insert(tx, &nullifier, &spend, prune_at))?;
             Ok(inserted.then_some((nullifier, spend.refund)))
@@ -524,10 +543,16 @@ impl Issuer {
 
     /// Recomputes the refund for a stored spend with `t` credits returned. The stored proof is
     /// verified again under its own epoch, so the refund is bound to that spend.
-    fn refund_for(&self, spend: &Spend, nullifier: &[u8; 32], t: u64) -> Result<Vec<u8>> {
+    fn refund_for(
+        &self,
+        keys: &Keys,
+        spend: &Spend,
+        nullifier: &[u8; 32],
+        t: u64,
+    ) -> Result<Vec<u8>> {
         let credit: &CreditIssuing = self.credit.as_ref().context("credits are off")?;
-        let key = self
-            .credit_keys
+        let key = keys
+            .credit
             .iter()
             .find(|key| key.public.key_id() == spend.key_id)
             .context("unknown credit key for a stored spend")?;
@@ -572,6 +597,7 @@ impl Issuer {
         let this = self.clone();
         let result = tokio::task::spawn_blocking(move || {
             let _permit = permit;
+            let keys = this.snapshot();
             db.transact(now, |tx| {
                 let Some(spend) = fetch(tx, &nullifier)? else {
                     return Ok(Collect::Unknown);
@@ -586,7 +612,7 @@ impl Issuer {
                     return Ok(Collect::Wait(spend.held_at + HOLD_WINDOW - now));
                 }
                 // Settling at `used = charge` returns no credits, which is the full price.
-                let refund = this.refund_for(&spend, &nullifier, 0)?;
+                let refund = this.refund_for(&keys, &spend, &nullifier, 0)?;
                 settle(tx, &nullifier, spend.charge, &refund)?;
                 Ok(Collect::Refund(refund))
             })
@@ -644,13 +670,19 @@ impl Issuer {
                 let _permit = permit;
                 // Settlement is not charged to the app's cap, because the credits are the payment.
                 let app: [u8; 32] = Sha256::digest(raw).into();
-                if let Err(error) = clients.authorize(&app) {
-                    return Ok(Err(refusal(error)));
-                }
+                let name = match clients.authorize(&app) {
+                    Ok(name) => name,
+                    Err(error) => return Ok(Err(refusal(error))),
+                };
+                let keys = this.snapshot();
                 db.transact(now, |tx| {
                     let Some(spend) = fetch(tx, &nullifier)? else {
                         return Ok(Err(StatusCode::NOT_FOUND));
                     };
+                    // Only the application that the hold named may settle it.
+                    if spend.app.as_deref() != Some(name.as_str()) {
+                        return Ok(Err(StatusCode::FORBIDDEN));
+                    }
                     if body.used > spend.charge {
                         return Ok(Err(StatusCode::BAD_REQUEST));
                     }
@@ -661,8 +693,12 @@ impl Issuer {
                             .context("settled spend has no refund")?)),
                         Some(_) => Ok(Err(StatusCode::CONFLICT)),
                         None => {
-                            let refund =
-                                this.refund_for(&spend, &nullifier, spend.charge - body.used)?;
+                            let refund = this.refund_for(
+                                &keys,
+                                &spend,
+                                &nullifier,
+                                spend.charge - body.used,
+                            )?;
                             settle(tx, &nullifier, body.used, &refund)?;
                             Ok(Ok(refund))
                         }
@@ -847,6 +883,8 @@ mod tests {
             .into_bytes()
     }
 
+    /// The spend request that nginx builds. A hold names the application that settles it, which is
+    /// the fixture's application "alpha".
     fn spend_headers(authorization: &str, cost: Option<&str>, mode: Option<&str>) -> HeaderMap {
         let mut headers = HeaderMap::new();
         headers.insert(header::AUTHORIZATION, authorization.parse().unwrap());
@@ -855,6 +893,9 @@ mod tests {
         }
         if let Some(mode) = mode {
             headers.insert("freebird-credit-mode", mode.parse().unwrap());
+        }
+        if mode == Some("hold") {
+            headers.insert("freebird-credit-app", "alpha".parse().unwrap());
         }
         headers
     }
@@ -1184,5 +1225,157 @@ mod tests {
         assert_eq!(rows(&f), 1);
         f.issuer.credit_refund(&body, EPOCH + DAY).await;
         assert_eq!(rows(&f), 0);
+    }
+
+    /// Settles a held spend as `now`, with `app` as the bearer key.
+    async fn settle_as(f: &Fixture, app: &str, spend_id: &str, used: u64, now: u64) -> Response {
+        let body = serde_json::json!({ "spend": spend_id, "used": used }).to_string();
+        f.issuer
+            .credit_settle(f.clients.clone(), &bearer(app), body.as_bytes(), now)
+            .await
+    }
+
+    /// A hold names its application, so only that application can settle it.
+    #[tokio::test]
+    async fn a_hold_settles_only_for_the_app_it_named() {
+        let _guard = crate::SPAWN_LOCK.read().await;
+        let f = fixture();
+        let other = f.clients.add("beta", 10).unwrap().unwrap();
+        let (cred, params, public, ch) = issue(&f, T0).await;
+        let (auth, proof, pending) = spend(&cred, &params, &ch, &public, 5);
+        let response = f
+            .issuer
+            .credit_spend(&spend_headers(&auth, Some("5"), Some("hold")), T0)
+            .await;
+        let spend_id = response.headers()["freebird-credit-spend"]
+            .to_str()
+            .unwrap()
+            .to_owned();
+        assert_eq!(
+            settle_as(&f, &other, &spend_id, 3, T0).await.status(),
+            StatusCode::FORBIDDEN
+        );
+        let refund = json_refund(settle_as(&f, &f.app, &spend_id, 3, T0).await).await;
+        let left = pending.finalize(&params, &public, &proof, &refund).unwrap();
+        assert_eq!(left.balance().unwrap(), 97);
+    }
+
+    /// A hold without a valid application name is refused before any spend is recorded.
+    #[tokio::test]
+    async fn a_hold_without_an_app_name_is_refused_before_anything_is_spent() {
+        let _guard = crate::SPAWN_LOCK.read().await;
+        let f = fixture();
+        let (cred, params, public, ch) = issue(&f, T0).await;
+        let (auth, _, _) = spend(&cred, &params, &ch, &public, 5);
+        let mut headers = spend_headers(&auth, Some("5"), Some("hold"));
+        headers.remove("freebird-credit-app");
+        assert_eq!(
+            f.issuer.credit_spend(&headers, T0).await.status(),
+            StatusCode::BAD_REQUEST
+        );
+        headers.insert("freebird-credit-app", "bad name".parse().unwrap());
+        assert_eq!(
+            f.issuer.credit_spend(&headers, T0).await.status(),
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(rows(&f), 0);
+    }
+
+    /// A fixed spend ignores the application header, and its row records no application.
+    #[tokio::test]
+    async fn fixed_spends_ignore_the_app_header_and_store_no_app() {
+        let _guard = crate::SPAWN_LOCK.read().await;
+        let f = fixture();
+        let (cred, params, public, ch) = issue(&f, T0).await;
+        let (auth, _, _) = spend(&cred, &params, &ch, &public, 5);
+        let mut headers = spend_headers(&auth, Some("5"), None);
+        headers.insert("freebird-credit-app", "beta".parse().unwrap());
+        assert_eq!(
+            f.issuer.credit_spend(&headers, T0).await.status(),
+            StatusCode::OK
+        );
+        let db = rusqlite::Connection::open(f.dir.path().join("credit.sqlite")).unwrap();
+        let app: Option<String> = db
+            .query_row("SELECT app FROM credit_spends", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(app, None);
+    }
+
+    /// A credit key starts only at an epoch boundary. At the boundary the Issuer switches keys, a
+    /// spend held before it settles with its old key after it, and the old key keeps its private
+    /// material for a day after the boundary.
+    #[tokio::test]
+    async fn a_credit_rotation_switches_keys_at_the_boundary_and_keeps_the_old_key_for_refunds() {
+        let _guard = crate::SPAWN_LOCK.read().await;
+        let f = fixture();
+        let old = f.issuer.snapshot().credit[0].public.key_id();
+        let (cred, params, public, ch) = issue(&f, T0).await;
+        let new = f
+            .issuer
+            .live_stage(crate::issuer::LiveSeries::Credit, T0)
+            .unwrap();
+        assert_eq!(
+            f.issuer
+                .live_schedule(crate::issuer::LiveSeries::Credit, new, EPOCH + 3600, T0),
+            Err(crate::issuer::LiveError::Refused(
+                crate::issuer::CREDIT_NOT_BOUNDARY
+            ))
+        );
+        f.issuer
+            .live_schedule(crate::issuer::LiveSeries::Credit, new, EPOCH, T0)
+            .unwrap();
+        // The directory lists the new credit key first, with its start time, at once.
+        let directory: serde_json::Value =
+            serde_json::from_str(&f.issuer.directory_at(T0).unwrap()).unwrap();
+        let credit: Vec<_> = directory["token-keys"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|entry| entry["token-type"] == 58797)
+            .collect();
+        assert_eq!(credit[0]["not-before"], EPOCH);
+        // Before the boundary the old key is selected, and at the boundary the new one.
+        let keys = f.issuer.snapshot();
+        let selected = |at| {
+            let index = f.issuer.selected_credit(&keys, at).unwrap();
+            keys.credit[index].public.key_id()
+        };
+        assert_eq!(selected(EPOCH - 1), old);
+        assert_eq!(selected(EPOCH), new);
+        // A spend held just before the boundary settles after it, refunded with the old key.
+        let (auth, proof, pending) = spend(&cred, &params, &ch, &public, 5);
+        let response = f
+            .issuer
+            .credit_spend(&spend_headers(&auth, Some("5"), Some("hold")), EPOCH - 60)
+            .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let spend_id = response.headers()["freebird-credit-spend"]
+            .to_str()
+            .unwrap()
+            .to_owned();
+        let refund = json_refund(settle_as(&f, &f.app, &spend_id, 3, EPOCH + 60).await).await;
+        let left = pending.finalize(&params, &public, &proof, &refund).unwrap();
+        assert_eq!(left.balance().unwrap(), 97);
+        // After the boundary the old credential is refused with the new epoch's challenge.
+        let (auth, _, _) = spend(&cred, &params, &ch, &public, 5);
+        let refused = f
+            .issuer
+            .credit_spend(&spend_headers(&auth, Some("5"), None), EPOCH + 60)
+            .await;
+        assert_eq!(refused.status(), StatusCode::UNAUTHORIZED);
+        let (fresh, _) = refusal_challenge(&refused);
+        assert_ne!(fresh.digest(), ch.digest());
+        // The old key keeps its private material until a day after the boundary.
+        assert_eq!(
+            f.issuer
+                .live_retire(crate::issuer::LiveSeries::Credit, old, EPOCH + DAY - 1),
+            Err(crate::issuer::LiveError::Refused(
+                crate::key_store::RETIRE_REFUSED
+            ))
+        );
+        f.issuer
+            .live_retire(crate::issuer::LiveSeries::Credit, old, EPOCH + DAY)
+            .unwrap();
+        assert_eq!(f.issuer.snapshot().credit.len(), 1);
     }
 }

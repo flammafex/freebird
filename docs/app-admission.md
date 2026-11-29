@@ -167,7 +167,7 @@ With `standing_tokens = true`, the application can instead hand a well-behaved u
 
 ## Settle pay-for-usage credit spends.
 
-With `credit_amount` set, a pay-for-usage route gives the application a spend ID in `Freebird-Credit-Spend`. After serving the request, the application posts `{"spend": "<id>", "used": <credits>}` to `/freebird/app/credit/settle` with its key, and returns the refund in a `PrivacyPass-Reverse` response header. `settleCredit` in the server package does this. Settling does not charge the daily cap, because the user paid with credits. A spend that nobody settles within five minutes is charged in full when the user collects the refund.
+With `credit_amount` set, a pay-for-usage route gives the application a spend ID in `Freebird-Credit-Spend`. After serving the request, the application posts `{"spend": "<id>", "used": <credits>}` to `/freebird/app/credit/settle` with its key, which must belong to the application that nginx names in `Freebird-Credit-App` on that route, and returns the refund in a `PrivacyPass-Reverse` response header. `settleCredit` in the server package does this. Settling does not charge the daily cap, because the user paid with credits. A spend that nobody settles within five minutes is charged in full when the user collects the refund.
 
 ## Recovery revokes every application key.
 
