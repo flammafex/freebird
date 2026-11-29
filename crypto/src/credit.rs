@@ -404,6 +404,17 @@ pub struct PendingRefund {
 }
 
 impl PendingRefund {
+    /// Canonical CBOR of the refund state, so that a client can keep a spend until its refund
+    /// arrives, even across a page reload. It holds secrets, so the caller must protect it.
+    pub fn to_bytes(&self) -> Result<Vec<u8>, Error> {
+        self.pre.to_cbor().map_err(|_| Error::Malformed)
+    }
+
+    /// Parses the output of [`PendingRefund::to_bytes`] and refuses any other encoding.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, Error> {
+        decode_canonical(bytes, PreRefund::from_cbor, PreRefund::to_cbor).map(|pre| Self { pre })
+    }
+
     /// Builds the refunded credential from the spend proof and the Issuer's refund.
     pub fn finalize(
         self,
@@ -648,6 +659,20 @@ mod tests {
         let mut padded = bytes.clone();
         padded.push(0);
         assert!(Credential::from_bytes(&padded).is_err());
+    }
+
+    #[test]
+    fn pending_refunds_round_trip_through_bytes() {
+        let (params, sk, pk, ctx) = setup();
+        let credential = issued(&params, &sk, &pk, &ctx, 100);
+        let (spend, pending) = credential.prove_spend(&params, 30).unwrap();
+        let bytes = pending.to_bytes().unwrap();
+        let (_, _, refund) = sk.verify_and_refund(&params, &spend, &ctx, 0).unwrap();
+        let restored = PendingRefund::from_bytes(&bytes).unwrap();
+        assert_eq!(restored.to_bytes().unwrap(), bytes);
+        let rebalanced = restored.finalize(&params, &pk, &spend, &refund).unwrap();
+        assert_eq!(rebalanced.balance().unwrap(), 70);
+        assert!(PendingRefund::from_bytes(&bytes[..bytes.len() - 1]).is_err());
     }
 
     #[test]

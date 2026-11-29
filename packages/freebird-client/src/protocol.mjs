@@ -58,15 +58,15 @@ export function parsePrivateTokenChallenge(header) {
     const match = /^[ \t]*([a-z-]+)[ \t]*=[ \t]*(?:"([^"]+)"|([0-9]+))[ \t]*$/i.exec(part);
     if (!match) throw protocolError('challenge', 'Malformed PrivateToken parameter.');
     const name = match[1].toLowerCase();
-    if (!['challenge', 'token-key', 'extensions', 'max-age'].includes(name) || parameters.has(name)) {
+    if (!['challenge', 'token-key', 'extensions', 'max-age', 'cost'].includes(name) || parameters.has(name)) {
       throw protocolError('challenge', 'Unknown or duplicate PrivateToken parameter.');
     }
-    if (name !== 'max-age' && match[2] === undefined) {
+    if (!['max-age', 'cost'].includes(name) && match[2] === undefined) {
       throw protocolError('challenge', 'PrivateToken binary parameters must be quoted.');
     }
     const value = match[2] ?? match[3];
-    if (name === 'max-age' && !/^[0-9]+$/.test(value)) {
-      throw protocolError('challenge', 'Invalid PrivateToken max-age.');
+    if (['max-age', 'cost'].includes(name) && !/^[0-9]+$/.test(value)) {
+      throw protocolError('challenge', `Invalid PrivateToken ${name}.`);
     }
     parameters.set(name, value);
   }
@@ -78,10 +78,13 @@ export function parsePrivateTokenChallenge(header) {
     scopeFromExtensions(extensions);
     if (!metadata) throw protocolError('challenge', 'Extensions require a metadata token challenge.');
   }
+  // `cost` is the credits that an anonymous-credit challenge asks for (type 0xE5AD).
+  const cost = parameters.has('cost') ? Number(parameters.get('cost')) : undefined;
   return {
     bytes,
     spki: decodeOr('challenge', parameters.get('token-key'), 'Malformed PrivateToken token key.'),
     ...(extensions ? { extensions } : {}),
+    ...(cost === undefined ? {} : { cost }),
   };
 }
 
@@ -161,18 +164,22 @@ export function checkDirectory(json, directoryURL, { allowInsecureLoopback = fal
   }
   const tokenKeys = [];
   const metadataKeys = [];
-  for (const key of json['token-keys'].filter(key => key && [2, 55930].includes(key['token-type']))) {
+  const creditKeys = [];
+  for (const key of json['token-keys'].filter(key => key && [2, 55930, 58797].includes(key['token-type']))) {
     const spki = decodeOr('directory', key['token-key'], 'The directory has a malformed token key.');
     const notBefore = key['not-before'];
     if (notBefore !== undefined && !(Number.isSafeInteger(notBefore) && notBefore >= 0)) {
       throw protocolError('directory', 'The directory has a malformed not-before time.');
     }
     if (notBefore === undefined || notBefore <= now) {
-      (key['token-type'] === 2 ? tokenKeys : metadataKeys).push(spki);
+      const series = { 2: tokenKeys, 55930: metadataKeys, 58797: creditKeys }[key['token-type']];
+      series.push(spki);
     }
   }
-  if (!tokenKeys.length && !metadataKeys.length) throw protocolError('directory', 'The directory has no usable token key.');
-  return { requestURL, issuerHost: directory.host, tokenKeys, metadataKeys };
+  if (!tokenKeys.length && !metadataKeys.length && !creditKeys.length) {
+    throw protocolError('directory', 'The directory has no usable token key.');
+  }
+  return { requestURL, issuerHost: directory.host, tokenKeys, metadataKeys, creditKeys };
 }
 
 export function checkChallenge(challenge, spki, directory) {

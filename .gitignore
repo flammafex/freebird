@@ -45,3 +45,6 @@ Thumbs.db
 .slim/worktrees/
 .slim/worktrees.json
 # END oh-my-opencode-slim worktrees
+
+# WebAssembly build output for the browser credit client (never committed)
+packages/freebird-credit-wasm/pkg/

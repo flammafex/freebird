@@ -4,19 +4,16 @@ import { FreebirdError, protocolError } from './errors.mjs';
 import { decodePaddedBase64url, encodePaddedBase64url, equalBytes } from './encoding.mjs';
 import { publicVerif, TokenChallenge, Extensions } from './privacypass.mjs';
 import {
-  DIRECTORY_PATH, authorizationHeader, checkChallenge, checkDirectory, isAdmissionCode,
-  parseJSON, parsePrivateTokenChallenge, transportAllowed, scopeFromExtensions,
-  expirationExtensions, validateExpiry,
+  authorizationHeader, checkChallenge, isAdmissionCode,
+  parsePrivateTokenChallenge, scopeFromExtensions, expirationExtensions, validateExpiry,
 } from './protocol.mjs';
-import { configure, discard, readBytes, readText, refusal, send } from './transport.mjs';
+import { configure, discard, readBytes, refusal, send } from './transport.mjs';
+import { loadDirectory, protectedURL, requestInit } from './request.mjs';
 import { encodeBatchRequests, parseBatchResponse } from './batch.mjs';
 
-const DIRECTORY_ACCEPT = 'application/private-token-issuer-directory, application/json';
-const DIRECTORY_LIMIT = 65536;
 const TOKEN_REQUEST_LENGTH = 259;
 const TOKEN_RESPONSE_LENGTH = 256;
 const TOKEN_LENGTH = 354;
-const FORBIDDEN_METHODS = ['CONNECT', 'TRACE', 'TRACK'];
 // The same rule as the Issuer's app names, which the standing route uses in its path.
 const VALID_APP_NAME = /^[a-z0-9][a-z0-9-]{0,63}$/;
 
@@ -153,16 +150,6 @@ async function obtain(challengeHeader, options, batch) {
   const tokens = await finalizeTokens('issuance', clients, responses, extensions, expires);
   notify(config, 'issued');
   return tokens;
-}
-
-async function loadDirectory(config) {
-  const directoryURL = new URL(DIRECTORY_PATH, config.origin);
-  const directoryResponse = await send('directory', directoryURL, {
-    headers: { Accept: DIRECTORY_ACCEPT },
-  }, config);
-  if (directoryResponse.status !== 200) throw await refusal('directory', directoryResponse);
-  return checkDirectory(parseJSON(await readText('directory', directoryResponse, DIRECTORY_LIMIT)),
-    directoryURL.href, { allowInsecureLoopback: config.allowInsecureLoopback });
 }
 
 function makeClients(extensions, count) {
@@ -391,33 +378,3 @@ async function tokenRequestBytes(client, challenge, spki, extensionLength = 0) {
   return body;
 }
 
-function protectedURL(value, allowInsecureLoopback) {
-  let url;
-  try {
-    url = new URL(value);
-  } catch {
-    throw new TypeError('The protected URL must be absolute.');
-  }
-  if (!transportAllowed(url, allowInsecureLoopback) || url.username || url.password) {
-    throw new TypeError('The protected URL must use HTTPS without credentials.');
-  }
-  return url;
-}
-
-// Accept a string or `Uint8Array` body so that the same bytes can be sent on the retry.
-function requestInit(init = {}) {
-  if (init === null || typeof init !== 'object') throw new TypeError('init must be an object.');
-  const headers = new Headers(init.headers);
-  if (headers.has('authorization') || headers.has('freebird-admission')) {
-    throw new TypeError('init.headers must not set Authorization or Freebird-Admission.');
-  }
-  const body = init.body ?? undefined;
-  if (body !== undefined && typeof body !== 'string' && !(body instanceof Uint8Array)) {
-    throw new TypeError('init.body must be a string or Uint8Array.');
-  }
-  const method = (init.method ?? 'GET').toUpperCase();
-  if (typeof method !== 'string' || !/^[A-Z]+$/.test(method) || FORBIDDEN_METHODS.includes(method)) {
-    throw new TypeError('init.method is not allowed.');
-  }
-  return { method, headers, body, signal: init.signal };
-}

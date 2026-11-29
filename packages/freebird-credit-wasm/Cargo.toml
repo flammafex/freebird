@@ -1,0 +1,28 @@
+[package]
+name = "freebird-credit-wasm"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Experimental WebAssembly client for Freebird anonymous credits (unaudited)"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/flammafex/freebird"
+homepage = "https://github.com/flammafex/freebird"
+
+# Outside the workspace, like `fuzz/`: it builds only for WebAssembly, with its own lockfile.
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+# The client side of `freebird-crypto::credit` only. The RSA adapters stay out of the module.
+freebird-crypto = { path = "../../crypto", default-features = false }
+# Pinned exactly so that `wasm-pack` fetches the matching `wasm-bindgen` CLI.
+wasm-bindgen = "=0.2.130"
+js-sys = "0.3"
+# The `js` feature selects `crypto.getRandomValues` in browsers and Node.js.
+getrandom = { version = "0.2", features = ["js"] }
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"

@@ -227,6 +227,50 @@ The pinned peer's transitive `sjcl` dependency is affected by
 concerns elliptic-curve point validation. The client uses only the peer's
 public-verification RSA path, but the dependency finding remains unresolved.
 
+## Anonymous credits: spend credits from a wallet (experimental, unaudited)
+
+Anonymous credits (token type `0xE5AD`, from `draft-schlesinger-privacypass-act-01`) let a user
+hold a balance and spend it at a route that costs credits. The cryptography runs in the
+WebAssembly module `freebird-credit-wasm`, which this package does not import itself: the app
+loads the module and passes it in, so the package has no build dependency. Build the module
+first, as its README describes, then load it with the bundler's WebAssembly support or
+`initSync`. The page's Content-Security-Policy must allow `'wasm-unsafe-eval'`.
+
+```js
+import * as wasm from './freebird-credit-wasm/pkg/freebird_credit_wasm.js';
+import { CreditWallet, fetchWithCredits, collectRefunds } from './packages/freebird-client/src/index.mjs';
+
+// The wallet is the app's to store. It holds secrets, so protect it like a session.
+const wallet = CreditWallet.fromJSON(localStorage.getItem('credits') ?? '{}');
+try {
+  const { response, refund } = await fetchWithCredits('https://origin.example/ballot', {
+    issuer: 'https://issuer.example', wallet, wasm, admission: () => admissionCodeFor(user),
+  });
+} finally {
+  localStorage.setItem('credits', JSON.stringify(wallet));
+}
+```
+
+- **Persist the wallet after every call, in a `finally`.** The wallet changes in place and
+  keeps a spend's pending refund in it before the request goes out, so a reload or a lost
+  response does not lose credits. Call `collectRefunds({ issuer, wallet, wasm, fetch })` later to finish
+  any refund that was pending.
+- **`fetchWithCredits(url, options)`** sends the request. On a `401` anonymous-credit challenge
+  it checks the challenge (the issuer, the origin, the key in the directory's `58797` series),
+  gets a credential if the wallet cannot pay the cost, spends it, and retries with
+  `Authorization`. It resolves to `{ response, wallet, refund }`. `refund` is `'refunded'` when
+  the balance is updated, `'pending'` when the refund is not ready within `refundWaitSeconds`
+  (default 330), and `response` is `null` when the response was lost and the refund was collected.
+- **`obtainCredential(options)`** fetches a credential for the Issuer's current epoch. Pass
+  `admission` as a function. The Issuer spends a code even when the client cannot finalize the
+  response, so the client calls the function again after a context change at an epoch boundary.
+- **Admission:** give exactly one of `admission` (a code, or a function that returns one) or
+  `standing` (a standing token). A wallet that already holds a usable credential needs neither.
+- **Errors:** `FreebirdError` with the stage `challenge`, `issuance`, `access`, or `refund`. Messages
+  are fixed text, and the module's messages for a bad credential are passed through.
+- **Limits:** the module does not persist its state. A credential whose response is lost before
+  it is finalized needs a new admission code. Keep `refundWaitSeconds` short in an interactive page.
+
 ## The blind-RSA tests run when the pinned peer is available
 
 Run `node --test` in this directory. The repository uses Node 26. The pure

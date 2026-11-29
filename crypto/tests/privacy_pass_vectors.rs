@@ -1,3 +1,5 @@
+#![cfg(feature = "blind-rsa")]
+
 use base64ct::{Base64, Encoding};
 use freebird_crypto::privacy_pass::{PublicKey, SecretKey};
 use serde_json::Value;

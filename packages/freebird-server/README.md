@@ -174,6 +174,33 @@ and no expiry. The app key must belong to the app named in the scope. The applic
 a standing token only to a client it has vouched for, because the token replaces an admission
 code for any number of later purchases, one per token.
 
+## Settle anonymous credits held for the app (experimental)
+
+When the Issuer runs with `credit_amount` and app admission, a route can hold a credit spend for
+the app to settle (nginx sends `Freebird-Credit-Mode: hold`). nginx forwards the spend ID in
+`Freebird-Credit-Spend`. The application does its work, then settles with the credits it used,
+and forwards the returned value in `PrivacyPass-Reverse`, which returns the rest to the client:
+
+```js
+import { creditSpendFromHeaders, settleCredit } from './packages/freebird-server/src/index.mjs';
+
+const spend = creditSpendFromHeaders(req.headers);
+if (spend) {
+  const value = await settleCredit({
+    issuer: 'https://issuer.example', key: process.env.FREEBIRD_APP_KEY, spend, used: creditsUsed,
+  });
+  res.setHeader('PrivacyPass-Reverse', value);
+}
+```
+
+- **Idempotent:** settling again with the same `used` returns the same value. A different amount
+  is refused with 409. An amount above the charge is refused with 400, and an unknown spend with 404.
+- **Charging:** settlement does not count against the daily cap, because the credits are the payment.
+- **Errors:** `settleCredit` throws a `FreebirdError` with stage `credit` and the HTTP status.
+- **Trust:** the spend ID is a secret. Whoever holds it can settle the spend, and settling with
+  `used` equal to the charge returns nothing to the client. The Issuer does not check which app
+  received the spend, so forward the spend ID only to the route that spent it.
+
 ## The tests run without a dependency install
 
 Run `node --test` in this directory. The tests use Node's built-ins, a mocked

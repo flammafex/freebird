@@ -10,9 +10,14 @@ homepage = "https://github.com/flammafex/freebird"
 keywords = ["cryptography", "privacy-pass", "privacy", "authentication"]
 categories = ["cryptography", "authentication"]
 
+[features]
+# The RSA adapters (`privacy_pass` and `public_metadata`). Anonymous credits build without them.
+default = ["blind-rsa"]
+blind-rsa = ["dep:blind-rsa-signatures", "dep:rsa"]
+
 [dependencies]
-blind-rsa-signatures = { package = "blind-rsa-signatures", git = "https://github.com/kixel-ai/rind", rev = "13f6c4565d2ac0c7a4488eba35933b2ca85ff317", default-features = false }
-rsa = { version = "=0.10.0", default-features = false }
+blind-rsa-signatures = { package = "blind-rsa-signatures", git = "https://github.com/kixel-ai/rind", rev = "13f6c4565d2ac0c7a4488eba35933b2ca85ff317", default-features = false, optional = true }
+rsa = { version = "=0.10.0", default-features = false, optional = true }
 sha2 = "0.10"
 anonymous-credit-tokens = "=0.4.2"
 rand_core = { version = "0.6.4", features = ["getrandom"] }

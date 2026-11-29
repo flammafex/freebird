@@ -4,5 +4,7 @@
 //! Freebird uses these cryptographic primitives to issue and verify Privacy Pass tokens.
 
 pub mod credit;
+#[cfg(feature = "blind-rsa")]
 pub mod privacy_pass;
+#[cfg(feature = "blind-rsa")]
 pub mod public_metadata;

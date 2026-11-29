@@ -15,7 +15,7 @@ export class FreebirdError extends Error {
    *
    * @param {string} message Supply fixed text that contains no sensitive data.
    * @param {{
-   *   stage?: 'admission' | 'reverse',
+   *   stage?: 'admission' | 'reverse' | 'credit',
    *   status?: number,
    *   retryAfter?: number,
    *   reason?: 'network' | 'timeout' | 'protocol' | 'http',
@@ -157,6 +157,111 @@ export function reverseFromHeaders(headers) {
  * }} options
  * @returns {Promise<string>}
  */
+const CREDIT_SPEND = /^[0-9a-f]{64}$/;
+const MAX_CREDIT_USED = 16_777_215;
+
+/**
+ * Read the anonymous-credit spend ID that nginx forwards in `Freebird-Credit-Spend` for a held spend.
+ * Returns `null` when the header is absent or malformed.
+ *
+ * @param {Headers | Record<string, string | string[] | undefined>} headers
+ * @returns {string | null}
+ */
+export function creditSpendFromHeaders(headers) {
+  const value = typeof headers?.get === 'function' ? headers.get('Freebird-Credit-Spend')
+    : headers?.['Freebird-Credit-Spend'] ?? headers?.['freebird-credit-spend'];
+  return typeof value === 'string' && CREDIT_SPEND.test(value) ? value : null;
+}
+
+/**
+ * Settle a held anonymous-credit spend with the number of credits the application used. The Issuer
+ * returns the refund for the rest, and this returns it as the exact `PrivacyPass-Reverse` header
+ * value, which the application sends back with its response. Settling again with the same `used`
+ * returns the same value. A different amount is refused, and so is an amount above the charge.
+ * The application key does not cap credit settlements, because the credits are the payment.
+ *
+ * @param {{
+ *   issuer: string,
+ *   key: string,
+ *   spend: string,
+ *   used: number,
+ *   fetch?: typeof fetch,
+ *   allowInsecureLoopback?: boolean,
+ * }} options
+ * @returns {Promise<string>} The quoted, padded base64url refund.
+ */
+export async function settleCredit({
+  issuer,
+  key,
+  spend,
+  used,
+  fetch: fetchImpl = globalThis.fetch,
+  allowInsecureLoopback = false,
+} = {}) {
+  const origin = issuerOrigin(issuer, allowInsecureLoopback === true);
+  const match = typeof key === 'string' ? KEY.exec(key) : null;
+  if (!match || !canonical(match[1])) throw new TypeError('The application key is malformed.');
+  if (typeof spend !== 'string' || !CREDIT_SPEND.test(spend)) {
+    throw new TypeError('spend must be the 64-character hexadecimal spend ID from Freebird-Credit-Spend.');
+  }
+  if (!Number.isSafeInteger(used) || used < 0 || used > MAX_CREDIT_USED) {
+    throw new TypeError(`used must be an integer from 0 to ${MAX_CREDIT_USED}.`);
+  }
+  if (typeof fetchImpl !== 'function') throw new TypeError('fetch must be a function.');
+
+  let response;
+  try {
+    response = await fetchImpl(new URL('/freebird/app/credit/settle', origin), {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${key}`, Accept: 'application/json',
+        'Content-Type': 'application/json' },
+      body: JSON.stringify({ spend, used }),
+      redirect: 'error',
+      signal: AbortSignal.timeout(TIMEOUT_MS),
+    });
+  } catch (error) {
+    const timedOut = error?.name === 'TimeoutError';
+    throw new FreebirdError(`The settlement request failed (${timedOut ? 'timeout' : 'network'}).`, {
+      stage: 'credit', reason: timedOut ? 'timeout' : 'network',
+    });
+  }
+  if (response.status !== 200) {
+    const { status } = response;
+    const retryAfter = status === 429 || status === 503
+      ? parseRetryAfter(response.headers.get('retry-after')) : undefined;
+    await discard(response);
+    throw new FreebirdError(creditRefusal(status), {
+      stage: 'credit', status, retryAfter, reason: 'http',
+    });
+  }
+  let text;
+  try {
+    text = await response.text();
+  } catch {
+    throw new FreebirdError('The settlement response could not be read.', {
+      stage: 'credit', reason: 'network',
+    });
+  }
+  const json = parseJSON(text);
+  const value = json && typeof json === 'object' ? json.refund : undefined;
+  if (typeof value !== 'string' || text.length > 2 * MAX_RESPONSE_CHARS
+      || !/^[A-Za-z0-9_-]+={0,2}$/.test(value) || !canonicalPadded(value)) {
+    throw new FreebirdError('Invalid settlement response.', {
+      stage: 'credit', status: 200, reason: 'protocol',
+    });
+  }
+  return `"${value}"`;
+}
+
+function creditRefusal(status) {
+  if (status === 400) return 'The settlement is malformed or uses more credits than the spend (HTTP 400).';
+  if (status === 401) return 'The application key was rejected (HTTP 401).';
+  if (status === 404) return 'The credit spend is unknown (HTTP 404).';
+  if (status === 409) return 'The spend was already settled with a different amount (HTTP 409).';
+  if (status === 429) return 'The Issuer is busy (HTTP 429).';
+  return `The settlement was refused (HTTP ${status}).`;
+}
+
 export async function reverseIssue({
   issuer,
   key,

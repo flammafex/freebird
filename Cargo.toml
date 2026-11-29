@@ -1,5 +1,5 @@
 [workspace]
-exclude = ["fuzz"]
+exclude = ["fuzz", "packages/freebird-credit-wasm"]
 members = [
   "crypto",
   "common",
