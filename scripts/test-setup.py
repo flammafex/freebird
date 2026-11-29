@@ -27,7 +27,7 @@ KEYS = {"issuer_name", "origin_name", "browser_origin", "pow", "app_admission", 
         "origin_state", "issuer_listen", "origin_listen", "issuer_user", "origin_user",
         "follow_issuer", "issuer_directory", "key_notice_hours", "backup_dir", "batch_size",
         "public_metadata", "max_token_lifetime_hours", "reverse_max_tokens",
-        "standing_tokens"}
+        "standing_tokens", "credit_amount", "credit_epoch_days"}
 
 
 def require(condition, message):

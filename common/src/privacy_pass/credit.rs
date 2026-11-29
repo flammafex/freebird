@@ -258,6 +258,19 @@ pub fn build_credit_challenge_header(
     )
 }
 
+/// Builds the `PrivateToken challenge` header that tells a client which credential to request. It
+/// names no price, because the spend endpoint sets the cost of each request.
+pub fn build_credit_issuance_challenge_header(
+    challenge: &CreditTokenChallenge,
+    token_key_bytes: &[u8],
+) -> String {
+    format!(
+        "PrivateToken challenge=\"{}\", token-key=\"{}\"",
+        Base64Url::encode_string(&challenge.serialize()),
+        Base64Url::encode_string(token_key_bytes)
+    )
+}
+
 /// Builds the `Authorization` value for a type `0xE5AD` token.
 pub fn build_credit_authorization_header(token: &CreditToken) -> String {
     format!(
@@ -390,6 +403,9 @@ mod tests {
         let header = build_credit_challenge_header(&challenge(), &[0x58, 0x20], 30, 3600);
         assert!(header.starts_with("PrivateToken challenge=\""));
         assert!(header.ends_with(", cost=30, max-age=3600"));
+        let issuance = build_credit_issuance_challenge_header(&challenge(), &[0x58, 0x20]);
+        assert!(issuance.starts_with("PrivateToken challenge=\""));
+        assert!(issuance.ends_with("\", token-key=\"WCA=\""));
         let auth = build_credit_authorization_header(&token());
         assert_eq!(parse_credit_authorization_header(&auth).unwrap(), token());
         assert!(

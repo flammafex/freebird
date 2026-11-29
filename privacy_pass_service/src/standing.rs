@@ -157,10 +157,11 @@ impl Standing {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::issuer::credit_support as credit;
     use crate::{
         app_admission::{self, AppClients},
         issuer::{self, Issuer},
-        key_store::{KeyStore, MetadataKeyStore},
+        key_store::{CreditKeyStore, KeyStore, MetadataKeyStore},
         reverse::{self, Reverse, ReverseDb},
     };
     use axum::{
@@ -218,6 +219,7 @@ mod tests {
         AdmissionStore::initialize(dir.join("admission.sqlite"), dir.join("generation")).unwrap();
         app_admission::initialize(dir).unwrap();
         reverse::initialize(dir).unwrap();
+        CreditKeyStore::initialize_at(dir.join("issuer-credit-keys.sqlite"), t0).unwrap();
         let metadata = dir.join("metadata.sqlite");
         MetadataKeyStore::initialize_with_key_at(&metadata, metadata_secret(false), t0).unwrap();
         if let Some(at) = second_at {
@@ -251,6 +253,7 @@ mod tests {
             test: String,
             t: u64,
             standing: bool,
+            credit: bool,
         ) -> Self {
             let admission = Arc::new(
                 AdmissionStore::open(
@@ -273,6 +276,19 @@ mod tests {
             .with_batch_size(3)
             // A lifetime cap is on, so the standing exception in `reverse_target` is exercised.
             .with_max_token_lifetime(2);
+            let issuer = if credit {
+                issuer
+                    .with_credit(
+                        dir.path().join("issuer-credit-keys.sqlite"),
+                        t,
+                        100,
+                        30,
+                        "origin.test",
+                    )
+                    .unwrap()
+            } else {
+                issuer
+            };
             let db = Arc::new(ReverseDb::open(dir.path(), &issuer, t).unwrap());
             let issuer = if standing {
                 issuer.with_standing(Standing::new(
@@ -326,7 +342,7 @@ mod tests {
     fn fixture(second_at: Option<u64>) -> Env {
         let dir = tempfile::tempdir().unwrap();
         let (type2, alpha, test) = setup(dir.path(), T0, second_at);
-        Env::open(dir, type2, alpha, test, T0, true)
+        Env::open(dir, type2, alpha, test, T0, true, false)
     }
 
     /// The standing challenge digest for `name`, computed from the admission generation.
@@ -497,7 +513,7 @@ mod tests {
         );
         let dir = tempfile::tempdir().unwrap();
         let (type2, alpha, test) = setup(dir.path(), T0, None);
-        let off = Env::open(dir, type2, alpha, test, T0, false);
+        let off = Env::open(dir, type2, alpha, test, T0, false, false);
         let off_router = issuer::router(off.issuer.clone());
         let request = Request::builder()
             .method("GET")
@@ -602,6 +618,45 @@ mod tests {
 
     fn refreshed_type2(public: &PublicKey) -> TokenRequest {
         type2_request(public).0
+    }
+
+    #[tokio::test]
+    async fn standing_admission_buys_one_anonymous_credential_and_refuses_reuse() {
+        let _guard = crate::SPAWN_LOCK.read().await;
+        let dir = tempfile::tempdir().unwrap();
+        let (type2, alpha, test) = setup(dir.path(), T0, None);
+        let env = Env::open(dir, type2, alpha, test, T0, true, true);
+        let (challenge, key) = credit::challenge(&env.issuer, T0).await;
+        let token = standing_header(&env, &metadata_secret(false), 4, "alpha");
+        let c = credit::client(&challenge, &key);
+        let body = c.body.clone();
+        let response = env
+            .issuer
+            .issue_at(&credit::parts(Some(&token), None), &body, T0)
+            .await;
+        assert_eq!(
+            credit::credential(response, c).await.balance().unwrap(),
+            100
+        );
+        // The standing token is spent by that credential, so a second one is refused.
+        let again = credit::client(&challenge, &key);
+        let body = again.body.clone();
+        assert_eq!(
+            env.issuer
+                .issue_at(&credit::parts(Some(&token), None), &body, T0)
+                .await
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        // Standing admission still charges no app cap.
+        let alpha = env
+            .clients
+            .list(T0 as i64)
+            .unwrap()
+            .into_iter()
+            .find(|row| row.name == "alpha")
+            .unwrap();
+        assert_eq!(alpha.issued, 0);
     }
 
     #[tokio::test]
@@ -812,7 +867,7 @@ mod tests {
         store.stage_key(T0 + 1, metadata_secret(true)).unwrap();
         store.schedule_activation(S, T0 + 1).unwrap();
         drop(store);
-        let env = Env::open(dir, type2, alpha, test, T0 + 1, true);
+        let env = Env::open(dir, type2, alpha, test, T0 + 1, true, false);
         // Startup fills the window from the successor: the spend stays until S + one day.
         assert_eq!(
             standing_rows(&env),

@@ -296,6 +296,16 @@ impl AdmissionStore {
         Ok(mac.finalize().into_bytes().into())
     }
 
+    /// The credential context for anonymous credits issued in `epoch`. It is keyed by the
+    /// generation secret, so recovery's generation rotation invalidates every credit credential.
+    pub fn credit_context(&self, epoch: u64) -> Result<[u8; 32]> {
+        let state = self.state()?;
+        let mut mac = Hmac::<Sha256>::new_from_slice(&state.generation)?;
+        mac.update(b"freebird-credit-v1");
+        mac.update(&epoch.to_be_bytes());
+        Ok(mac.finalize().into_bytes().into())
+    }
+
     /// Rotates the generation to invalidate invitations from a restored database.
     /// Keep the issuer stopped during the restore. Once rotation starts writing state, the
     /// store stays disabled until both the generation update and the database commit succeed.

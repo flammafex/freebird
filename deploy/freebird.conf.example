@@ -29,6 +29,12 @@ max_token_lifetime_hours = 0
 reverse_max_tokens = 0
 # Standing tokens let an app vouch for a well-behaved client: `true` requires public_metadata and reverse_max_tokens.
 standing_tokens = false
+# Anonymous credits (token type 0xE5AD, experimental): credits in each new credential, or 0 for none.
+# Every credential holds this amount, and an admission code or a standing token buys one.
+# `setup` creates the credit key when this is above 0.
+credit_amount = 0
+# Days in one credit epoch, from 1 to 365. A credential covers one epoch, so a new epoch needs a new one.
+credit_epoch_days = 30
 
 # Local state and loopback listeners. Each state directory belongs to one role.
 # Relative paths are resolved against the directory that contains this file.

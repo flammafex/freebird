@@ -6,7 +6,8 @@ use crate::app_admission::AppAdmission;
 use crate::browser::{self, BrowserOrigin};
 use crate::key_history::{self, Entry};
 use crate::key_store::{
-    select_active, KeyRecord, KeyStore, MetadataKeyStore, MetadataSigningKey, SigningKey,
+    select_active, CreditKeyStore, CreditSigningKey, KeyRecord, KeyStore, MetadataKeyStore,
+    MetadataSigningKey, SigningKey,
 };
 use crate::pow::Pow;
 use crate::reverse::CredentialRequest;
@@ -22,6 +23,10 @@ use axum::{
     Router,
 };
 use base64ct::{Base64Url, Base64UrlUnpadded, Encoding};
+use freebird_common::privacy_pass::credit::{
+    build_credit_issuance_challenge_header, truncated_credit_key_id, CreditTokenChallenge,
+    CreditTokenRequest, CreditTokenResponse, CREDIT_TOKEN_TYPE,
+};
 use freebird_common::privacy_pass::{
     batch::{self, GenericRequestEntry},
     build_challenge_header_with_extensions,
@@ -30,6 +35,7 @@ use freebird_common::privacy_pass::{
     public_metadata::{ExtendedTokenRequest, METADATA_TOKEN_TYPE},
     TokenRequest, TokenResponse, TOKEN_REQUEST_LEN,
 };
+use freebird_crypto::credit::{request_context, validate_request, CreditParams, CREDIT_BITS};
 use std::{
     path::Path,
     sync::{
@@ -43,6 +49,18 @@ use tokio::sync::Semaphore;
 const REQUEST_MEDIA: &str = "application/private-token-request";
 const SIGNER_CAPACITY: usize = 2;
 const SECONDS_PER_HOUR: u64 = 3600;
+const SECONDS_PER_DAY: u64 = 86_400;
+const CREDIT_REQUEST_MEDIA: &str = "application/private-credential-request";
+const CREDIT_RESPONSE_MEDIA: &str = "application/private-credential-response";
+
+/// What the Issuer needs to issue credits: the parameters for its name, the amount in each
+/// credential, the length of an epoch, and the Origin name that every credit challenge names.
+struct CreditIssuing {
+    params: CreditParams,
+    amount: u64,
+    epoch_seconds: u64,
+    origin_name: String,
+}
 
 pub struct Issuer {
     /// Keeps the key store locked while the issuer serves so that offline maintenance cannot change it.
@@ -67,6 +85,11 @@ pub struct Issuer {
     max_token_lifetime: u64,
     /// Standing tokens, when enabled. They are checked before the request's admission code.
     standing: Option<Arc<Standing>>,
+    /// The credit key series (token type 0xE5AD), when `credit_amount` is set. Its store stays
+    /// locked while the issuer serves.
+    _credit_store: Option<CreditKeyStore>,
+    credit_keys: Arc<Vec<CreditSigningKey>>,
+    credit: Option<CreditIssuing>,
 }
 
 impl Issuer {
@@ -224,6 +247,8 @@ impl Issuer {
         }
         let key_store = KeyStore::open(key_path)?;
         let keys = key_store.signing_keys(now)?;
+        // Credit keys are deliberately absent: credit tokens are verified privately by the Issuer,
+        // so an offline verifier of the published history could not check them.
         let history = key_history::started(&key_store.manifest(now)?.keys, u64::MAX, 2);
         let hour = now / SECONDS_PER_HOUR;
         let hours: Vec<u64> = keys.iter().map(|k| k.activation_hour).collect();
@@ -245,7 +270,64 @@ impl Issuer {
             batch_size: 1,
             max_token_lifetime: 0,
             standing: None,
+            _credit_store: None,
+            credit_keys: Arc::new(Vec::new()),
+            credit: None,
         })
+    }
+
+    /// Enables anonymous credits from the credit key store at `path`, which stays locked while the
+    /// issuer serves. Each credential holds `amount` credits and covers one epoch of `epoch_days`.
+    /// Credit keys stay out of the key history and the reverse flow, because the Issuer verifies
+    /// credit spends privately.
+    pub fn with_credit(
+        mut self,
+        path: impl AsRef<Path>,
+        now: u64,
+        amount: u64,
+        epoch_days: u64,
+        origin_name: &str,
+    ) -> Result<Self> {
+        ensure!(
+            (1..=(1u64 << CREDIT_BITS) - 1).contains(&amount),
+            "credit amount out of range"
+        );
+        ensure!(
+            (1..=365).contains(&epoch_days),
+            "credit epoch must be between 1 and 365 days"
+        );
+        let params = CreditParams::new(&self.issuer_name)?;
+        CreditTokenChallenge::new(&self.issuer_name, &[], origin_name, &[0; 32])
+            .context("invalid origin name for credit challenges")?;
+        let store = CreditKeyStore::open(path)?;
+        let keys = store.signing_keys(now)?;
+        let hour = self.latch.load(Ordering::SeqCst);
+        let hours: Vec<u64> = keys.iter().map(|key| key.activation_hour).collect();
+        ensure!(
+            select_active(&hours, hour).is_some(),
+            "no active credit issuer key at this time"
+        );
+        self.credit = Some(CreditIssuing {
+            params,
+            amount,
+            epoch_seconds: epoch_days * SECONDS_PER_DAY,
+            origin_name: origin_name.to_owned(),
+        });
+        self.credit_keys = Arc::new(keys);
+        self._credit_store = Some(store);
+        Ok(self)
+    }
+
+    /// The credit key selected at `now`, with the same latch as the other series.
+    fn selected_credit(&self, now: u64) -> Option<usize> {
+        let hour = now / SECONDS_PER_HOUR;
+        let effective = self.latch.fetch_max(hour, Ordering::SeqCst).max(hour);
+        let hours: Vec<u64> = self
+            .credit_keys
+            .iter()
+            .map(|key| key.activation_hour)
+            .collect();
+        select_active(&hours, effective)
     }
 
     /// Enables the separate public-metadata key series, keeping its store locked.
@@ -336,6 +418,26 @@ impl Issuer {
                     .chain(std::iter::once(entry(&self.metadata_keys[index], false))),
             );
         }
+        if let Some(index) = self.selected_credit(now) {
+            let entry = |key: &CreditSigningKey, scheduled: bool| {
+                let mut entry = serde_json::json!({
+                    "token-type": CREDIT_TOKEN_TYPE,
+                    "token-key": Base64Url::encode_string(key.public.to_bytes()),
+                });
+                if scheduled {
+                    entry["not-before"] =
+                        key.activation_hour.saturating_mul(SECONDS_PER_HOUR).into();
+                }
+                entry
+            };
+            token_keys.extend(
+                self.credit_keys[index + 1..]
+                    .iter()
+                    .rev()
+                    .map(|key| entry(key, true))
+                    .chain(std::iter::once(entry(&self.credit_keys[index], false))),
+            );
+        }
         serde_json::json!({
             "issuer-request-uri": self.request_url,
             "token-keys": token_keys,
@@ -367,9 +469,14 @@ impl Issuer {
             .selected_metadata(now)
             .and_then(|index| self.metadata_keys.get(index + 1))
             .map(|key| key.activation_hour);
+        let next_credit = self
+            .selected_credit(now)
+            .and_then(|index| self.credit_keys.get(index + 1))
+            .map(|key| key.activation_hour);
         next_type_two
             .into_iter()
             .chain(next_metadata)
+            .chain(next_credit)
             .min()
             .map_or(60, |hour| {
                 (hour * SECONDS_PER_HOUR).saturating_sub(now).min(60)
@@ -443,6 +550,9 @@ impl Issuer {
                 }
             }
         }
+        if only_media(parts, CREDIT_REQUEST_MEDIA) {
+            return self.issue_credit_at(parts, bytes, now, None).await;
+        }
         if only_media(parts, REQUEST_MEDIA) {
             if self.metadata_store.is_some()
                 && bytes.starts_with(&METADATA_TOKEN_TYPE.to_be_bytes())
@@ -490,6 +600,8 @@ impl Issuer {
             self.issue_one_at(parts, bytes, now, Some(spend)).await
         } else if self.batch_size > 1 && only_media(parts, batch::REQUEST_MEDIA_TYPE) {
             self.issue_batch_at(parts, bytes, now, Some(spend)).await
+        } else if only_media(parts, CREDIT_REQUEST_MEDIA) {
+            self.issue_credit_at(parts, bytes, now, Some(spend)).await
         } else {
             StatusCode::UNSUPPORTED_MEDIA_TYPE.into_response()
         }
@@ -629,6 +741,113 @@ impl Issuer {
                 )
                     .into_response()
             }
+            Err(status) => status.into_response(),
+        }
+    }
+
+    /// The challenge for the current credit epoch and credit key. It is a 401 with no price,
+    /// because the spend endpoint prices each request. Credits that are off get 404.
+    async fn credit_challenge_at(&self, now: u64) -> Response {
+        let Some(credit) = self.credit.as_ref() else {
+            return StatusCode::NOT_FOUND.into_response();
+        };
+        let Some(index) = self.selected_credit(now) else {
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        };
+        let epoch = now / credit.epoch_seconds;
+        let admission = self.admission.clone();
+        let context =
+            match tokio::task::spawn_blocking(move || admission.credit_context(epoch)).await {
+                Ok(Ok(context)) => context,
+                _ => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+            };
+        let Ok(challenge) =
+            CreditTokenChallenge::new(&self.issuer_name, &[], &credit.origin_name, &context)
+        else {
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        };
+        let header = build_credit_issuance_challenge_header(
+            &challenge,
+            self.credit_keys[index].public.to_bytes(),
+        );
+        match HeaderValue::from_str(&header) {
+            Ok(value) => (
+                StatusCode::UNAUTHORIZED,
+                [
+                    (header::WWW_AUTHENTICATE, value),
+                    (header::CACHE_CONTROL, HeaderValue::from_static("no-store")),
+                ],
+            )
+                .into_response(),
+            Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        }
+    }
+
+    /// Issues one anonymous credential, bought by an admission code or a standing token. The
+    /// request is checked before admission is spent. A malformed request, or one for another key,
+    /// gets 422 and leaves the code or token unspent.
+    async fn issue_credit_at(
+        &self,
+        parts: &Parts,
+        bytes: &[u8],
+        now: u64,
+        standing: Option<StandingSpend>,
+    ) -> Response {
+        let Some(credit) = self.credit.as_ref() else {
+            return StatusCode::UNSUPPORTED_MEDIA_TYPE.into_response();
+        };
+        let request = match CreditTokenRequest::from_bytes(bytes) {
+            Ok(request) => request,
+            Err(_) => return StatusCode::UNPROCESSABLE_ENTITY.into_response(),
+        };
+        let Some(index) = self.selected_credit(now) else {
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        };
+        let key_id = self.credit_keys[index].public.key_id();
+        if request.truncated_issuer_key_id != truncated_credit_key_id(&key_id) {
+            return StatusCode::UNPROCESSABLE_ENTITY.into_response();
+        }
+        let checked = (credit.params.clone(), request.encoded_request.clone());
+        match tokio::task::spawn_blocking(move || validate_request(&checked.0, &checked.1)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(_)) => return StatusCode::UNPROCESSABLE_ENTITY.into_response(),
+            Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+        }
+        let epoch = now / credit.epoch_seconds;
+        let admission = self.admission.clone();
+        let context =
+            match tokio::task::spawn_blocking(move || admission.credit_context(epoch)).await {
+                Ok(Ok(context)) => context,
+                _ => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+            };
+        let Ok(ctx) = request_context(&self.issuer_name, &credit.origin_name, &context, &key_id)
+        else {
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        };
+        let keys = self.credit_keys.clone();
+        let params = credit.params.clone();
+        let amount = credit.amount;
+        let encoded = request.encoded_request;
+        let sign = move || {
+            keys[index]
+                .secret
+                .issue(&params, &encoded, amount, &ctx)
+                .map(|encoded_response| CreditTokenResponse { encoded_response })
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+        };
+        let signed = match standing {
+            None => self.consume_and_sign(parts, now, None, sign).await,
+            Some(spend) => self.spend_and_sign(spend, now, sign).await,
+        };
+        match signed {
+            Ok(response) => (
+                [
+                    (header::CONTENT_TYPE, CREDIT_RESPONSE_MEDIA),
+                    (header::CACHE_CONTROL, "no-store"),
+                ],
+                Body::from(response.to_bytes()),
+            )
+                .into_response(),
             Err(status) => status.into_response(),
         }
     }
@@ -774,7 +993,15 @@ pub fn router(issuer: Arc<Issuer>) -> Router {
         .route("/private-token/issue", post(issue))
         .route("/freebird/key-history", get(key_history))
         .route("/freebird/standing/:name", get(standing_challenge))
+        .route("/freebird/credit/challenge", get(credit_challenge))
         .with_state(issuer)
+}
+
+async fn credit_challenge(State(issuer): State<Arc<Issuer>>) -> Response {
+    let Some(now) = unix_now() else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    issuer.credit_challenge_at(now).await
 }
 
 async fn standing_challenge(
@@ -883,6 +1110,105 @@ async fn issue(State(issuer): State<Arc<Issuer>>, request: Request) -> Response 
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
     issuer.issue_at(&parts, &bytes, now).await
+}
+
+/// Client-side helpers for the anonymous-credit tests. They build the request the way a client
+/// does, from the challenge the Issuer returns.
+#[cfg(test)]
+pub(crate) mod credit_support {
+    use super::*;
+    use freebird_crypto::credit::{Credential, CreditPublicKey, CreditRequest};
+
+    pub(crate) struct Client {
+        pub(crate) state: CreditRequest,
+        pub(crate) request: Vec<u8>,
+        pub(crate) body: Vec<u8>,
+        pub(crate) public: CreditPublicKey,
+        pub(crate) params: CreditParams,
+    }
+
+    /// Reads one quoted parameter from a PrivateToken challenge header.
+    fn quoted<'a>(header: &'a str, name: &str) -> &'a str {
+        let prefix = format!("{name}=\"");
+        let start = header.find(&prefix).unwrap() + prefix.len();
+        let end = header[start..].find('"').unwrap() + start;
+        &header[start..end]
+    }
+
+    /// Fetches the challenge at `now` and returns it with the Issuer's canonical public key.
+    pub(crate) async fn challenge(issuer: &Issuer, now: u64) -> (CreditTokenChallenge, Vec<u8>) {
+        let response = issuer.credit_challenge_at(now).await;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+        let value = response.headers()[header::WWW_AUTHENTICATE]
+            .to_str()
+            .unwrap()
+            .to_owned();
+        assert!(!value.contains("cost="), "the challenge names no price");
+        let challenge = CreditTokenChallenge::parse(
+            &Base64Url::decode_vec(quoted(&value, "challenge")).unwrap(),
+        )
+        .unwrap();
+        let key = Base64Url::decode_vec(quoted(&value, "token-key")).unwrap();
+        (challenge, key)
+    }
+
+    /// Builds a request for `challenge`: the request context comes from the challenge fields and
+    /// the key ID, as the protocol requires.
+    pub(crate) fn client(challenge: &CreditTokenChallenge, key: &[u8]) -> Client {
+        let public = CreditPublicKey::from_bytes(key).unwrap();
+        let key_id = public.key_id();
+        let params = CreditParams::new(challenge.issuer_name()).unwrap();
+        let ctx = request_context(
+            challenge.issuer_name(),
+            challenge.origin_info(),
+            challenge.credential_context(),
+            &key_id,
+        )
+        .unwrap();
+        let (state, request) = CreditRequest::new(&params, &ctx).unwrap();
+        let body = CreditTokenRequest {
+            truncated_issuer_key_id: truncated_credit_key_id(&key_id),
+            encoded_request: request.clone(),
+        }
+        .to_bytes();
+        Client {
+            state,
+            request,
+            body,
+            public,
+            params,
+        }
+    }
+
+    /// The request headers for a credit issuance, with an optional admission code or standing token.
+    pub(crate) fn parts(authorization: Option<&str>, code: Option<&str>) -> Parts {
+        let mut builder = Request::builder()
+            .method("POST")
+            .uri("/private-token/issue")
+            .header(header::CONTENT_TYPE, CREDIT_REQUEST_MEDIA);
+        if let Some(value) = authorization {
+            builder = builder.header(header::AUTHORIZATION, value);
+        }
+        if let Some(value) = code {
+            builder = builder.header("freebird-admission", value);
+        }
+        builder.body(()).unwrap().into_parts().0
+    }
+
+    /// Finalizes the issued credential, checking the media type of the response.
+    pub(crate) async fn credential(response: Response, client: Client) -> Credential {
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers()[header::CONTENT_TYPE],
+            CREDIT_RESPONSE_MEDIA
+        );
+        let bytes = to_bytes(response.into_body(), 4096).await.unwrap();
+        client
+            .state
+            .finalize(&client.params, &client.public, &client.request, &bytes)
+            .unwrap()
+    }
 }
 
 #[cfg(test)]
@@ -1414,6 +1740,9 @@ mod tests {
             batch_size: 1,
             max_token_lifetime: 0,
             standing: None,
+            _credit_store: None,
+            credit_keys: Arc::new(Vec::new()),
+            credit: None,
         };
         assert!(empty.directory_at(0).is_err());
         let code = adm.provision(0).unwrap();
@@ -1843,5 +2172,192 @@ mod tests {
                 .status(),
             StatusCode::FORBIDDEN
         );
+    }
+}
+
+#[cfg(test)]
+mod credit_tests {
+    use super::credit_support::{challenge, client, credential, parts};
+    use super::*;
+    use crate::key_store::CreditKeyStore;
+    use freebird_crypto::credit::CreditPublicKey;
+
+    const T0: u64 = 1_000;
+    const H: u64 = 10;
+    const S: u64 = H * SECONDS_PER_HOUR;
+    const DAY: u64 = SECONDS_PER_DAY;
+    const ISSUER_URL: &str = "https://issuer.test/private-token/issue";
+
+    fn admission(dir: &Path) -> Arc<AdmissionStore> {
+        let db = dir.join("admission.sqlite");
+        let generation = dir.join("generation");
+        AdmissionStore::initialize(&db, &generation).unwrap();
+        Arc::new(AdmissionStore::open(&db, &generation).unwrap())
+    }
+
+    /// An Issuer with one type-2 key and a credit series that starts at `T0`. With `scheduled`, a
+    /// second credit key is staged and scheduled for `S`. With `credits` off, the Issuer has no
+    /// credit series.
+    fn fixture(scheduled: bool, credits: bool) -> (tempfile::TempDir, Arc<AdmissionStore>, Issuer) {
+        let dir = tempfile::tempdir().unwrap();
+        let adm = admission(dir.path());
+        let key = dir.path().join("pp-signing.sqlite");
+        Issuer::initialize_key(&key).unwrap();
+        let credit = dir.path().join("issuer-credit-keys.sqlite");
+        CreditKeyStore::initialize_at(&credit, T0).unwrap();
+        if scheduled {
+            let store = CreditKeyStore::open(&credit).unwrap();
+            store.stage(T0).unwrap();
+            store.schedule_activation(S, T0).unwrap();
+        }
+        let issuer = Issuer::open(&key, adm.clone(), "issuer.test", ISSUER_URL, T0).unwrap();
+        let issuer = if credits {
+            issuer
+                .with_credit(&credit, T0, 100, 30, "origin.test")
+                .unwrap()
+        } else {
+            issuer
+        };
+        (dir, adm, issuer)
+    }
+
+    #[tokio::test]
+    async fn the_challenge_names_the_epoch_the_origin_and_the_key() {
+        let (_dir, adm, issuer) = fixture(false, true);
+        let (first, key) = challenge(&issuer, T0).await;
+        assert_eq!(first.issuer_name(), "issuer.test");
+        assert_eq!(first.origin_info(), "origin.test");
+        assert!(first.redemption_context().is_empty());
+        assert_eq!(first.credential_context(), adm.credit_context(0).unwrap());
+        assert!(CreditPublicKey::from_bytes(&key).is_ok());
+        // Within an epoch the challenge is unchanged, and the next epoch gets a new context.
+        assert_eq!(challenge(&issuer, T0 + DAY - 1).await.0, first);
+        let (next, _) = challenge(&issuer, 30 * DAY).await;
+        assert_eq!(next.credential_context(), adm.credit_context(1).unwrap());
+        assert_ne!(next.credential_context(), first.credential_context());
+        // Recovery rotates the generation, which changes every credit context.
+        adm.rotate_generation_for_restore().unwrap();
+        let (after, _) = challenge(&issuer, T0).await;
+        assert_ne!(after.credential_context(), first.credential_context());
+    }
+
+    #[tokio::test]
+    async fn a_code_buys_one_credential_worth_the_configured_amount() {
+        let _guard = crate::SPAWN_LOCK.read().await;
+        let (_dir, adm, issuer) = fixture(false, true);
+        let (ch, key) = challenge(&issuer, T0).await;
+        let code = adm.provision(T0 as i64).unwrap();
+        let c = client(&ch, &key);
+        let body = c.body.clone();
+        let response = issuer.issue_at(&parts(None, Some(&code)), &body, T0).await;
+        let cred = credential(response, c).await;
+        assert_eq!(cred.balance().unwrap(), 100);
+        // The code is spent by that credential, so a second one needs a second code.
+        let again = client(&ch, &key);
+        let body = again.body.clone();
+        assert_eq!(
+            issuer
+                .issue_at(&parts(None, Some(&code)), &body, T0)
+                .await
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+    }
+
+    #[tokio::test]
+    async fn malformed_or_mismatched_requests_are_refused_and_keep_the_code() {
+        let _guard = crate::SPAWN_LOCK.read().await;
+        let (_dir, adm, issuer) = fixture(false, true);
+        let (ch, key) = challenge(&issuer, T0).await;
+        let code = adm.provision(T0 as i64).unwrap();
+        let good = client(&ch, &key).body;
+        let mut wrong_key = good.clone();
+        wrong_key[2] ^= 1;
+        let mut tampered = good.clone();
+        let last = tampered.len() - 1;
+        tampered[last] ^= 1;
+        let bodies = [
+            wrong_key,
+            vec![0xE5, 0xAD, good[2], 1, 2, 3],
+            tampered,
+            vec![0x00, 0x02, good[2], 1],
+        ];
+        for body in bodies {
+            assert_eq!(
+                issuer
+                    .issue_at(&parts(None, Some(&code)), &body, T0)
+                    .await
+                    .status(),
+                StatusCode::UNPROCESSABLE_ENTITY
+            );
+        }
+        // Every refusal left the code unspent, so a valid request still succeeds.
+        let c = client(&ch, &key);
+        let body = c.body.clone();
+        let response = issuer.issue_at(&parts(None, Some(&code)), &body, T0).await;
+        assert_eq!(credential(response, c).await.balance().unwrap(), 100);
+    }
+
+    #[tokio::test]
+    async fn scoped_codes_cannot_buy_credits_and_stay_unspent() {
+        let _guard = crate::SPAWN_LOCK.read().await;
+        let (_dir, adm, issuer) = fixture(false, true);
+        let (ch, key) = challenge(&issuer, T0).await;
+        let scoped = adm.provision_scoped(T0 as i64, b"ballot:1").unwrap();
+        let c = client(&ch, &key);
+        let body = c.body.clone();
+        assert_eq!(
+            issuer
+                .issue_at(&parts(None, Some(&scoped)), &body, T0)
+                .await
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        assert!(adm.consume_scoped(&scoped, b"ballot:1", T0 as i64).unwrap());
+    }
+
+    #[tokio::test]
+    async fn credits_off_refuse_the_challenge_and_the_media_type() {
+        let _guard = crate::SPAWN_LOCK.read().await;
+        let (_dir, adm, issuer) = fixture(false, false);
+        assert_eq!(
+            issuer.credit_challenge_at(T0).await.status(),
+            StatusCode::NOT_FOUND
+        );
+        let code = adm.provision(T0 as i64).unwrap();
+        let body = [0xE5, 0xAD, 0, 1];
+        assert_eq!(
+            issuer
+                .issue_at(&parts(None, Some(&code)), &body, T0)
+                .await
+                .status(),
+            StatusCode::UNSUPPORTED_MEDIA_TYPE
+        );
+        assert!(adm.consume(&code, T0 as i64).unwrap());
+    }
+
+    #[tokio::test]
+    async fn the_directory_lists_credit_keys_after_the_type_two_keys_and_history_omits_them() {
+        let (_dir, _adm, issuer) = fixture(true, true);
+        let document: serde_json::Value =
+            serde_json::from_str(&issuer.directory_at(T0).unwrap()).unwrap();
+        let entries = document["token-keys"].as_array().unwrap();
+        let credit: Vec<_> = entries
+            .iter()
+            .filter(|entry| entry["token-type"] == 58797)
+            .collect();
+        // The scheduled credit key comes first with its start time, then the selected key.
+        assert_eq!(credit.len(), 2);
+        assert_eq!(credit[0]["not-before"], S);
+        assert!(credit[1].get("not-before").is_none());
+        let key = Base64Url::decode_vec(credit[1]["token-key"].as_str().unwrap()).unwrap();
+        assert!(CreditPublicKey::from_bytes(&key).is_ok());
+        // The type-2 series is unchanged and still comes first.
+        assert_eq!(entries[0]["token-type"], 2);
+        assert_eq!(entries.iter().filter(|e| e["token-type"] == 2).count(), 1);
+        // Credit keys are verified privately, so the published history omits them.
+        assert!(!issuer
+            .key_history_at(T0)
+            .contains(&Base64Url::encode_string(&key)));
     }
 }

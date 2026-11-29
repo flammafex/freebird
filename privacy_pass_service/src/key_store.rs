@@ -5,6 +5,8 @@
 //! There is no check for rollback to an older database snapshot.
 
 use anyhow::{bail, ensure, Context, Result};
+use freebird_common::privacy_pass::credit::CREDIT_TOKEN_TYPE;
+use freebird_crypto::credit::{CreditPublicKey, CreditSecretKey};
 use freebird_crypto::privacy_pass::{PublicKey, SecretKey};
 use freebird_crypto::public_metadata::{MetadataPublicKey, MetadataSecretKey};
 use fs2::FileExt;
@@ -92,6 +94,39 @@ key_kind!(
     MetadataPublicKey,
     0xDA7A
 );
+/// Anonymous credit keys (token type 0xE5AD). The secret is stored as its canonical CBOR in the
+/// `pkcs8` column, and the public key's canonical CBOR is in the `spki` column. Credit keys are
+/// privately verifiable, so the key history and the recovery catalog leave them out.
+pub struct CreditKind;
+
+impl KeyKind for CreditKind {
+    const VERSION: i64 = CREDIT_TOKEN_TYPE as i64;
+    const TOKEN_TYPE: u16 = CREDIT_TOKEN_TYPE;
+    type Secret = CreditSecretKey;
+    type Public = CreditPublicKey;
+    fn generate() -> Result<Self::Secret> {
+        Ok(CreditSecretKey::generate())
+    }
+    fn secret_from_pkcs8(bytes: &[u8]) -> Result<Self::Secret> {
+        Ok(CreditSecretKey::from_bytes(bytes)?)
+    }
+    fn secret_to_pkcs8(secret: &Self::Secret) -> Result<Vec<u8>> {
+        Ok(secret.to_bytes()?)
+    }
+    fn public_of(secret: &Self::Secret) -> Result<Self::Public> {
+        Ok(secret.public_key()?)
+    }
+    fn public_from_spki(bytes: &[u8]) -> Result<Self::Public> {
+        Ok(CreditPublicKey::from_bytes(bytes)?)
+    }
+    fn spki(public: &Self::Public) -> Vec<u8> {
+        public.to_bytes().to_vec()
+    }
+    fn key_id(public: &Self::Public) -> [u8; 32] {
+        public.key_id()
+    }
+}
+
 /// Use the Origin's bound so that the activation time in seconds plus grace fits
 /// in a SQLite `i64`.
 const MAX_HOUR: u64 = (i64::MAX as u64 - ACCEPTANCE_GRACE) / SECONDS_PER_HOUR;
@@ -157,6 +192,8 @@ pub type KeyStore = Store<BlindRsa>;
 pub type MetadataKeyStore = Store<PartiallyBlindRsa>;
 pub type SigningKey = Signing<BlindRsa>;
 pub type MetadataSigningKey = Signing<PartiallyBlindRsa>;
+pub type CreditKeyStore = Store<CreditKind>;
+pub type CreditSigningKey = Signing<CreditKind>;
 
 fn parent(path: &Path) -> &Path {
     path.parent()
@@ -942,6 +979,33 @@ mod tests {
             )
         };
         MetadataSecretKey::from_pkcs8(der).unwrap()
+    }
+
+    #[test]
+    fn credit_store_is_its_own_kind_and_reports_canonical_keys() {
+        let _spawn_guard = crate::SPAWN_LOCK.blocking_read();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("issuer-credit-keys.sqlite");
+        let now = 2 * SECONDS_PER_HOUR + 17;
+        CreditKeyStore::initialize_at(&path, now).unwrap();
+        // Neither the type-2 store nor the metadata store opens a credit store.
+        assert!(KeyStore::open(&path).is_err());
+        assert!(MetadataKeyStore::open(&path).is_err());
+        let store = CreditKeyStore::open(&path).unwrap();
+        let manifest = store.manifest(now).unwrap();
+        assert_eq!(manifest.keys.len(), 1);
+        assert_eq!(manifest.keys[0].activation_hour, Some(2));
+        assert_eq!(manifest.keys[0].state, KeyState::Active);
+        let key_id = manifest.keys[0].key_id;
+        let spki = store.spki(key_id).unwrap();
+        let digest: [u8; 32] = Sha256::digest(&spki).into();
+        assert_eq!(digest, key_id);
+        assert_eq!(CreditPublicKey::from_bytes(&spki).unwrap().key_id(), key_id);
+        assert_eq!(store.signing_keys(now).unwrap().len(), 1);
+        // A type-2 store is not a credit store.
+        let type2 = dir.path().join("keys.sqlite");
+        KeyStore::initialize(&type2).unwrap();
+        assert!(CreditKeyStore::open(&type2).is_err());
     }
 
     #[test]

@@ -21,6 +21,9 @@ pub const DEFAULT_ORIGIN_USER: &str = "freebird-origin";
 pub const DEFAULT_KEY_NOTICE_HOURS: u64 = 1;
 /// Signing cost is linear in the batch size, so a batch is capped to keep one request short.
 pub const MAX_BATCH_SIZE: u64 = 64;
+/// The largest credit amount: the credit parameter set uses `CREDIT_BITS` bits per amount.
+pub const MAX_CREDIT_AMOUNT: u64 = (1 << freebird_crypto::credit::CREDIT_BITS) - 1;
+pub const DEFAULT_CREDIT_EPOCH_DAYS: u64 = 30;
 /// The well-known path of the Issuer directory (RFC 9578 Section 4).
 pub const DIRECTORY_PATH: &str = "/.well-known/private-token-issuer-directory";
 
@@ -35,9 +38,11 @@ pub enum Roles {
 }
 
 /// Settings that configure the local Issuer. An Origin-only file refuses them.
-const ISSUER_ONLY: [&str; 10] = [
+const ISSUER_ONLY: [&str; 12] = [
     "reverse_max_tokens",
     "standing_tokens",
+    "credit_amount",
+    "credit_epoch_days",
     "browser_origin",
     "pow",
     "app_admission",
@@ -66,6 +71,10 @@ pub struct Settings {
     pub reverse_max_tokens: u64,
     /// Standing tokens let an app vouch for a client; they need reverse issuance (experimental).
     pub standing_tokens: bool,
+    /// Credits in each new anonymous credential, or 0 for none (experimental).
+    pub credit_amount: u64,
+    /// The length of a credit epoch in days. A credential covers one epoch.
+    pub credit_epoch_days: u64,
     pub issuer_state: String,
     pub origin_state: String,
     pub issuer_listen: String,
@@ -100,6 +109,8 @@ impl Settings {
             max_token_lifetime_hours: 0,
             reverse_max_tokens: 0,
             standing_tokens: false,
+            credit_amount: 0,
+            credit_epoch_days: DEFAULT_CREDIT_EPOCH_DAYS,
             issuer_state: DEFAULT_ISSUER_STATE.to_owned(),
             origin_state: DEFAULT_ORIGIN_STATE.to_owned(),
             issuer_listen: DEFAULT_ISSUER_LISTEN.to_owned(),
@@ -161,6 +172,12 @@ max_token_lifetime_hours = {max_token_lifetime_hours}
 reverse_max_tokens = {reverse_max_tokens}
 # Standing tokens let an app vouch for a well-behaved client: `true` requires public_metadata and reverse_max_tokens.
 standing_tokens = {standing_tokens}
+# Anonymous credits (token type 0xE5AD, experimental): credits in each new credential, or 0 for none.
+# Every credential holds this amount, and an admission code or a standing token buys one.
+# `setup` creates the credit key when this is above 0.
+credit_amount = {credit_amount}
+# Days in one credit epoch, from 1 to 365. A credential covers one epoch, so a new epoch needs a new one.
+credit_epoch_days = {credit_epoch_days}
 
 # Local state and loopback listeners. Each state directory belongs to one role.
 # Relative paths are resolved against the directory that contains this file.
@@ -197,6 +214,8 @@ backup_dir = "{backup_dir}"
             max_token_lifetime_hours = self.max_token_lifetime_hours,
             reverse_max_tokens = self.reverse_max_tokens,
             standing_tokens = self.standing_tokens,
+            credit_amount = self.credit_amount,
+            credit_epoch_days = self.credit_epoch_days,
             issuer_state = self.issuer_state,
             origin_state = self.origin_state,
             issuer_listen = self.issuer_listen,
@@ -278,6 +297,8 @@ pub struct Config {
     pub max_token_lifetime_hours: u64,
     pub reverse_max_tokens: usize,
     pub standing_tokens: bool,
+    pub credit_amount: u64,
+    pub credit_epoch_days: u64,
     pub issuer_state: PathBuf,
     pub origin_state: PathBuf,
     pub issuer_listen: SocketAddr,
@@ -347,6 +368,8 @@ impl Config {
                 }
                 ("reverse_max_tokens", Value::Number(v)) => settings.reverse_max_tokens = v,
                 ("standing_tokens", Value::Flag(v)) => settings.standing_tokens = v,
+                ("credit_amount", Value::Number(v)) => settings.credit_amount = v,
+                ("credit_epoch_days", Value::Number(v)) => settings.credit_epoch_days = v,
                 ("issuer_state", Value::Text(v)) => settings.issuer_state = v,
                 ("origin_state", Value::Text(v)) => settings.origin_state = v,
                 ("issuer_listen", Value::Text(v)) => settings.issuer_listen = v,
@@ -382,7 +405,9 @@ impl Config {
                     | "public_metadata"
                     | "max_token_lifetime_hours"
                     | "reverse_max_tokens"
-                    | "standing_tokens",
+                    | "standing_tokens"
+                    | "credit_amount"
+                    | "credit_epoch_days",
                     _,
                 ) => return Err(wrong()),
                 _ => bail!("line {number}: unknown key `{key}`"),
@@ -417,6 +442,14 @@ impl Config {
         );
         ensure!(settings.max_token_lifetime_hours == 0 || (2..=2160).contains(&settings.max_token_lifetime_hours),
             "`max_token_lifetime_hours` must be 0 (off) or between 2 and 2160; 1 hour cannot guarantee an aligned expiry at least an hour away");
+        ensure!(
+            settings.credit_amount <= MAX_CREDIT_AMOUNT,
+            "`credit_amount` must be between 0 (off) and {MAX_CREDIT_AMOUNT}"
+        );
+        ensure!(
+            (1..=365).contains(&settings.credit_epoch_days),
+            "`credit_epoch_days` must be between 1 and 365"
+        );
         ensure!(
             settings.max_token_lifetime_hours == 0 || settings.public_metadata,
             "`max_token_lifetime_hours` requires `public_metadata = true`"
@@ -519,6 +552,8 @@ impl Config {
             max_token_lifetime_hours: settings.max_token_lifetime_hours,
             reverse_max_tokens: usize::try_from(settings.reverse_max_tokens)?,
             standing_tokens: settings.standing_tokens,
+            credit_amount: settings.credit_amount,
+            credit_epoch_days: settings.credit_epoch_days,
             issuer_state,
             origin_state,
             issuer_listen,
@@ -725,6 +760,7 @@ const APP_ZONE: &str = "limit_req_zone $binary_remote_addr zone=freebird_app:10m
 const POW_LOCATION: &str = "    location ^~ /freebird/pow/ {\n";
 const APP_LOCATION: &str = "    # Application servers request admission with an empty `POST`. The endpoint does not allow CORS.\n    location = /freebird/app/admission {\n";
 const REVERSE_LOCATION: &str = "    location = /freebird/app/reverse {\n";
+const CREDIT_LOCATION: &str = "    # A browser fetches the anonymous-credit challenge for the current epoch and credit key.\n    location = /freebird/credit/challenge {\n";
 const STANDING_LOCATION: &str = "    # A browser or app fetches the standing-token challenge for one application.\n    location ^~ /freebird/standing/ {\n";
 const BLOCK_END: &str = "\n    }\n";
 
@@ -748,7 +784,7 @@ pub fn render_nginx(config: &Config, source: &str) -> Result<String> {
     let issuer = PublicName::parse(&config.issuer_name)?;
     let origin = PublicName::parse(&config.origin_name)?;
     let mut text = TEMPLATE.to_owned();
-    let mut issuer_upstreams = 7;
+    let mut issuer_upstreams = 8;
     let origin_only = config.roles == Roles::Origin;
     if origin_only {
         // An Origin-only host serves no Issuer, so it drops both Issuer server blocks and the
@@ -786,6 +822,10 @@ pub fn render_nginx(config: &Config, source: &str) -> Result<String> {
     }
     if !origin_only && !config.standing_tokens {
         text = remove_block(&text, STANDING_LOCATION, BLOCK_END)?;
+        issuer_upstreams -= 1;
+    }
+    if !origin_only && config.credit_amount == 0 {
+        text = remove_block(&text, CREDIT_LOCATION, BLOCK_END)?;
         issuer_upstreams -= 1;
     }
     // A generic batch of `batch_size` requests needs a larger issuance body than one request.
@@ -1124,6 +1164,7 @@ mod tests {
         settings.reverse_max_tokens = 1;
         settings.public_metadata = true;
         settings.standing_tokens = true;
+        settings.credit_amount = 1;
         let config = Config::from_settings(&settings, Path::new("/")).unwrap();
         let rendered = render_nginx(&config, "/etc/freebird/freebird.conf").unwrap();
         assert_eq!(
@@ -1217,7 +1258,7 @@ mod tests {
         for key in ISSUER_ONLY {
             let value = match key {
                 "pow" | "app_admission" | "standing_tokens" => "false",
-                "batch_size" | "reverse_max_tokens" => "1",
+                "batch_size" | "reverse_max_tokens" | "credit_amount" | "credit_epoch_days" => "1",
                 "issuer_listen" => "\"127.0.0.1:9000\"",
                 "browser_origin" => "\"\"",
                 _ => "\"freebird-x\"",
@@ -1339,5 +1380,81 @@ mod standing_config_tests {
         assert!(text.contains("location ^~ /freebird/standing/ {"));
         assert!(text.contains("# A browser or app fetches the standing-token challenge"));
         assert_eq!(text.matches("127.0.0.1:8081").count(), 6);
+    }
+}
+
+#[cfg(test)]
+mod credit_config_tests {
+    use super::*;
+
+    #[test]
+    fn credit_settings_are_validated_and_issuer_only() {
+        let mut settings = Settings::new("issuer.test", "origin.test");
+        assert_eq!(settings.credit_amount, 0);
+        assert_eq!(settings.credit_epoch_days, 30);
+        settings.credit_amount = MAX_CREDIT_AMOUNT;
+        assert_eq!(
+            Config::from_settings(&settings, Path::new("."))
+                .unwrap()
+                .credit_amount,
+            16_777_215
+        );
+        settings.credit_amount = MAX_CREDIT_AMOUNT + 1;
+        let error = Config::from_settings(&settings, Path::new("."))
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(error.contains("`credit_amount`"), "{error}");
+        settings.credit_amount = 100;
+        for days in [0, 366] {
+            settings.credit_epoch_days = days;
+            let error = Config::from_settings(&settings, Path::new("."))
+                .err()
+                .unwrap()
+                .to_string();
+            assert!(error.contains("`credit_epoch_days`"), "{error}");
+        }
+        settings.credit_epoch_days = 365;
+        assert!(Config::from_settings(&settings, Path::new(".")).is_ok());
+        // An Origin-only file refuses both keys, as it refuses the other Issuer settings.
+        for line in ["credit_amount = 5", "credit_epoch_days = 7"] {
+            let origin = format!(
+                "roles = \"origin\"\nissuer_name = \"issuer.test\"\norigin_name = \"origin.test\"\n{line}\n"
+            );
+            let error = Config::parse(&origin, Path::new("."))
+                .err()
+                .unwrap()
+                .to_string();
+            assert!(error.contains("`credit_"), "{error}");
+        }
+    }
+
+    #[test]
+    fn credit_location_is_rendered_only_when_enabled() {
+        let mut settings = Settings::new("issuer.test", "origin.test");
+        settings.public_metadata = true;
+        settings.app_admission = true;
+        settings.reverse_max_tokens = 1;
+        settings.standing_tokens = true;
+        let off = Config::from_settings(&settings, Path::new(".")).unwrap();
+        let text = render_nginx(&off, "freebird.conf").unwrap();
+        assert!(!text.contains("/freebird/credit/challenge"));
+        assert!(!text.contains("anonymous-credit challenge"));
+        assert!(text.contains("/freebird/standing/"));
+        assert_eq!(text.matches("127.0.0.1:8081").count(), 6);
+
+        settings.credit_amount = 100;
+        let on = Config::from_settings(&settings, Path::new(".")).unwrap();
+        let text = render_nginx(&on, "freebird.conf").unwrap();
+        assert!(text.contains("location = /freebird/credit/challenge {"));
+        assert!(text.contains("# A browser fetches the anonymous-credit challenge"));
+        // The challenge proxies to the Issuer like the other Issuer locations.
+        assert_eq!(text.matches("127.0.0.1:8081").count(), 7);
+        // Credits are issuer-only, so an Origin-only rendering never has the location.
+        let origin =
+            "roles = \"origin\"\nissuer_name = \"issuer.test\"\norigin_name = \"origin.test\"\n";
+        let origin = Config::parse(origin, Path::new(".")).unwrap();
+        let text = render_nginx(&origin, "freebird.conf").unwrap();
+        assert!(!text.contains("/freebird/credit/challenge"));
     }
 }

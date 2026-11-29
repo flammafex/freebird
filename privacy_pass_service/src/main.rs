@@ -9,7 +9,7 @@ use freebird_privacy_pass_service::{
     control::{self, ControlListener},
     follow::{self, Follower},
     issuer::{self, Issuer},
-    key_store::{KeyState, KeyStore, MetadataKeyStore},
+    key_store::{CreditKeyStore, KeyState, KeyStore, MetadataKeyStore},
     origin::{self, Origin, OriginKeyState},
     pow::{self, Pow},
     reverse::{self, Reverse, ReverseDb},
@@ -346,6 +346,17 @@ fn issuer_key_status(dir: &Path) -> Result<()> {
             .map_err(|error| surface(&error, "cannot read public metadata key status"))?;
         issuer_rows(&manifest.keys, issuer_metadata_state, &mut rows)?;
     }
+    // Anonymous credit keys come last, with their own `credit-` state names.
+    let credit = dir.join("issuer-credit-keys.sqlite");
+    if credit
+        .try_exists()
+        .map_err(|_| "cannot inspect credit state")?
+    {
+        let manifest = CreditKeyStore::open(&credit)
+            .and_then(|store| store.manifest(now))
+            .map_err(|error| surface(&error, "cannot read credit key status"))?;
+        issuer_rows(&manifest.keys, issuer_credit_state, &mut rows)?;
+    }
     print_status(manifest.now, manifest.high_water, &rows)
 }
 
@@ -376,6 +387,16 @@ fn issuer_metadata_state(state: KeyState) -> &'static str {
         KeyState::Active => "metadata-active",
         KeyState::RetiredForIssuance => "metadata-retired-for-issuance",
         KeyState::Retired => "metadata-retired",
+    }
+}
+
+fn issuer_credit_state(state: KeyState) -> &'static str {
+    match state {
+        KeyState::Staged => "credit-staged",
+        KeyState::Scheduled => "credit-scheduled",
+        KeyState::Active => "credit-active",
+        KeyState::RetiredForIssuance => "credit-retired-for-issuance",
+        KeyState::Retired => "credit-retired",
     }
 }
 
@@ -449,6 +470,10 @@ struct IssuerRun<'a> {
     max_token_lifetime_hours: u64,
     reverse_max_tokens: usize,
     standing_tokens: bool,
+    /// Credits in each credential, or 0 when anonymous credits are off.
+    credit_amount: u64,
+    credit_epoch_days: u64,
+    origin_name: &'a str,
 }
 
 const POW_STATE: &str =
@@ -468,6 +493,14 @@ async fn serve_issuer(run: IssuerRun<'_>) -> Result<()> {
         && !reverse::enabled(dir).map_err(|_| "cannot inspect reverse state")?
     {
         return Err("config enables reverse issuance but its state is missing; run setup with reverse_max_tokens set");
+    }
+    if run.credit_amount > 0
+        && !dir
+            .join("issuer-credit-keys.sqlite")
+            .try_exists()
+            .map_err(|_| "cannot inspect credit state")?
+    {
+        return Err("config enables credit_amount but its state is missing; run setup with credit_amount set");
     }
     let store = Arc::new(admission(dir)?);
     let issuer = Issuer::open(
@@ -494,6 +527,21 @@ async fn serve_issuer(run: IssuerRun<'_>) -> Result<()> {
     let issuer = if metadata_on {
         issuer.with_metadata_keys(&metadata_path, now)
             .map_err(|_| "cannot open public metadata issuer keys (invalid state, already owned, or no active key)")?
+    } else {
+        issuer
+    };
+    let issuer = if run.credit_amount > 0 {
+        issuer
+            .with_credit(
+                dir.join("issuer-credit-keys.sqlite"),
+                now,
+                run.credit_amount,
+                run.credit_epoch_days,
+                run.origin_name,
+            )
+            .map_err(|_| {
+                "cannot open credit issuer keys (invalid state, already owned, or no active key)"
+            })?
     } else {
         issuer
     };
@@ -1291,6 +1339,10 @@ fn setup_both(path: &Path, config: &Config, created: bool) -> Result<()> {
         .map_err(|_| "issuer initialization failed; partial state retained")?;
     Issuer::initialize_key(issuer.join("issuer-keys.sqlite"))
         .map_err(|_| "signing key initialization failed; partial state retained")?;
+    if config.credit_amount > 0 {
+        CreditKeyStore::initialize_at(issuer.join("issuer-credit-keys.sqlite"), unix_now()?)
+            .map_err(|_| "credit key initialization failed; partial state retained")?;
+    }
     if config.public_metadata {
         eprintln!("Generating public metadata key; this can take a minute.");
         MetadataKeyStore::initialize_at(issuer.join("issuer-metadata-keys.sqlite"), unix_now()?)
@@ -1643,6 +1695,9 @@ async fn run(args: &[String]) -> Result<()> {
                 max_token_lifetime_hours: config.max_token_lifetime_hours,
                 reverse_max_tokens: config.reverse_max_tokens,
                 standing_tokens: config.standing_tokens,
+                credit_amount: config.credit_amount,
+                credit_epoch_days: config.credit_epoch_days,
+                origin_name: &config.origin_name,
             })
             .await
         }
@@ -1701,6 +1756,10 @@ async fn run(args: &[String]) -> Result<()> {
                 max_token_lifetime_hours: 0,
                 reverse_max_tokens: 0,
                 standing_tokens: false,
+                // The flag form has no configuration file, so anonymous credits stay off.
+                credit_amount: 0,
+                credit_epoch_days: config::DEFAULT_CREDIT_EPOCH_DAYS,
+                origin_name: "",
             })
             .await
         }
@@ -1774,6 +1833,50 @@ mod tests {
         for value in ["", &text[..63], long.as_str(), bad_digit.as_str()] {
             assert!(parse_key_id(value).is_err());
         }
+    }
+
+    #[tokio::test]
+    async fn serving_refuses_credits_without_their_state() {
+        use super::*;
+        let dir = tempfile::tempdir().unwrap();
+        let run = IssuerRun {
+            dir: dir.path(),
+            name: "issuer.test",
+            request_url: "https://issuer.test/private-token/issue",
+            bind: "127.0.0.1:0".parse().unwrap(),
+            browser: None,
+            pow: Some(false),
+            app: Some(false),
+            public_metadata: Some(false),
+            batch_size: 1,
+            max_token_lifetime_hours: 0,
+            reverse_max_tokens: 0,
+            standing_tokens: false,
+            credit_amount: 5,
+            credit_epoch_days: 30,
+            origin_name: "origin.test",
+        };
+        let error = serve_issuer(run).await.err().unwrap().to_string();
+        assert!(
+            error.contains("run setup with credit_amount set"),
+            "{error}"
+        );
+        assert!(!dir.path().join("admission.sqlite").exists());
+    }
+
+    #[test]
+    fn credit_key_states_use_the_credit_prefix() {
+        use super::*;
+        for state in [
+            KeyState::Staged,
+            KeyState::Scheduled,
+            KeyState::Active,
+            KeyState::RetiredForIssuance,
+            KeyState::Retired,
+        ] {
+            assert!(issuer_credit_state(state).starts_with("credit-"));
+        }
+        assert_eq!(issuer_credit_state(KeyState::Active), "credit-active");
     }
 
     #[test]

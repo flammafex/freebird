@@ -17,6 +17,7 @@ use anonymous_credit_tokens::{
     Refund, Scalar, SpendProof,
 };
 use sha2::{Digest, Sha256, Sha512};
+use std::sync::Arc;
 
 /// Bits in each credit amount. This is the largest value in the measured range whose base64url
 /// spend proof fits in a 6 KiB `Authorization` header. The crate's own test vectors use L = 8.
@@ -113,9 +114,10 @@ fn token_context(token: &CreditToken) -> Result<[u8; 32], Error> {
 }
 
 /// The public parameters for one Issuer. The Issuer name is part of the domain separator, so
-/// keys and credentials for one name do not verify under another.
+/// keys and credentials for one name do not verify under another. The crate's tables are large,
+/// so the parameters sit behind an `Arc`, which keeps futures and structs that hold them small.
 #[derive(Clone)]
-pub struct CreditParams(Params);
+pub struct CreditParams(Arc<Params>);
 
 impl CreditParams {
     /// Builds the parameters `freebird / issuer_name / credits / PARAMS_VERSION`. The name must be
@@ -127,21 +129,25 @@ impl CreditParams {
         {
             return Err(Error::InvalidInput);
         }
-        Ok(Self(Params::new(
+        Ok(Self(Arc::new(Params::new(
             "freebird",
             issuer_name,
             "credits",
             PARAMS_VERSION,
-        )))
+        ))))
     }
 }
 
 /// The Issuer's secret key. It omits `Debug` to keep key material out of debug output.
 pub struct CreditSecretKey(PrivateKey);
 
-/// The Issuer's public key. Clients use it to finalize credentials and refunds.
+/// The Issuer's public key. Clients use it to finalize credentials and refunds. It keeps its
+/// canonical CBOR, so the key ID and the directory encoding never fail.
 #[derive(Clone)]
-pub struct CreditPublicKey(PublicKey);
+pub struct CreditPublicKey {
+    inner: PublicKey,
+    bytes: Vec<u8>,
+}
 
 impl CreditSecretKey {
     /// Generates a fresh key from the operating system's randomness.
@@ -166,8 +172,10 @@ impl CreditSecretKey {
         self.0.to_cbor().map_err(|_| Error::InvalidKey)
     }
 
-    pub fn public_key(&self) -> CreditPublicKey {
-        CreditPublicKey(self.0.public().clone())
+    pub fn public_key(&self) -> Result<CreditPublicKey, Error> {
+        let inner = self.0.public().clone();
+        let bytes = inner.to_cbor().map_err(|_| Error::InvalidKey)?;
+        Ok(CreditPublicKey { inner, bytes })
     }
 
     /// Issues `credits` (1 to 2^CREDIT_BITS - 1) to the client's `request_bytes` under `ctx`.
@@ -239,19 +247,38 @@ impl CreditPublicKey {
         if bytes == IDENTITY_KEY {
             return Err(Error::InvalidKey);
         }
-        decode_canonical(bytes, PublicKey::from_cbor, PublicKey::to_cbor)
-            .map(Self)
-            .map_err(|_| Error::InvalidKey)
+        let inner = decode_canonical(bytes, PublicKey::from_cbor, PublicKey::to_cbor)
+            .map_err(|_| Error::InvalidKey)?;
+        Ok(Self {
+            inner,
+            bytes: bytes.to_vec(),
+        })
     }
 
-    pub fn to_bytes(&self) -> Result<Vec<u8>, Error> {
-        self.0.to_cbor().map_err(|_| Error::InvalidKey)
+    /// The canonical CBOR of the key, as published in the directory.
+    pub fn to_bytes(&self) -> &[u8] {
+        &self.bytes
     }
 
     /// The issuer key ID: SHA-256 of the canonical public key, as in draft-schlesinger-privacypass-act-01 §6.
-    pub fn key_id(&self) -> Result<[u8; 32], Error> {
-        Ok(Sha256::digest(self.to_bytes()?).into())
+    pub fn key_id(&self) -> [u8; 32] {
+        Sha256::digest(&self.bytes).into()
     }
+}
+
+/// Checks that `request_bytes` is a canonical issuance request whose proof verifies. The proof
+/// depends only on the public parameters, so a throwaway key does the check and the Issuer's
+/// secret is never used. Issuers call this before they consume admission.
+pub fn validate_request(params: &CreditParams, request_bytes: &[u8]) -> Result<(), Error> {
+    let request = decode_canonical(
+        request_bytes,
+        IssuanceRequest::from_cbor,
+        IssuanceRequest::to_cbor,
+    )?;
+    PrivateKey::random(OsRng)
+        .issue::<CREDIT_BITS>(&params.0, &request, Scalar::ONE, Scalar::ZERO, OsRng)
+        .map(|_| ())
+        .map_err(map_code)
 }
 
 /// Client state for one issuance. It holds blinding secrets, so it omits `Debug`, and
@@ -302,7 +329,7 @@ impl CreditRequest {
         )?;
         let token = self
             .state
-            .to_credit_token::<CREDIT_BITS>(&params.0, &public.0, &self.request, &response)
+            .to_credit_token::<CREDIT_BITS>(&params.0, &public.inner, &self.request, &response)
             .map_err(map_code)?;
         if token_context(&token)? != self.ctx {
             return Err(Error::WrongContext);
@@ -382,7 +409,7 @@ impl PendingRefund {
         let refund = decode_canonical(refund_bytes, Refund::from_cbor, Refund::to_cbor)?;
         let token = self
             .pre
-            .to_credit_token::<CREDIT_BITS>(&params.0, &spend, &refund, &public.0)
+            .to_credit_token::<CREDIT_BITS>(&params.0, &spend, &refund, &public.inner)
             .map_err(map_code)?;
         Ok(Credential { token })
     }
@@ -429,8 +456,8 @@ mod tests {
     fn setup() -> (CreditParams, CreditSecretKey, CreditPublicKey, [u8; 32]) {
         let params = CreditParams::new(ISSUER).unwrap();
         let sk = CreditSecretKey::generate();
-        let pk = sk.public_key();
-        let ctx = request_context(ISSUER, ORIGIN, &[], &pk.key_id().unwrap()).unwrap();
+        let pk = sk.public_key().unwrap();
+        let ctx = request_context(ISSUER, ORIGIN, &[], &pk.key_id()).unwrap();
         (params, sk, pk, ctx)
     }
 
@@ -492,7 +519,7 @@ mod tests {
     #[test]
     fn a_wrong_context_is_refused_at_spend_and_at_finalization() {
         let (params, sk, pk, ctx) = setup();
-        let other = request_context(ISSUER, "other.example", &[], &pk.key_id().unwrap()).unwrap();
+        let other = request_context(ISSUER, "other.example", &[], &pk.key_id()).unwrap();
         let credential = issued(&params, &sk, &pk, &ctx, 100);
         let (spend, _) = credential.prove_spend(&params, 5).unwrap();
         assert_eq!(
@@ -613,6 +640,20 @@ mod tests {
     }
 
     #[test]
+    fn requests_are_checked_before_admission_is_spent() {
+        let (params, _sk, _pk, ctx) = setup();
+        let (_state, request) = CreditRequest::new(&params, &ctx).unwrap();
+        validate_request(&params, &request).unwrap();
+        let mut tampered = request.clone();
+        tampered[request.len() / 2] ^= 1;
+        assert!(validate_request(&params, &tampered).is_err());
+        let mut padded = request.clone();
+        padded.push(0);
+        assert_eq!(validate_request(&params, &padded), Err(Error::Malformed));
+        assert_eq!(validate_request(&params, &[]), Err(Error::Malformed));
+    }
+
+    #[test]
     fn keys_are_canonical_and_the_identity_is_refused() {
         let (_, sk, pk, _) = setup();
         let secret = sk.to_bytes().unwrap();
@@ -627,13 +668,10 @@ mod tests {
         padded.push(0);
         assert!(CreditSecretKey::from_bytes(&padded).is_err());
 
-        let public = pk.to_bytes().unwrap();
+        let public = pk.to_bytes().to_vec();
         assert_eq!(
-            CreditPublicKey::from_bytes(&public)
-                .unwrap()
-                .to_bytes()
-                .unwrap(),
-            public
+            CreditPublicKey::from_bytes(&public).unwrap().to_bytes(),
+            public.as_slice()
         );
         let mut padded = public.clone();
         padded.push(0);
@@ -645,9 +683,8 @@ mod tests {
             CreditPublicKey::from_bytes(&IDENTITY_KEY).err(),
             Some(Error::InvalidKey)
         );
-        assert_eq!(pk.key_id().unwrap(), pk.key_id().unwrap());
         let expected: [u8; 32] = Sha256::digest(&public).into();
-        assert_eq!(pk.key_id().unwrap(), expected);
+        assert_eq!(pk.key_id(), expected);
     }
 
     #[test]
