@@ -313,6 +313,18 @@ def main():
             require(control_id is not None and control_id.group(1).decode() == genesis_id,
                     "control origin did not initialize from the current key")
             print("remote origin wrong CA: passed")
+
+            phase = "follower wrong CA"
+            # A serving Origin whose Issuer certificate stops matching its configured CA keeps
+            # serving and logs why it cannot follow the directory.
+            text = set_value(config_b2.read_text(), "issuer_ca", '"wrong-ca.pem"')
+            config_b2.write_text(set_value(text, "origin_listen", f'"127.0.0.1:{port()}"'))
+            follower, follower_log = start([binary, "serve-origin", "--config", config_b2],
+                                           "origin-b2-wrong-ca")
+            wait_line(follower, follower_log,
+                      r"^key follower: directory check failed: cannot reach the Issuer directory")
+            stop(follower)
+            print("remote origin follower wrong CA: passed")
         except (RuntimeError, OSError, subprocess.SubprocessError) as error:
             detail = str(error) if type(error) is RuntimeError else type(error).__name__
             raise RuntimeError(f"{phase}: {detail}") from None
