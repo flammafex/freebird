@@ -9,7 +9,7 @@ import { loadCreditWasm } from '../test-support/credit-wasm.mjs';
 import { generateIssuer, issuerHelperUnavailable } from '../test-support/credit-issuer.mjs';
 import { CreditMock, ISSUER, ORIGIN, b64, challengeBytes } from '../test-support/credit-mock.mjs';
 import { CreditWallet, collectRefunds, fetchWithCredits, obtainCredential } from '../src/credit.mjs';
-import { checkDirectory, parsePrivateTokenChallenge } from '../src/protocol.mjs';
+import { authorizationHeader, checkDirectory, parsePrivateTokenChallenge } from '../src/protocol.mjs';
 import { FreebirdError } from '../src/errors.mjs';
 
 const loaded = await loadCreditWasm();
@@ -264,4 +264,33 @@ test('a challenge of another type is returned unchanged, and nothing is spent', 
   });
   assert.equal(result.response.status, 401);
   assert.equal(result.refund, 'none');
+});
+
+// A `standing:` scope in the public-metadata extension form: total length, type 0xfb01, scope length, scope.
+function scopeExtension(scope) {
+  const text = Buffer.from(scope, 'ascii');
+  const body = Buffer.concat([Buffer.from([0xfb, 0x01, 0, text.length]), text]);
+  return b64(Buffer.concat([Buffer.from([0, body.length]), body]));
+}
+
+test('a standing token buys a credential in place of an admission code', { skip }, async () => {
+  const mock = mockFor();
+  const standing = { token: 'A'.repeat(472), extensions: scopeExtension('standing:pool') };
+  mock.standing = authorizationHeader(standing);
+  const wallet = await obtainCredential({ issuer: ISSUER_OPTION, wasm, standing, fetch: mock.fetch });
+  assert.equal(wallet.balance, 100);
+  assert.equal(mock.standings, 1);
+  assert.equal(mock.issued, 1);
+  assert.deepEqual(mock.admissions, []);
+});
+
+test('a standing token must carry a standing scope, and nothing is requested without one', { skip }, async () => {
+  const mock = mockFor();
+  const standing = { token: 'A'.repeat(472), extensions: scopeExtension('ballot:42') };
+  await assert.rejects(
+    obtainCredential({ issuer: ISSUER_OPTION, wasm, standing, fetch: mock.fetch }),
+    TypeError,
+  );
+  assert.equal(mock.issued, 0);
+  assert.equal(mock.standings, 0);
 });

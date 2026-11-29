@@ -263,6 +263,12 @@ applications give tokens back through the reverse flow. `standing_tokens = true`
 also needs `public_metadata`, and lets applications hand out standing tokens
 that users present to the Issuer instead of an admission code.
 
+**Anonymous credits** (`credit_amount`, experimental) need state that `setup`
+creates. Set `credit_amount` (credits per credential) and `credit_epoch_days`
+(how long a credential lasts) before `setup`, then add credit routes from the
+template's commented credit example to the application's server block on the
+Issuer's host. Credit keys do not rotate yet.
+
 **Scoped tokens** (`public_metadata = true`, experimental) cannot be turned
 on later. Set the option in the config file before running `setup`. Setup
 then generates a separate signing key for scoped tokens, which takes from

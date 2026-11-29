@@ -165,6 +165,10 @@ When the operator sets `reverse_max_tokens`, an application can refund a token o
 
 With `standing_tokens = true`, the application can instead hand a well-behaved user a standing token, a scoped token for `standing:<app-name>`. The user later presents it to the Issuer in place of an admission code, to buy new tokens without asking the application again. Stop giving returning users admission codes to require a standing token from them. Each standing token works once, and the daily cap is charged when it is handed out, not when it is spent.
 
+## Settle pay-for-usage credit spends.
+
+With `credit_amount` set, a pay-for-usage route gives the application a spend ID in `Freebird-Credit-Spend`. After serving the request, the application posts `{"spend": "<id>", "used": <credits>}` to `/freebird/app/credit/settle` with its key, and returns the refund in a `PrivacyPass-Reverse` response header. `settleCredit` in the server package does this. Settling does not charge the daily cap, because the user paid with credits. A spend that nobody settles within five minutes is charged in full when the user collects the refund.
+
 ## Recovery revokes every application key.
 
 During [stopped recovery](recovery.md), `recover-issuer-admission` revokes

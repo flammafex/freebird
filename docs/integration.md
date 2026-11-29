@@ -236,6 +236,15 @@ This lets an application keep users who behaved well supplied with tokens
 without handing out further codes, and stop doing so for users who did
 not.
 
+## Charge credits instead of single tokens.
+
+With `credit_amount` set before `setup`, each admission code buys an anonymous credential holding that many credits, and nginx charges a price per route. A spend can't be linked to the purchase or to other spends, and the user keeps the rest of the balance. The template's commented credit example shows both kinds of route:
+
+- **A fixed-price route** sets `Freebird-Cost` in its internal auth location. The Issuer checks the spend, and nginx returns the remaining balance to the browser in `PrivacyPass-Reverse`. The application needs no code.
+- **A pay-for-usage route** also sets `Freebird-Credit-Mode: hold`. The Issuer holds the price and gives the application a spend ID in `Freebird-Credit-Spend`. After serving, the application calls `settleCredit` from the server package with the amount it used and returns the result in `PrivacyPass-Reverse`.
+
+In the browser, load the WebAssembly module from `packages/freebird-credit-wasm` (build it with `wasm-pack`) and pass it to `fetchWithCredits` with a `CreditWallet`. The wallet buys a credential with an admission code when it needs one, spends, applies refunds, and collects any refund whose response was lost. Store the wallet's JSON yourself, and treat it as secret, because it holds the user's credentials. The page's Content Security Policy must allow `'wasm-unsafe-eval'` in `script-src`. Credit routes must be served by nginx on the Issuer's host, because only the Issuer can check a spend, and leftover credits expire after `credit_epoch_days`.
+
 ## Use the packages from a source checkout.
 
 Use the packages from this repository or vendor them at a fixed commit.

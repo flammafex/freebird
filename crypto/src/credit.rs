@@ -120,18 +120,22 @@ fn token_context(token: &CreditToken) -> Result<[u8; 32], Error> {
 pub struct CreditParams(Arc<Params>);
 
 impl CreditParams {
-    /// Builds the parameters `freebird / issuer_name / credits / PARAMS_VERSION`. The name must be
-    /// non-empty, at most 65535 bytes, and free of `:`, which the crate uses as a separator.
+    /// Builds the parameters `freebird / service / credits / PARAMS_VERSION`, where `service` is
+    /// the Issuer name with each `:` written as `%3A`. The domain separator joins its fields with
+    /// `:`, and an Issuer name such as `issuer.example.org:8443` or `[::1]:8443` contains one.
+    /// Freebird's Issuer names never contain `%`, so the encoding is unambiguous, and names
+    /// without `:` map to themselves. The name must be non-empty and at most 65535 bytes.
     pub fn new(issuer_name: &str) -> Result<Self, Error> {
         if issuer_name.is_empty()
             || issuer_name.len() > u16::MAX as usize
-            || issuer_name.contains(':')
+            || issuer_name.contains('%')
         {
             return Err(Error::InvalidInput);
         }
+        let service = issuer_name.replace(':', "%3A");
         Ok(Self(Arc::new(Params::new(
             "freebird",
-            issuer_name,
+            &service,
             "credits",
             PARAMS_VERSION,
         ))))
@@ -766,10 +770,26 @@ mod tests {
     }
 
     #[test]
-    fn issuer_names_must_not_contain_separators() {
+    fn issuer_names_with_ports_get_their_own_parameters() {
         assert!(CreditParams::new("").is_err());
-        assert!(CreditParams::new("issuer:example").is_err());
-        assert!(CreditParams::new(ISSUER).is_ok());
+        assert!(CreditParams::new("issuer%3Aexample").is_err());
+        for name in [ISSUER, "issuer.test:8443", "[::1]:8443"] {
+            let params = CreditParams::new(name).unwrap();
+            let sk = CreditSecretKey::generate();
+            let pk = sk.public_key().unwrap();
+            let ctx = request_context(name, ORIGIN, &[], &pk.key_id()).unwrap();
+            let credential = issued(&params, &sk, &pk, &ctx, 10);
+            let (spend, _) = credential.prove_spend(&params, 3).unwrap();
+            sk.verify_and_refund(&params, &spend, &ctx, 0).unwrap();
+            // A spend made under one Issuer name's parameters does not verify under another's.
+            let other = CreditParams::new(if name == ISSUER {
+                "issuer.test:8443"
+            } else {
+                ISSUER
+            })
+            .unwrap();
+            assert!(sk.verify_and_refund(&other, &spend, &ctx, 0).is_err());
+        }
     }
 
     /// The base64url `Authorization` value for a token is `(66 + spend) * 4 / 3`. That must stay

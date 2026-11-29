@@ -49,6 +49,9 @@ export class CreditMock {
     // Scripted refund answers, consumed in order: `early` (425), `ok`, `unknown` (404), `forbidden` (403).
     this.refundScript = [];
     this.admissions = [];
+    // A standing token is accepted in place of an admission code when its exact `Authorization` value is set.
+    this.standing = undefined;
+    this.standings = 0;
     this.issued = 0;
     this.directoryHasKey = true;
     this.requests = [];
@@ -111,8 +114,13 @@ export class CreditMock {
       return new Response(null, { status: 415 });
     }
     const code = headers.get('freebird-admission');
-    if (code === null) return new Response(null, { status: 403 });
-    this.admissions.push(code);
+    if (code !== null) {
+      this.admissions.push(code);
+    } else if (this.standing !== undefined && headers.get('authorization') === this.standing) {
+      this.standings += 1;
+    } else {
+      return new Response(null, { status: 403 });
+    }
     if (body[0] !== 0xe5 || body[1] !== 0xad || body[2] !== this.keyId[31]) {
       return new Response(null, { status: 422 });
     }

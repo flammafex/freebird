@@ -23,6 +23,9 @@ jobs:
           go-version: '1.27.3'
           cache-dependency-path: interop/go/go.sum
       - run: cargo build --locked -p freebird-privacy-pass-service --bin freebird-privacy-pass-service
+      - run: sudo apt-get update && sudo apt-get install -y nginx openssl
+      - run: rustup target add wasm32-unknown-unknown
+      - run: cargo install wasm-pack --locked --version 0.15.1
       - run: npm ci --ignore-scripts
         working-directory: interop/ts
       - run: go mod download
@@ -39,6 +42,10 @@ jobs:
       - run: PYTHONDONTWRITEBYTECODE=1 python3 scripts/test-recovery.py
       - run: PYTHONDONTWRITEBYTECODE=1 python3 scripts/test-public-metadata.py
       - run: PYTHONDONTWRITEBYTECODE=1 python3 scripts/test-reverse-flow.py
+      - name: Exercise anonymous credits through nginx TLS
+        run: PYTHONDONTWRITEBYTECODE=1 python3 scripts/test-credits.py
+        env:
+          FREEBIRD_NGINX: /usr/sbin/nginx
 
   deployment-proxy:
     runs-on: ubuntu-24.04
@@ -84,6 +91,9 @@ jobs:
       - name: Demo helper tests
         run: node --test test/helpers.test.mjs
         working-directory: demo/web
+      - name: Install the wasm toolchain for the client's credit tests
+        run: rustup target add wasm32-unknown-unknown
+      - run: cargo install wasm-pack --locked --version 0.15.1
       - name: Freebird client package tests
         run: node --test
         working-directory: packages/freebird-client

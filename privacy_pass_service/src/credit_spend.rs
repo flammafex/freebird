@@ -54,6 +54,9 @@ const HOLD_WINDOW: u64 = 300;
 const PRUNE_GRACE: u64 = 86_400;
 const CHALLENGE_MAX_AGE: u64 = 3600;
 const BODY_LIMIT: usize = 1024;
+// A refund body carries a whole credit token: its base64 is under 6144 bytes (see the spend-proof
+// size test in freebird-crypto), so 1 KiB is too small for a real refund.
+const REFUND_BODY_LIMIT: usize = 8192;
 
 fn regular(path: &Path) -> Result<()> {
     ensure!(
@@ -724,7 +727,7 @@ async fn settle_route(State(state): State<Spending>, request: Request) -> Respon
 /// The client-facing refund route. `issuer::router` merges it inside the browser CORS layer.
 pub async fn refund(State(issuer): State<Arc<Issuer>>, request: Request) -> Response {
     let (_, body) = request.into_parts();
-    let Ok(bytes) = to_bytes(body, BODY_LIMIT).await else {
+    let Ok(bytes) = to_bytes(body, REFUND_BODY_LIMIT).await else {
         return StatusCode::PAYLOAD_TOO_LARGE.into_response();
     };
     let Some(now) = now_seconds().and_then(|now| u64::try_from(now).ok()) else {
