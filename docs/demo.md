@@ -89,6 +89,14 @@ state instead of the file: the puzzle routes exist exactly when `pow-key` or
 The page keeps the invitation and token in memory only. It uses no cookies
 or browser storage and sends no requests to third parties.
 
+### One puzzle can buy several tokens.
+
+With `batch_size` above 1, `render-nginx` tells the page how many tokens one admission buys. The page then turns each solved puzzle into that many tokens, keeps the unused ones in memory only, and redeems the next one on each click. It asks for a new puzzle when they run out. A page reload discards the unused tokens.
+
+### A puzzle can be bound to a scope.
+
+With `public_metadata = true`, a client can ask for a puzzle for one scope by sending a `Freebird-Scope` header with the challenge request, and `admissionFromPow` with `{ scope }` returns a code for that scope. The scope is signed into the puzzle, so the client cannot change it after solving. A scoped puzzle proves only the work done, not that the solver is eligible for the scope.
+
 ## Recovery invalidates outstanding puzzles.
 
 Back up `pow-key` and `pow.sqlite` with the Issuer state directory. During

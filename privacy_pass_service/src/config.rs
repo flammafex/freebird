@@ -843,6 +843,19 @@ pub fn render_nginx(config: &Config, source: &str) -> Result<String> {
     }
     // A generic batch of `batch_size` requests needs a larger issuance body than one request.
     let batch_body = 8 + config.batch_size * freebird_common::privacy_pass::TOKEN_REQUEST_LEN;
+    // The demo page reads how many tokens one admission buys. An Origin-only host does not know
+    // the Issuer's batch size, so its demo keeps 1.
+    if !origin_only && config.batch_size > 1 {
+        text = replace(
+            &text,
+            "<meta name=\"freebird-batch\" content=\"1\">",
+            &format!(
+                "<meta name=\"freebird-batch\" content=\"{}\">",
+                config.batch_size
+            ),
+            1,
+        )?;
+    }
     if !origin_only && batch_body > 4096 {
         text = replace(
             &text,
@@ -1244,6 +1257,7 @@ mod tests {
         let config = Config::from_settings(&settings, Path::new("/")).unwrap();
         let text = render_nginx(&config, "freebird.conf").unwrap();
         assert!(text.contains("        client_max_body_size 17k;\n"));
+        assert!(text.contains("<meta name=\"freebird-batch\" content=\"64\">"));
         assert!(!text.contains("        client_max_body_size 4k;\n"));
     }
 

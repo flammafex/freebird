@@ -24,3 +24,37 @@ export function statusMessage(stage, status) {
   if (status === 401) return `${stage} refused (401): the token is invalid, expired or already spent. Start again.`;
   return `${stage} failed (HTTP ${status}). Start again.`;
 }
+
+// Read the `freebird-batch` meta tag. A missing, malformed, or out-of-range value means 1, which
+// turns batching off. The accepted range is 1 to 64, the Issuer's `batch_size` range.
+export function batchSizeFromMeta(value) {
+  return typeof value === 'string' && /^(?:[1-9]|[1-5][0-9]|6[0-4])$/.test(value) ? Number(value) : 1;
+}
+
+// Hold unused tokens in memory only. Taking a token removes it, so it is never offered twice.
+export class TokenStore {
+  #tokens = [];
+
+  get size() {
+    return this.#tokens.length;
+  }
+
+  add(tokens) {
+    this.#tokens.push(...tokens);
+  }
+
+  take() {
+    return this.#tokens.shift();
+  }
+
+  clear() {
+    this.#tokens = [];
+  }
+}
+
+// The status line after a successful access. With batching off, the message is unchanged.
+export function accessMessage(batch, left) {
+  if (batch <= 1) return 'Access granted (200).';
+  if (left === 0) return 'Access granted (200). No tokens left.';
+  return `Access granted (200). ${left} token${left === 1 ? '' : 's'} left.`;
+}

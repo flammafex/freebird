@@ -1,8 +1,10 @@
 import 'altcha/external';
 import {
-  admissionFromPow, authorizationHeader, FreebirdError, obtainToken,
+  admissionFromPow, authorizationHeader, FreebirdError, obtainToken, obtainTokens,
 } from '../../../packages/freebird-client/src/index.mjs';
-import { issuerBaseURL, statusMessage } from './helpers.mjs';
+import {
+  accessMessage, batchSizeFromMeta, issuerBaseURL, statusMessage, TokenStore,
+} from './helpers.mjs';
 
 const networkError = 'Network request failed or timed out. Check HTTPS, Issuer CORS and CSP, then start again.';
 const stageLabels = { directory: 'Directory', admission: 'Admission', issuance: 'Issuance' };
@@ -17,6 +19,9 @@ let issuer;
 let widget;
 let replayToken; // Keep the spent token in memory for the optional replay.
 let busy = false;
+// Tokens from one puzzle beyond the first, kept in memory only. The Issuer sets the batch size.
+const batchSize = batchSizeFromMeta(document.querySelector('meta[name="freebird-batch"]')?.content);
+const store = new TokenStore();
 
 class DemoError extends Error {}
 
@@ -157,6 +162,26 @@ async function solveForAdmission() {
   return admission;
 }
 
+// Redeem one token. The caller has already removed it from the store, so a refused token is
+// discarded and never retried.
+async function redeem(token) {
+  const redemption = await request(protectedURL, {
+    headers: { Authorization: authorizationHeader(token) },
+  });
+  expectStatus(redemption, 200, 'Access');
+  // Discard the body so that HTML from the protected resource cannot run on this page.
+  await redemption.body?.cancel();
+  replayToken = token;
+}
+
+function finishAccess() {
+  progress('access', accessMessage(batchSize, store.size));
+  busy = false;
+  replayButton.disabled = false;
+  startButton.disabled = false;
+  startButton.textContent = store.size > 0 ? 'Use next token' : 'Start again';
+}
+
 async function start() {
   if (busy) return;
   busy = true;
@@ -165,6 +190,14 @@ async function start() {
   replayButton.disabled = true;
   errorBox.hidden = true;
   removeWidget();
+  if (store.size > 0) {
+    // A token from the puzzle already solved: no proof, admission, or challenge is needed.
+    setStep('access', 'active');
+    status.textContent = 'Requesting the protected page with a stored token…';
+    await redeem(store.take());
+    finishAccess();
+    return;
+  }
   for (const step of document.querySelectorAll('#flow-steps li')) step.dataset.state = 'waiting';
   setStep('solving', 'active');
   status.textContent = 'Loading the Issuer directory and Origin challenge…';
@@ -174,24 +207,17 @@ async function start() {
   const challengeHeader = originResponse.headers.get('WWW-Authenticate');
   await originResponse.body?.cancel();
   // Pass `solveForAdmission` as a callback so that the browser solves a proof only after
-  // the challenge and directory are validated.
-  const token = await obtainToken(challengeHeader, {
-    issuer: issuer.origin,
-    admission: solveForAdmission,
-  });
+  // the challenge and directory are validated. One solved proof buys `batchSize` tokens.
+  const options = { issuer: issuer.origin, admission: solveForAdmission };
+  const tokens = batchSize > 1
+    ? await obtainTokens(challengeHeader, { ...options, count: batchSize })
+    : [await obtainToken(challengeHeader, options)];
+  if (tokens.length === 0) throw new DemoError('No token was issued. Start again.');
+  const [first, ...rest] = tokens;
+  store.add(rest);
   progress('token', 'Token obtained. Requesting the protected page…', 'access');
-  const redemption = await request(protectedURL, {
-    headers: { Authorization: authorizationHeader(token) },
-  });
-  expectStatus(redemption, 200, 'Access');
-  // Discard the body so that HTML from the protected resource cannot run on this page.
-  await redemption.body?.cancel();
-  replayToken = token;
-  progress('access', 'Access granted (200).');
-  busy = false;
-  replayButton.disabled = false;
-  startButton.disabled = false;
-  startButton.textContent = 'Start again';
+  await redeem(first);
+  finishAccess();
 }
 
 async function tryReplay() {
@@ -225,6 +251,8 @@ replayButton.addEventListener('click', () => tryReplay().catch(fail));
 // Clear the token on `pagehide` so that it is not retained if the page enters the back-forward cache.
 window.addEventListener('pagehide', () => {
   replayToken = undefined;
+  store.clear();
+  startButton.textContent = 'Start again';
   replayButton.disabled = true;
 });
 

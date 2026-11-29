@@ -6,7 +6,9 @@ import {
 import {
   checkChallenge, checkDirectory, parsePrivateTokenChallenge,
 } from '../../../packages/freebird-client/src/protocol.mjs';
-import { issuerBaseURL, statusMessage } from '../src/helpers.mjs';
+import {
+  accessMessage, batchSizeFromMeta, issuerBaseURL, statusMessage, TokenStore,
+} from '../src/helpers.mjs';
 
 const key = 'AAECAw==';
 const directoryURL = 'https://issuer.example:8443/.well-known/private-token-issuer-directory';
@@ -162,4 +164,36 @@ test('HTTP failures: distinguish rejected proof/admission, key mismatch, busy an
   assert.match(statusMessage('Issuance', 422), /key changed or does not match/);
   assert.match(statusMessage('Admission', 429), /busy.*429/);
   assert.match(statusMessage('Access', 401), /401.*already spent/);
+});
+
+test('batch meta: 1 to 64 are accepted; a missing or malformed value means batching is off', () => {
+  for (const value of [undefined, null, '', '0', '65', '-1', '1.5', '04', ' 4', '4 ', 'x', '1e1', '100']) {
+    assert.equal(batchSizeFromMeta(value), 1, String(value));
+  }
+  assert.equal(batchSizeFromMeta('1'), 1);
+  assert.equal(batchSizeFromMeta('4'), 4);
+  assert.equal(batchSizeFromMeta('64'), 64);
+});
+
+test('token store: takes tokens in order, once, and never shares the caller array', () => {
+  const store = new TokenStore();
+  assert.equal(store.size, 0);
+  assert.equal(store.take(), undefined);
+  const batch = ['a', 'b', 'c'];
+  store.add(batch);
+  batch.push('mutated');
+  assert.equal(store.size, 3);
+  assert.deepEqual([store.take(), store.take(), store.take()], ['a', 'b', 'c']);
+  assert.equal(store.take(), undefined);
+  store.add(['d', 'e']);
+  store.clear();
+  assert.equal(store.size, 0);
+  assert.equal(store.take(), undefined);
+});
+
+test('access status: unchanged with batching off, and counts the stored tokens with it on', () => {
+  assert.equal(accessMessage(1, 0), 'Access granted (200).');
+  assert.equal(accessMessage(4, 3), 'Access granted (200). 3 tokens left.');
+  assert.equal(accessMessage(4, 1), 'Access granted (200). 1 token left.');
+  assert.equal(accessMessage(4, 0), 'Access granted (200). No tokens left.');
 });

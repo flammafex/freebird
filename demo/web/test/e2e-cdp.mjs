@@ -7,8 +7,14 @@ function check(condition, status) {
   if (!condition) throw new CheckFailure(status);
 }
 
-async function main(debuggingPort, origin, issuer) {
+// The access status after a successful redemption, as the page shows it with `left` stored tokens.
+const accessText = left => left === 0 ? 'Access granted (200). No tokens left.'
+  : `Access granted (200). ${left} token${left === 1 ? '' : 's'} left.`;
+
+async function main(debuggingPort, origin, issuer, batchArg = '1') {
   check(Number.parseInt(process.versions.node, 10) >= 26, 'Node 26+ required');
+  const batch = Number(batchArg);
+  check(Number.isInteger(batch) && batch >= 1 && batch <= 64, 'invalid batch size');
   const allowedOrigins = new Set([origin, issuer]);
   const protectedURL = `${origin}/private-token/protected`;
   const targets = await (await fetch(`http://127.0.0.1:${debuggingPort}/json/list`,
@@ -161,21 +167,54 @@ async function main(debuggingPort, origin, issuer) {
       === 'Ready. Solve a proof to enter.'
       && document.querySelector('#start-button')?.disabled === false`, 'page ready', 15_000);
     check(await evaluate('isSecureContext && Boolean(crypto.subtle)'), 'not a secure context');
-    await evaluate("document.querySelector('#start-button').click()");
-    await waitFor(`document.querySelector('#flow-status')?.textContent === 'Access granted (200).'
-      && document.querySelector('#step-access')?.dataset.state === 'complete'
-      && document.querySelector('#replay-button')?.disabled === false`, 'access');
-    for (const step of ['solving', 'admitted', 'token', 'access']) {
-      check(await evaluate(`document.querySelector('#step-${step}').dataset.state === 'complete'`),
-        'incomplete browser flow');
+    if (batch === 1) {
+      await evaluate("document.querySelector('#start-button').click()");
+      await waitFor(`document.querySelector('#flow-status')?.textContent === 'Access granted (200).'
+        && document.querySelector('#step-access')?.dataset.state === 'complete'
+        && document.querySelector('#replay-button')?.disabled === false`, 'access');
+      for (const step of ['solving', 'admitted', 'token', 'access']) {
+        check(await evaluate(`document.querySelector('#step-${step}').dataset.state === 'complete'`),
+          'incomplete browser flow');
+      }
+      console.log('browser demo access: 200');
+    } else {
+      // One solved puzzle buys `batch` tokens: the first click solves it, and each later click spends
+      // a stored token. Only the click after the last stored token solves a new puzzle.
+      await evaluate("document.querySelector('#start-button').click()");
+      await waitFor(`document.querySelector('#flow-status')?.textContent === ${JSON.stringify(accessText(batch - 1))}
+        && document.querySelector('#step-access')?.dataset.state === 'complete'
+        && document.querySelector('#replay-button')?.disabled === false`, 'access');
+      for (let left = batch - 2; left >= 0; left--) {
+        await evaluate("document.querySelector('#start-button').click()");
+        await waitFor(`document.querySelector('#flow-status')?.textContent === ${JSON.stringify(accessText(left))}`,
+          'access');
+      }
+      await delay(250);
+      const countOf = (url, method, status) => responses.filter(response => response.url === url
+        && response.method === method && response.status === status).length;
+      const issueURL = `${issuer}/private-token/issue`;
+      const challengeURL = `${issuer}/freebird/pow/challenge`;
+      check(countOf(issueURL, 'POST', 200) === 1 && countOf(challengeURL, 'GET', 200) === 1,
+        'batch issuance count differs');
+      check(await evaluate("document.querySelector('#start-button').textContent === 'Start again'"),
+        'batch empty-store label differs');
+      console.log(`browser demo batch ${batch} access: 200 x${batch} from one puzzle`);
+
+      // The next click has no stored token left, so it solves a new puzzle and issues another batch.
+      await evaluate("document.querySelector('#start-button').click()");
+      await waitFor(`document.querySelector('#flow-status')?.textContent === ${JSON.stringify(accessText(batch - 1))}
+        && document.querySelector('#replay-button')?.disabled === false`, 'access');
+      await delay(250);
+      check(countOf(issueURL, 'POST', 200) === 2 && countOf(challengeURL, 'GET', 200) === 2,
+        'batch new-puzzle count differs');
+      console.log(`browser demo batch ${batch} new puzzle: 200`);
     }
-    console.log('browser demo access: 200');
     await evaluate("document.querySelector('#replay-button').click()");
     await waitFor(`document.querySelector('#flow-status')?.textContent
       === 'Replay refused (401). The token was one-use.'
       && document.querySelector('#step-replay')?.dataset.state === 'complete'
       && document.querySelector('#replay-button')?.disabled === true`, 'replay', 15_000);
-    console.log('browser demo replay: 401');
+    console.log(batch === 1 ? 'browser demo replay: 401' : `browser demo batch ${batch} replay: 401`);
     await Promise.all([...setups]);
     // Wait briefly so that asynchronous CSP and `Log` events from the final response can arrive
     // before the checks.
@@ -212,7 +251,11 @@ async function main(debuggingPort, origin, issuer) {
     }
     const redemptions = responses.filter(response => response.url === protectedURL
       && response.method === 'GET').map(response => response.status);
-    check(JSON.stringify(redemptions) === '[401,200,401]', 'redemption/replay statuses differ');
+    // Batch 1: challenge, redemption, replay. Batch N: challenge, N redemptions, a new challenge,
+    // one redemption, replay.
+    const expected = batch === 1 ? [401, 200, 401]
+      : [401, ...Array(batch).fill(200), 401, 200, 401];
+    check(JSON.stringify(redemptions) === JSON.stringify(expected), 'redemption/replay statuses differ');
     console.log('browser demo network boundary: passed');
   } finally {
     for (const command of pending.values()) clearTimeout(command.timer);
