@@ -1,6 +1,7 @@
 //! The optional ALTCHA v2 gate records a proof as spent before issuing an admission code.
 //! If the database is rolled back, run offline recovery to invalidate old proofs.
 use crate::admission::AdmissionStore;
+use crate::app_admission::{self, ScopedError, ScopedPolicy};
 use altcha::{
     create_challenge, verify_solution, Challenge, CreateChallengeOptions, Payload,
     VerifySolutionOptions,
@@ -9,18 +10,20 @@ use anyhow::{ensure, Context, Result};
 use axum::{
     body::to_bytes,
     extract::{Request, State},
-    http::{header, HeaderValue, StatusCode},
+    http::{header, HeaderMap, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
     routing::{get, post},
     Json, Router,
 };
 use base64ct::{Base64, Base64UrlUnpadded, Encoding};
+use freebird_common::privacy_pass::extensions::valid_scope;
 use fs2::FileExt;
 use rand::{rngs::OsRng, RngCore};
 use rusqlite::{params, Connection, OpenFlags, TransactionBehavior};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::{
+    collections::BTreeMap,
     fs::{self, File, OpenOptions},
     io::{Read, Write},
     os::unix::fs::{OpenOptionsExt, PermissionsExt},
@@ -247,7 +250,57 @@ pub struct Pow {
     db: Mutex<Connection>,
     admission: Arc<AdmissionStore>,
     workers: Arc<Semaphore>,
+    scoped: ScopedPolicy,
     _lock: File,
+}
+
+/// The result of a solved puzzle. A scoped puzzle also reports its scope and, when the code expires, its expiry.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Redeemed {
+    code: String,
+    scope: Option<Vec<u8>>,
+    expires: Option<u64>,
+}
+
+impl Redeemed {
+    fn reply(self) -> serde_json::Value {
+        match self.scope {
+            None => serde_json::json!({ "admission": self.code }),
+            Some(scope) => {
+                let mut value = serde_json::json!({
+                    "admission": self.code,
+                    "scope": String::from_utf8_lossy(&scope),
+                });
+                if let Some(expires) = self.expires {
+                    value["expires"] = serde_json::json!(expires);
+                }
+                value
+            }
+        }
+    }
+}
+
+/// Reads the scope that a puzzle binds. The HMAC covers `data`, so the solver cannot add or change it.
+/// A puzzle without `data` is unscoped, and any other `data` is refused.
+fn bound_scope(
+    data: &Option<BTreeMap<String, serde_json::Value>>,
+) -> std::result::Result<Option<Vec<u8>>, StatusCode> {
+    let Some(data) = data else {
+        return Ok(None);
+    };
+    match (data.len(), data.get("scope")) {
+        (1, Some(serde_json::Value::String(scope))) if valid_scope(scope.as_bytes()) => {
+            Ok(Some(scope.as_bytes().to_vec()))
+        }
+        _ => Err(StatusCode::FORBIDDEN),
+    }
+}
+
+fn scoped_status(error: ScopedError) -> StatusCode {
+    match error {
+        ScopedError::MetadataOff => StatusCode::FORBIDDEN,
+        _ => StatusCode::SERVICE_UNAVAILABLE,
+    }
 }
 
 impl Pow {
@@ -258,14 +311,33 @@ impl Pow {
             db: Mutex::new(open_db(dir)?),
             admission,
             workers: Arc::new(Semaphore::new(VERIFY_CAPACITY)),
+            scoped: ScopedPolicy::default(),
             _lock: lock,
         })
     }
 
-    fn challenge(&self) -> Result<Challenge> {
+    /// Allows scoped puzzles under the Issuer's scoped-code rules. Without it, a scoped puzzle is refused.
+    pub fn with_scoped_policy(mut self, policy: ScopedPolicy) -> Self {
+        self.scoped = policy;
+        self
+    }
+
+    /// A scoped challenge binds its scope into the signed parameters under `data`. The client
+    /// cannot change the scope after solving, because the HMAC covers `data`. Without a scope,
+    /// the challenge has no `data`, as before.
+    fn challenge(&self, scope: Option<&[u8]>) -> Result<Challenge> {
+        let data = scope
+            .map(|scope| -> Result<_> {
+                Ok(BTreeMap::from([(
+                    "scope".to_owned(),
+                    serde_json::Value::String(std::str::from_utf8(scope)?.to_owned()),
+                )]))
+            })
+            .transpose()?;
         Ok(create_challenge(CreateChallengeOptions {
             cost: POW_COST,
             key_prefix: POW_KEY_PREFIX.to_owned(),
+            data,
             expires_at: Some(
                 now()?
                     .checked_add(EXPIRY_SECONDS)
@@ -276,7 +348,7 @@ impl Pow {
         })?)
     }
 
-    fn redeem(&self, encoded: &str) -> std::result::Result<String, StatusCode> {
+    fn redeem(&self, encoded: &str) -> std::result::Result<Redeemed, StatusCode> {
         let bytes = Base64::decode_vec(encoded).map_err(|_| StatusCode::FORBIDDEN)?;
         let payload: Payload = serde_json::from_slice(&bytes).map_err(|_| StatusCode::FORBIDDEN)?;
         let expires_at = payload
@@ -292,6 +364,11 @@ impl Pow {
         ))
         .map_err(|_| StatusCode::FORBIDDEN)?;
         if !verified.verified {
+            return Err(StatusCode::FORBIDDEN);
+        }
+        let scope = bound_scope(&payload.challenge.parameters.data)?;
+        // Refuse a scoped puzzle before the proof is spent, so that a refusal costs the solver nothing.
+        if scope.is_some() && !self.scoped.enabled() {
             return Err(StatusCode::FORBIDDEN);
         }
         // Hash the decoded signature so that different solutions or encodings of the same
@@ -336,9 +413,36 @@ impl Pow {
         }
         // Commit the spent proof before provisioning so that each challenge yields at most
         // one admission code. The proof stays spent if provisioning fails or the request is cancelled.
-        self.admission
-            .provision(now)
-            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
+        // A scoped puzzle proves only work for its scope, not eligibility: the application that
+        // serves the scope decides who may solve. The code takes the Issuer's default expiry.
+        match scope {
+            None => {
+                let code = self
+                    .admission
+                    .provision(now)
+                    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+                Ok(Redeemed {
+                    code,
+                    scope: None,
+                    expires: None,
+                })
+            }
+            Some(scope) => {
+                let (code, expires) = app_admission::provision_scoped(
+                    &self.admission,
+                    self.scoped,
+                    now,
+                    &scope,
+                    None,
+                )
+                .map_err(scoped_status)?;
+                Ok(Redeemed {
+                    code,
+                    scope: Some(scope),
+                    expires,
+                })
+            }
+        }
     }
 }
 
@@ -357,8 +461,18 @@ fn no_store(response: impl IntoResponse) -> Response {
     response
 }
 
-async fn challenge(State(pow): State<Arc<Pow>>) -> Response {
-    match pow.challenge() {
+/// `GET /freebird/pow/challenge`, with an optional `Freebird-Scope` header for a scoped puzzle. The scope
+/// is a header rather than a query string because nginx's puzzle location refuses query strings.
+async fn challenge(State(pow): State<Arc<Pow>>, headers: HeaderMap) -> Response {
+    let scope = match app_admission::requested_scope(&headers) {
+        Ok(scope) => scope,
+        Err(()) => return no_store(StatusCode::BAD_REQUEST),
+    };
+    // Refuse a scoped puzzle when public metadata is off, because no scoped code could then be issued.
+    if scope.is_some() && !pow.scoped.enabled() {
+        return no_store(StatusCode::BAD_REQUEST);
+    }
+    match pow.challenge(scope.as_deref()) {
         Ok(challenge) => no_store(Json(challenge)),
         Err(_) => no_store(StatusCode::SERVICE_UNAVAILABLE),
     }
@@ -401,7 +515,7 @@ async fn admission(State(pow): State<Arc<Pow>>, request: Request) -> Response {
     })
     .await
     {
-        Ok(Ok(code)) => no_store(Json(serde_json::json!({ "admission": code }))),
+        Ok(Ok(redeemed)) => no_store(Json(redeemed.reply())),
         Ok(Err(status)) => no_store(status),
         Err(_) => no_store(StatusCode::SERVICE_UNAVAILABLE),
     }
@@ -418,6 +532,10 @@ mod tests {
     use tower::Service;
 
     fn fixture() -> (tempfile::TempDir, Arc<Pow>) {
+        fixture_with(ScopedPolicy::default())
+    }
+
+    fn fixture_with(policy: ScopedPolicy) -> (tempfile::TempDir, Arc<Pow>) {
         let dir = tempfile::tempdir().unwrap();
         AdmissionStore::initialize(
             dir.path().join("admission.sqlite"),
@@ -432,14 +550,39 @@ mod tests {
             .unwrap(),
         );
         initialize(dir.path()).unwrap();
-        let pow = Arc::new(Pow::open(dir.path(), admission).unwrap());
+        let pow = Arc::new(
+            Pow::open(dir.path(), admission)
+                .unwrap()
+                .with_scoped_policy(policy),
+        );
         (dir, pow)
     }
 
     fn solved(pow: &Pow, expires_at: Option<i64>) -> Payload {
+        solved_for(pow, None, expires_at)
+    }
+
+    /// Solves a cost-1 puzzle whose `data` binds `scope` as `challenge` does, or no `data` for `None`.
+    fn solved_for(pow: &Pow, scope: Option<&str>, expires_at: Option<i64>) -> Payload {
+        let data = scope.map(|scope| {
+            BTreeMap::from([(
+                "scope".to_owned(),
+                serde_json::Value::String(scope.to_owned()),
+            )])
+        });
+        solved_with(pow, data, expires_at)
+    }
+
+    /// Solves a cost-1 puzzle whose signed `data` is exactly `data`, even when the server would not issue it.
+    fn solved_with(
+        pow: &Pow,
+        data: Option<BTreeMap<String, serde_json::Value>>,
+        expires_at: Option<i64>,
+    ) -> Payload {
         let challenge = create_challenge(CreateChallengeOptions {
             cost: 1,
             key_prefix: String::new(),
+            data,
             expires_at,
             hmac_signature_secret: Some(pow.secret.clone()),
             ..Default::default()
@@ -735,7 +878,7 @@ mod tests {
                             );
                             assert_eq!(
                                 response.headers()[header::ACCESS_CONTROL_ALLOW_HEADERS],
-                                "Content-Type, Freebird-Admission, Authorization"
+                                "Content-Type, Freebird-Admission, Authorization, Freebird-Scope"
                             );
                             assert_eq!(response.headers()[header::ACCESS_CONTROL_MAX_AGE], "600");
                         }
@@ -831,5 +974,197 @@ mod tests {
         assert_eq!(challenge.parameters.key_prefix, POW_KEY_PREFIX);
         assert!((start + 300..=now().unwrap() + 300)
             .contains(&challenge.parameters.expires_at.unwrap()));
+    }
+
+    fn count_spent(pow: &Pow) -> i64 {
+        let db = pow.db.lock().unwrap();
+        db.query_row("SELECT count(*) FROM spent", [], |row| row.get(0))
+            .unwrap()
+    }
+
+    fn scoped_header(value: &str) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert("freebird-scope", HeaderValue::from_str(value).unwrap());
+        headers
+    }
+
+    #[tokio::test]
+    async fn scoped_puzzle_redeems_one_code_for_exactly_its_scope() {
+        let _spawn_guard = crate::SPAWN_LOCK.read().await;
+        // A zero lifetime cap means that a scoped code does not expire.
+        let (_dir, pow) = fixture_with(ScopedPolicy::new(true, 0));
+        let encoded_payload = encoded(&solved_for(
+            &pow,
+            Some("ballot:42"),
+            Some(now().unwrap() + 300),
+        ));
+        let redeemed = pow.redeem(&encoded_payload).unwrap();
+        assert_eq!(redeemed.scope.as_deref(), Some(b"ballot:42".as_slice()));
+        assert_eq!(redeemed.expires, None);
+        let code = redeemed.code.clone();
+        let at = now().unwrap();
+        // The code buys exactly its own scope: another scope and the unscoped path refuse it, and the
+        // refused attempts leave it unspent.
+        assert!(!pow
+            .admission
+            .consume_scoped(&code, b"ballot:43", at)
+            .unwrap());
+        assert!(!pow.admission.consume(&code, at).unwrap());
+        assert!(pow
+            .admission
+            .consume_scoped(&code, b"ballot:42", at)
+            .unwrap());
+        assert!(!pow
+            .admission
+            .consume_scoped(&code, b"ballot:42", at)
+            .unwrap());
+        // Each solved challenge yields at most one code, which the durable spend record enforces.
+        assert_eq!(pow.redeem(&encoded_payload), Err(StatusCode::FORBIDDEN));
+    }
+
+    #[test]
+    fn scoped_reply_has_the_scope_and_an_expiry_only_when_the_code_has_one() {
+        let plain = Redeemed {
+            code: "c".to_owned(),
+            scope: None,
+            expires: None,
+        };
+        assert_eq!(plain.reply(), serde_json::json!({ "admission": "c" }));
+        let open = Redeemed {
+            code: "c".to_owned(),
+            scope: Some(b"ballot:42".to_vec()),
+            expires: None,
+        };
+        assert_eq!(
+            open.reply(),
+            serde_json::json!({ "admission": "c", "scope": "ballot:42" })
+        );
+        let capped = Redeemed {
+            code: "c".to_owned(),
+            scope: Some(b"ballot:42".to_vec()),
+            expires: Some(7200),
+        };
+        assert_eq!(
+            capped.reply(),
+            serde_json::json!({ "admission": "c", "scope": "ballot:42", "expires": 7200 })
+        );
+    }
+
+    #[tokio::test]
+    async fn scoped_challenge_binds_the_header_scope_and_is_refused_when_metadata_is_off() {
+        let _spawn_guard = crate::SPAWN_LOCK.read().await;
+        let (_on_dir, on) = fixture_with(ScopedPolicy::new(true, 0));
+        let (_off_dir, off) = fixture();
+        let bound: Challenge = serde_json::from_slice(
+            &to_bytes(
+                challenge(State(on.clone()), scoped_header("ballot:42"))
+                    .await
+                    .into_body(),
+                8192,
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            bound.parameters.data.as_ref().unwrap()["scope"],
+            serde_json::json!("ballot:42")
+        );
+        // A malformed scope is a bad request, and an unscoped challenge has no `data`.
+        assert_eq!(
+            challenge(State(on.clone()), scoped_header("bad scope"))
+                .await
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+        let unscoped: Challenge = serde_json::from_slice(
+            &to_bytes(
+                challenge(State(on.clone()), HeaderMap::new())
+                    .await
+                    .into_body(),
+                8192,
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(unscoped.parameters.data.is_none());
+        // With metadata off, a scoped challenge is refused, and a scoped puzzle that a solver
+        // submits anyway is refused before its proof is spent.
+        assert_eq!(
+            challenge(State(off.clone()), scoped_header("ballot:42"))
+                .await
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+        let payload = solved_for(&off, Some("ballot:42"), Some(now().unwrap() + 300));
+        assert_eq!(off.redeem(&encoded(&payload)), Err(StatusCode::FORBIDDEN));
+        assert_eq!(count_spent(&off), 0);
+    }
+
+    #[tokio::test]
+    async fn puzzle_scope_cannot_be_swapped_removed_added_or_reshaped() {
+        let _spawn_guard = crate::SPAWN_LOCK.read().await;
+        let (_dir, pow) = fixture_with(ScopedPolicy::new(true, 0));
+        let expires = Some(now().unwrap() + 300);
+        let scope = |value: serde_json::Value| BTreeMap::from([("scope".to_owned(), value)]);
+        // Changing the scope after solving breaks the signature, as do removing or adding `data`.
+        let mut swapped = solved_for(&pow, Some("ballot:42"), expires);
+        swapped
+            .challenge
+            .parameters
+            .data
+            .as_mut()
+            .unwrap()
+            .insert("scope".to_owned(), serde_json::json!("ballot:43"));
+        let mut stripped = solved_for(&pow, Some("ballot:42"), expires);
+        stripped.challenge.parameters.data = None;
+        let mut added = solved(&pow, expires);
+        added.challenge.parameters.data = Some(scope(serde_json::json!("ballot:42")));
+        // A correctly signed `data` that is not exactly one valid scope is refused too.
+        let mut extra_key = scope(serde_json::json!("ballot:42"));
+        extra_key.insert("extra".to_owned(), serde_json::json!(1));
+        for invalid in [
+            swapped,
+            stripped,
+            added,
+            solved_with(&pow, Some(extra_key), expires),
+            solved_with(&pow, Some(scope(serde_json::json!(42))), expires),
+            solved_with(&pow, Some(scope(serde_json::json!("bad scope"))), expires),
+        ] {
+            assert_eq!(pow.redeem(&encoded(&invalid)), Err(StatusCode::FORBIDDEN));
+        }
+        assert_eq!(count_spent(&pow), 0);
+    }
+
+    #[tokio::test]
+    async fn capped_scoped_code_takes_the_default_expiry() {
+        let _spawn_guard = crate::SPAWN_LOCK.read().await;
+        let (_dir, pow) = fixture_with(ScopedPolicy::new(true, 2));
+        let before = now().unwrap() as u64;
+        let payload = solved_for(&pow, Some("ballot:42"), Some(now().unwrap() + 300));
+        let expires = pow
+            .redeem(&encoded(&payload))
+            .unwrap()
+            .expires
+            .expect("a capped scoped code has an expiry");
+        let after = now().unwrap() as u64;
+        assert_eq!(expires % 3600, 0);
+        assert!(expires >= before + 3600 && expires <= after + 7200);
+    }
+
+    #[tokio::test]
+    async fn unscoped_puzzle_is_unchanged_by_the_scoped_policy() {
+        let _spawn_guard = crate::SPAWN_LOCK.read().await;
+        let (_dir, pow) = fixture_with(ScopedPolicy::new(true, 2));
+        let redeemed = pow
+            .redeem(&encoded(&solved(&pow, Some(now().unwrap() + 300))))
+            .unwrap();
+        assert_eq!(redeemed.scope, None);
+        assert_eq!(redeemed.expires, None);
+        assert!(pow
+            .admission
+            .consume(&redeemed.code, now().unwrap())
+            .unwrap());
     }
 }

@@ -170,6 +170,11 @@ formatting authorization headers, and requesting admission codes.
 - Call **`admissionFromPow(issuer, payload, options?)`** to exchange an ALTCHA
   solution for one 43-character admission code. The function posts the
   payload to `/freebird/pow/admission`. Solve the proof before calling it.
+  With `options.scope`, request the puzzle with the same `Freebird-Scope`
+  header, solve it, and pass the payload with the scope. The function then
+  returns `{ admission, scope, expires? }`, where `expires` is a Unix time
+  present only when the code expires. The code buys one token for that scope.
+  A proof solved for another scope is refused before any request is sent.
 
 Pass the HTTPS origin as `issuer`, including any non-default port. Omit the
 path, query, fragment, and credentials. Pass an admission code as a string

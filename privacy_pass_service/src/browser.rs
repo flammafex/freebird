@@ -92,8 +92,11 @@ pub(crate) async fn cors(
             );
             headers.insert(
                 header::ACCESS_CONTROL_ALLOW_HEADERS,
-                // `Authorization` carries a standing token on issuance (see standing.rs).
-                HeaderValue::from_static("Content-Type, Freebird-Admission, Authorization"),
+                // `Authorization` carries a standing token on issuance (see standing.rs), and
+                // `Freebird-Scope` asks the puzzle challenge for a scoped code (see pow.rs).
+                HeaderValue::from_static(
+                    "Content-Type, Freebird-Admission, Authorization, Freebird-Scope",
+                ),
             );
             headers.insert(
                 header::ACCESS_CONTROL_MAX_AGE,

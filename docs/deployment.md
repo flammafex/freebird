@@ -228,6 +228,12 @@ reply. The code expires in 24 hours. If the reply is lost, the code remains
 unclaimed until it expires. It is not refunded or resent. Use offline
 `provision` while the Issuer is stopped.
 
+With `public_metadata = true`, `provision-live "$issuer" --scope ballot:42`
+creates a code that buys one scoped token for that scope, and
+`--expires <unix>` sets its expiry when `max_token_lifetime_hours` is on.
+The code is printed on the first line and the expiry, if any, on the second.
+Offline `provision` creates unscoped codes only.
+
 Keep `<state-dir>/control.sock` within the Unix socket path limit of about
 100 bytes to allow Issuer startup. The default state path,
 `/var/lib/freebird-issuer/state`, fits.

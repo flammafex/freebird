@@ -2,7 +2,10 @@
 //! A request that does not match the single-line format gets an `error` reply.
 
 use crate::admission::AdmissionStore;
-use crate::app_admission::{self, AppClients, AppRow, MAX_DAILY_CAP};
+use crate::app_admission::{
+    self, AppClients, AppRow, ExpiryRefusal, ScopedError, ScopedPolicy, MAX_DAILY_CAP,
+};
+use freebird_common::privacy_pass::extensions::valid_scope;
 use std::{
     fs, io,
     os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt},
@@ -18,8 +21,9 @@ use tokio::{
 
 const SOCKET: &str = "control.sock";
 const REQUEST: &[u8] = b"provision\n";
-/// Caps request reads at 128 bytes, enough for the longest `app-add` line of 80 bytes including its newline.
-const REQUEST_LIMIT: usize = 128;
+/// Caps request reads at 256 bytes: the longest `app-add` line is 80 bytes including its newline, and a
+/// `provision-scoped` line can carry a 128-byte scope, a space, and an expiry.
+const REQUEST_LIMIT: usize = 256;
 /// Caps reply reads at 65,536 bytes, enough for an `app-list` reply with all 256 rows.
 const RESPONSE_LIMIT: u64 = 65_536;
 const ERROR: &str = "error\n";
@@ -28,6 +32,17 @@ pub const LIVE_ERROR: &str =
     "live provisioning failed; is the issuer running and are you its service user?";
 pub const APP_ERROR: &str =
     "app admission command failed; check arguments and state, and whether the issuer is running";
+pub const SCOPE_ARGUMENT: &str = "--scope must be 1 to 128 visible ASCII characters with no spaces";
+pub const EXPIRES_ARGUMENT: &str =
+    "--expires must be a nonzero whole hour as Unix seconds, such as 1798761600";
+pub const SCOPED_METADATA_OFF: &str =
+    "scoped invitations need public metadata, and the running Issuer has it off";
+pub const SCOPED_NEEDS_LIFETIME: &str =
+    "--expires needs max_token_lifetime_hours above 0 on the running Issuer; without a lifetime cap, scoped invitations do not expire";
+pub const SCOPED_EXPIRY_RANGE: &str =
+    "--expires must be a whole hour from one hour from now up to the Issuer's lifetime cap";
+pub const SCOPED_ERROR: &str =
+    "scoped live provisioning failed; is the issuer running and are you its service user?";
 
 pub struct ControlListener {
     listener: UnixListener,
@@ -65,11 +80,12 @@ impl ControlListener {
 
     /// Handles one connection at a time to limit the number of open connections and provisioning jobs.
     /// Accept errors stop the server. Errors in a request, store operation, or reply leave it running.
-    /// Pass `None` for `apps` to disable application commands.
+    /// Pass `None` for `apps` to disable application commands. `scoped` applies to `provision-scoped`.
     pub async fn serve(
         self,
         store: Arc<AdmissionStore>,
         apps: Option<Arc<AppClients>>,
+        scoped: ScopedPolicy,
     ) -> io::Result<()> {
         loop {
             let (stream, _) = self.listener.accept().await?;
@@ -77,8 +93,53 @@ impl ControlListener {
             if !matches!(stream.peer_cred(), Ok(cred) if cred.uid() == self.owner_uid) {
                 continue;
             }
-            handle(stream, store.clone(), apps.clone()).await;
+            handle(stream, store.clone(), apps.clone(), scoped).await;
         }
+    }
+}
+
+/// Accepts `provision-scoped <scope>` or `provision-scoped <scope> <expires>`, separated by single
+/// spaces and ended by one newline. The scope is visible ASCII, so it cannot contain a space.
+pub fn parse_scoped(bytes: &[u8]) -> Option<(Vec<u8>, Option<u64>)> {
+    let line = std::str::from_utf8(bytes.strip_suffix(b"\n")?).ok()?;
+    let fields: Vec<&str> = line.split(' ').collect();
+    match fields.as_slice() {
+        ["provision-scoped", scope] if valid_scope(scope.as_bytes()) => {
+            Some((scope.as_bytes().to_vec(), None))
+        }
+        ["provision-scoped", scope, expires] if valid_scope(scope.as_bytes()) => Some((
+            scope.as_bytes().to_vec(),
+            Some(app_admission::parse_expiry(expires)?),
+        )),
+        _ => None,
+    }
+}
+
+/// Issues one scoped invitation under the same rules as app admission. The reply is `ok <code>`, or
+/// `ok <code> <expires>` when the code expires, or `refused <reason>` with a fixed reason.
+async fn scoped_reply(
+    store: Arc<AdmissionStore>,
+    scoped: ScopedPolicy,
+    scope: Vec<u8>,
+    explicit: Option<u64>,
+) -> String {
+    let result = tokio::task::spawn_blocking(move || {
+        let seconds = app_admission::now_seconds().ok_or(ScopedError::Unavailable)?;
+        app_admission::provision_scoped(&store, scoped, seconds, &scope, explicit)
+    })
+    .await;
+    match result {
+        Ok(Ok((code, None))) => format!("ok {code}\n"),
+        Ok(Ok((code, Some(expires)))) => format!("ok {code} {expires}\n"),
+        Ok(Err(ScopedError::MetadataOff)) => "refused metadata-off\n".to_owned(),
+        Ok(Err(ScopedError::Scope)) => "refused scope\n".to_owned(),
+        Ok(Err(ScopedError::Expiry(ExpiryRefusal::NeedsLifetime))) => {
+            "refused expiry-needs-lifetime\n".to_owned()
+        }
+        Ok(Err(ScopedError::Expiry(ExpiryRefusal::OutOfRange))) => {
+            "refused expiry-out-of-range\n".to_owned()
+        }
+        Ok(Err(ScopedError::Unavailable)) | Err(_) => ERROR.to_owned(),
     }
 }
 
@@ -191,6 +252,7 @@ async fn respond(
     request: Vec<u8>,
     store: Arc<AdmissionStore>,
     apps: Option<Arc<AppClients>>,
+    scoped: ScopedPolicy,
 ) -> String {
     if valid_request(&request) {
         let invitation = tokio::task::spawn_blocking(move || {
@@ -203,6 +265,9 @@ async fn respond(
         // Provisioning commits before the reply is written, so a failed or timed-out write
         // leaves the invitation valid until it expires after 24 hours. Let it expire.
         return invitation.map_or_else(|| ERROR.to_owned(), |code| format!("ok {code}\n"));
+    }
+    if let Some((scope, explicit)) = parse_scoped(&request) {
+        return scoped_reply(store, scoped, scope, explicit).await;
     }
     let (Some(apps), Some(command)) = (apps, parse_app(&request)) else {
         return ERROR.to_owned();
@@ -217,9 +282,14 @@ async fn respond(
     .unwrap_or_else(|| ERROR.to_owned())
 }
 
-async fn handle(mut stream: UnixStream, store: Arc<AdmissionStore>, apps: Option<Arc<AppClients>>) {
+async fn handle(
+    mut stream: UnixStream,
+    store: Arc<AdmissionStore>,
+    apps: Option<Arc<AppClients>>,
+    scoped: ScopedPolicy,
+) {
     let response = match timeout(TIMEOUT, read_request(&mut stream)).await {
-        Ok(Ok(request)) => respond(request, store, apps).await,
+        Ok(Ok(request)) => respond(request, store, apps, scoped).await,
         _ => ERROR.to_owned(),
     };
     let _ = timeout(TIMEOUT, stream.write_all(response.as_bytes())).await;
@@ -348,6 +418,77 @@ pub async fn provision_live(dir: &Path) -> Result<String, &'static str> {
         .ok_or(LIVE_ERROR)
 }
 
+/// Requests one scoped invitation from the live issuer. Returns the validated code and, when the code
+/// expires, its expiry. The live Issuer applies the scope and expiry rules, and refuses with a message.
+pub async fn provision_scoped_live(
+    dir: &Path,
+    scope: &str,
+    expires: Option<u64>,
+) -> Result<(String, Option<u64>), &'static str> {
+    if !valid_scope(scope.as_bytes()) {
+        return Err(SCOPE_ARGUMENT);
+    }
+    let mut line = format!("provision-scoped {scope}");
+    if let Some(expires) = expires {
+        if expires == 0 || !expires.is_multiple_of(3600) {
+            return Err(EXPIRES_ARGUMENT);
+        }
+        line.push_str(&format!(" {expires}"));
+    }
+    line.push('\n');
+    let mut stream = timeout(TIMEOUT, UnixStream::connect(dir.join(SOCKET)))
+        .await
+        .map_err(|_| SCOPED_ERROR)?
+        .map_err(|_| SCOPED_ERROR)?;
+    timeout(TIMEOUT, stream.write_all(line.as_bytes()))
+        .await
+        .map_err(|_| SCOPED_ERROR)?
+        .map_err(|_| SCOPED_ERROR)?;
+    let mut response = Vec::with_capacity(128);
+    timeout(TIMEOUT, stream.take(128).read_to_end(&mut response))
+        .await
+        .map_err(|_| SCOPED_ERROR)?
+        .map_err(|_| SCOPED_ERROR)?;
+    validate_scoped_response(&response)
+}
+
+/// Checks the scoped reply format, and maps each fixed refusal to its message.
+fn validate_scoped_response(bytes: &[u8]) -> Result<(String, Option<u64>), &'static str> {
+    let text = std::str::from_utf8(bytes)
+        .ok()
+        .and_then(|text| text.strip_suffix('\n'))
+        .ok_or(SCOPED_ERROR)?;
+    if let Some(reason) = text.strip_prefix("refused ") {
+        return Err(match reason {
+            "metadata-off" => SCOPED_METADATA_OFF,
+            "scope" => SCOPE_ARGUMENT,
+            "expiry-needs-lifetime" => SCOPED_NEEDS_LIFETIME,
+            "expiry-out-of-range" => SCOPED_EXPIRY_RANGE,
+            _ => SCOPED_ERROR,
+        });
+    }
+    let fields: Vec<&str> = text
+        .strip_prefix("ok ")
+        .ok_or(SCOPED_ERROR)?
+        .split(' ')
+        .collect();
+    let code = fields.first().copied().unwrap_or_default();
+    if code.len() != 43
+        || !code
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+    {
+        return Err(SCOPED_ERROR);
+    }
+    match fields.as_slice() {
+        [_] => Ok((code.to_owned(), None)),
+        [_, expires] => app_admission::parse_expiry(expires)
+            .map(|expires| (code.to_owned(), Some(expires)))
+            .ok_or(SCOPED_ERROR),
+        _ => Err(SCOPED_ERROR),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -422,7 +563,7 @@ mod tests {
         let metadata = fs::symlink_metadata(dir.path().join(SOCKET)).unwrap();
         assert!(metadata.file_type().is_socket());
         assert_eq!(metadata.permissions().mode() & 0o777, 0o600);
-        let server = tokio::spawn(listener.serve(store.clone(), None));
+        let server = tokio::spawn(listener.serve(store.clone(), None, ScopedPolicy::default()));
 
         // An unknown request returns an error and leaves the listener open for the next request.
         let mut stream = UnixStream::connect(dir.path().join(SOCKET)).await.unwrap();
@@ -620,7 +761,7 @@ mod tests {
         let (dir, store) = setup();
         app_admission::initialize(dir.path()).unwrap();
         let listener = ControlListener::bind(dir.path()).unwrap();
-        let server = tokio::spawn(listener.serve(store, None));
+        let server = tokio::spawn(listener.serve(store, None, ScopedPolicy::default()));
         // The server returns `error` because application admission is disabled. An offline retry
         // could run against the store on disk, so the client must return the live error.
         let mut stream = UnixStream::connect(dir.path().join(SOCKET)).await.unwrap();
@@ -648,7 +789,8 @@ mod tests {
         app_admission::initialize(dir.path()).unwrap();
         let clients = Arc::new(AppClients::open(dir.path()).unwrap());
         let listener = ControlListener::bind(dir.path()).unwrap();
-        let server = tokio::spawn(listener.serve(store, Some(clients.clone())));
+        let server =
+            tokio::spawn(listener.serve(store, Some(clients.clone()), ScopedPolicy::default()));
         let key = app_command(dir.path(), "app-add alpha 2\n").await.unwrap();
         assert!(key.starts_with("ok fba_") && key.ends_with('\n') && key.len() == 51);
         assert_eq!(
@@ -700,7 +842,7 @@ mod tests {
         drop(stale);
         assert!(fs::symlink_metadata(&path).unwrap().file_type().is_socket());
         let listener = ControlListener::bind(dir.path()).unwrap();
-        let server = tokio::spawn(listener.serve(store, None));
+        let server = tokio::spawn(listener.serve(store, None, ScopedPolicy::default()));
         assert!(provision_live(dir.path()).await.is_ok());
         server.abort();
         assert!(server.await.unwrap_err().is_cancelled());
@@ -749,5 +891,159 @@ mod tests {
             .unwrap()
             .file_type()
             .is_symlink());
+    }
+
+    #[test]
+    fn provision_scoped_lines_parse_only_in_their_exact_form() {
+        assert_eq!(
+            parse_scoped(b"provision-scoped ballot:42\n"),
+            Some((b"ballot:42".to_vec(), None))
+        );
+        assert_eq!(
+            parse_scoped(b"provision-scoped ballot:42 7200\n"),
+            Some((b"ballot:42".to_vec(), Some(7200)))
+        );
+        for invalid in [
+            &b"provision-scoped ballot:42"[..],
+            b"provision-scoped\n",
+            b"provision-scoped  ballot:42\n",
+            b"provision-scoped ballot:42 0\n",
+            b"provision-scoped ballot:42 3601\n",
+            b"provision-scoped ballot:42 +3600\n",
+            b"provision-scoped ballot 42\n",
+            b"provision-scoped ballot:42 3600 extra\n",
+            b"provision-scoped \x7f\n",
+            b"provision-scoped ballot:42\nprovision\n",
+            b"provision\n",
+        ] {
+            assert_eq!(
+                parse_scoped(invalid),
+                None,
+                "{:?}",
+                String::from_utf8_lossy(invalid)
+            );
+        }
+        // The longest scope with an expiry fits the request limit.
+        let longest = format!("provision-scoped {} 3600\n", "a".repeat(128));
+        assert!(longest.len() <= REQUEST_LIMIT);
+        assert!(parse_scoped(longest.as_bytes()).is_some());
+    }
+
+    #[test]
+    fn scoped_replies_are_checked_before_display() {
+        let code = "A".repeat(43);
+        assert_eq!(
+            validate_scoped_response(format!("ok {code}\n").as_bytes()),
+            Ok((code.clone(), None))
+        );
+        assert_eq!(
+            validate_scoped_response(format!("ok {code} 7200\n").as_bytes()),
+            Ok((code.clone(), Some(7200)))
+        );
+        for bad in [
+            format!("ok {}\n", "A".repeat(42)),
+            format!("ok {code} 0\n"),
+            format!("ok {code} 3601\n"),
+            format!("ok {code} 7200 extra\n"),
+            format!("ok {code}"),
+            "error\n".to_owned(),
+            "refused unknown\n".to_owned(),
+        ] {
+            assert_eq!(
+                validate_scoped_response(bad.as_bytes()),
+                Err(SCOPED_ERROR),
+                "{bad}"
+            );
+        }
+        assert_eq!(
+            validate_scoped_response(b"refused metadata-off\n"),
+            Err(SCOPED_METADATA_OFF)
+        );
+        assert_eq!(
+            validate_scoped_response(b"refused expiry-out-of-range\n"),
+            Err(SCOPED_EXPIRY_RANGE)
+        );
+    }
+
+    #[tokio::test]
+    async fn scoped_live_invitation_buys_exactly_its_scope_under_app_admission_rules() {
+        let _spawn_guard = crate::SPAWN_LOCK.read().await;
+        let (dir, store) = setup();
+        let listener = ControlListener::bind(dir.path()).unwrap();
+        // A zero lifetime cap: the code does not expire, and an explicit expiry is refused.
+        let server = tokio::spawn(listener.serve(store.clone(), None, ScopedPolicy::new(true, 0)));
+        let (code, expires) = provision_scoped_live(dir.path(), "ballot:42", None)
+            .await
+            .unwrap();
+        assert_eq!(expires, None);
+        let at = app_admission::now_seconds().unwrap();
+        assert!(!store.consume_scoped(&code, b"ballot:43", at).unwrap());
+        assert!(!store.consume(&code, at).unwrap());
+        assert!(store.consume_scoped(&code, b"ballot:42", at).unwrap());
+        assert!(!store.consume_scoped(&code, b"ballot:42", at).unwrap());
+        let hour = (at as u64) / 3600 * 3600 + 3 * 3600;
+        assert_eq!(
+            provision_scoped_live(dir.path(), "ballot:42", Some(hour)).await,
+            Err(SCOPED_NEEDS_LIFETIME)
+        );
+        // The client checks the scope and expiry format before it connects.
+        assert_eq!(
+            provision_scoped_live(dir.path(), "bad scope", None).await,
+            Err(SCOPE_ARGUMENT)
+        );
+        assert_eq!(
+            provision_scoped_live(dir.path(), "ballot:42", Some(3601)).await,
+            Err(EXPIRES_ARGUMENT)
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn scoped_live_invitation_takes_the_default_or_an_explicit_expiry_within_the_cap() {
+        let _spawn_guard = crate::SPAWN_LOCK.read().await;
+        let (dir, store) = setup();
+        let listener = ControlListener::bind(dir.path()).unwrap();
+        // A three-hour cap: the default expiry falls between one hour and three hours from now.
+        let server = tokio::spawn(listener.serve(store.clone(), None, ScopedPolicy::new(true, 3)));
+        let before = app_admission::now_seconds().unwrap() as u64;
+        let (_, default) = provision_scoped_live(dir.path(), "ballot:42", None)
+            .await
+            .unwrap();
+        let default = default.expect("a capped scoped code has an expiry");
+        let after = app_admission::now_seconds().unwrap() as u64;
+        assert_eq!(default % 3600, 0);
+        assert!(default >= before + 3600 && default <= after + 10800);
+        // An explicit whole hour inside the window is used as given. The first whole hour at least an
+        // hour and a minute away keeps a clock tick from pushing it outside the window.
+        let explicit = (before + 3660).div_ceil(3600) * 3600;
+        assert_eq!(
+            provision_scoped_live(dir.path(), "ballot:42", Some(explicit))
+                .await
+                .unwrap()
+                .1,
+            Some(explicit)
+        );
+        // Ten hours ahead is past the three-hour cap.
+        assert_eq!(
+            provision_scoped_live(dir.path(), "ballot:42", Some(before / 3600 * 3600 + 36000))
+                .await,
+            Err(SCOPED_EXPIRY_RANGE)
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn scoped_live_invitation_is_refused_when_metadata_is_off() {
+        let _spawn_guard = crate::SPAWN_LOCK.read().await;
+        let (dir, store) = setup();
+        let listener = ControlListener::bind(dir.path()).unwrap();
+        let server = tokio::spawn(listener.serve(store, None, ScopedPolicy::new(false, 2)));
+        assert_eq!(
+            provision_scoped_live(dir.path(), "ballot:42", None).await,
+            Err(SCOPED_METADATA_OFF)
+        );
+        // An unscoped invitation is unaffected by the scoped policy.
+        assert!(provision_live(dir.path()).await.is_ok());
+        server.abort();
     }
 }

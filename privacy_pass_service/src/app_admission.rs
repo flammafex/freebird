@@ -530,7 +530,7 @@ pub(crate) fn bearer_key(headers: &HeaderMap) -> Option<[u8; 32]> {
 /// Reads the optional `Freebird-Scope` header. One valid scope of 1 to 128 visible ASCII
 /// characters is accepted; a repeated, empty, or invalid header is refused, so that a mistake
 /// cannot silently yield an unscoped code.
-fn requested_scope(headers: &HeaderMap) -> std::result::Result<Option<Vec<u8>>, ()> {
+pub(crate) fn requested_scope(headers: &HeaderMap) -> std::result::Result<Option<Vec<u8>>, ()> {
     let mut values = headers.get_all("freebird-scope").iter();
     let Some(first) = values.next() else {
         return Ok(None);
@@ -550,14 +550,7 @@ fn requested_expiry(headers: &HeaderMap, enabled: bool) -> std::result::Result<O
         return Err(());
     }
     let text = first.to_str().map_err(|_| ())?;
-    if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_digit()) {
-        return Err(());
-    }
-    let expires: u64 = text.parse().map_err(|_| ())?;
-    if expires == 0 || !expires.is_multiple_of(3600) {
-        return Err(());
-    }
-    Ok(Some(expires))
+    parse_expiry(text).map(Some).ok_or(())
 }
 
 fn expiry_for(now: u64, max: u64, explicit: Option<u64>) -> Option<u64> {
@@ -572,6 +565,102 @@ fn expiry_for(now: u64, max: u64, explicit: Option<u64>) -> Option<u64> {
         }
     });
     (expires >= min && expires <= limit && expires.is_multiple_of(3600)).then_some(expires)
+}
+
+/// The Issuer's scoped-code settings: whether it serves type `0xDA7A`, and its lifetime cap in
+/// seconds (0 for none). App admission, the operator's live command, and the puzzle apply them alike.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ScopedPolicy {
+    enabled: bool,
+    max_token_lifetime: u64,
+}
+
+impl ScopedPolicy {
+    /// `enabled` is whether public metadata is on. `max_token_lifetime_hours` is the configured cap.
+    pub fn new(enabled: bool, max_token_lifetime_hours: u64) -> Self {
+        Self {
+            enabled,
+            max_token_lifetime: max_token_lifetime_hours.saturating_mul(3600),
+        }
+    }
+
+    pub(crate) fn enabled(&self) -> bool {
+        self.enabled
+    }
+}
+
+/// Why a scoped code's explicit expiry was refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExpiryRefusal {
+    /// An explicit expiry needs a lifetime cap, because without one scoped codes do not expire.
+    NeedsLifetime,
+    /// The expiry is not a whole hour between one hour from now and the lifetime cap.
+    OutOfRange,
+}
+
+/// The expiry of a scoped code under the shared rules. Without a lifetime cap (`max == 0`) the code
+/// does not expire, and an explicit expiry is refused. With a cap, the code takes `explicit`, or the
+/// default expiry when none is given: the end of the UTC day if that is at least an hour away, or
+/// else the last whole hour before the cap.
+pub(crate) fn scoped_expiry(
+    now: u64,
+    max: u64,
+    explicit: Option<u64>,
+) -> std::result::Result<Option<u64>, ExpiryRefusal> {
+    if max == 0 {
+        return match explicit {
+            Some(_) => Err(ExpiryRefusal::NeedsLifetime),
+            None => Ok(None),
+        };
+    }
+    expiry_for(now, max, explicit)
+        .map(Some)
+        .ok_or(ExpiryRefusal::OutOfRange)
+}
+
+/// Parses a decimal expiry that is a nonzero whole hour. Only ASCII digits are accepted.
+pub fn parse_expiry(text: &str) -> Option<u64> {
+    if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    let expires: u64 = text.parse().ok()?;
+    (expires != 0 && expires.is_multiple_of(3600)).then_some(expires)
+}
+
+/// Why a scoped code was not provisioned.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum ScopedError {
+    /// Public metadata is off, so the Issuer does not serve type `0xDA7A`.
+    MetadataOff,
+    Scope,
+    Expiry(ExpiryRefusal),
+    Unavailable,
+}
+
+/// Provisions one scoped code under the shared rules and returns it with its expiry, if any.
+/// The live operator command, the scoped puzzle, and app admission all call this or its parts.
+pub(crate) fn provision_scoped(
+    store: &AdmissionStore,
+    policy: ScopedPolicy,
+    now: i64,
+    scope: &[u8],
+    explicit: Option<u64>,
+) -> std::result::Result<(String, Option<u64>), ScopedError> {
+    if !policy.enabled {
+        return Err(ScopedError::MetadataOff);
+    }
+    if !valid_scope(scope) {
+        return Err(ScopedError::Scope);
+    }
+    let clock = u64::try_from(now).map_err(|_| ScopedError::Unavailable)?;
+    let expires =
+        scoped_expiry(clock, policy.max_token_lifetime, explicit).map_err(ScopedError::Expiry)?;
+    let code = match expires {
+        Some(expires) => store.provision_scoped_until(now, scope, expires),
+        None => store.provision_scoped(now, scope),
+    }
+    .map_err(|_| ScopedError::Unavailable)?;
+    Ok((code, expires))
 }
 
 async fn admission(State(app): State<Arc<AppAdmission>>, request: Request) -> Response {
@@ -614,17 +703,14 @@ async fn admission_with_clock(
     let result = tokio::task::spawn_blocking(move || {
         let _permit = permit;
         let now = clock().ok_or(Refusal::Unavailable)?;
-        let expires = if scope.is_some() && app.max_token_lifetime > 0 {
-            Some(
-                expiry_for(
-                    u64::try_from(now).map_err(|_| Refusal::Unavailable)?,
-                    app.max_token_lifetime,
-                    explicit,
-                )
-                .ok_or(Refusal::BadRequest)?,
+        let expires = match scope {
+            Some(_) => scoped_expiry(
+                u64::try_from(now).map_err(|_| Refusal::Unavailable)?,
+                app.max_token_lifetime,
+                explicit,
             )
-        } else {
-            None
+            .map_err(|_| Refusal::BadRequest)?,
+            None => None,
         };
         let code = match expires {
             Some(_) => app.issue_for(&key_hash, scope.as_deref(), expires, now)?,
@@ -1298,5 +1384,49 @@ mod tests {
         // Omitting the application route leaves the endpoint unrouted, so requests return HTTP 404.
         let response = plain.clone().call(post(Some(&bearer(&key)))).await.unwrap();
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[test]
+    fn scoped_expiry_rules_are_deterministic() {
+        let base: u64 = 10 * 86_400;
+        // Without a lifetime cap, a scoped code does not expire, and an explicit expiry is refused.
+        assert_eq!(scoped_expiry(base + 100, 0, None), Ok(None));
+        assert_eq!(
+            scoped_expiry(base + 100, 0, Some(base + 5 * 3600)),
+            Err(ExpiryRefusal::NeedsLifetime)
+        );
+        // Default: the last whole hour before a two-hour cap, when the end of the day is too close.
+        assert_eq!(scoped_expiry(base + 100, 7200, None), Ok(Some(base + 7200)));
+        // Default: the end of the UTC day when it is at least an hour away.
+        assert_eq!(
+            scoped_expiry(base + 40_000, 2 * 86_400, None),
+            Ok(Some(base + 2 * 86_400))
+        );
+        // Explicit: a whole hour between one hour from now and the cap is used as given.
+        assert_eq!(
+            scoped_expiry(base + 100, 7200, Some(base + 7200)),
+            Ok(Some(base + 7200))
+        );
+        // Explicit: outside the window, not a whole hour, or past the clock's range is refused.
+        for explicit in [base + 3600, base + 10_800, base + 7201] {
+            assert_eq!(
+                scoped_expiry(base + 100, 7200, Some(explicit)),
+                Err(ExpiryRefusal::OutOfRange),
+                "{explicit}"
+            );
+        }
+        assert_eq!(
+            scoped_expiry(u64::MAX - 100, 7200, None),
+            Err(ExpiryRefusal::OutOfRange)
+        );
+    }
+
+    #[test]
+    fn expiry_text_accepts_only_nonzero_whole_hours_in_digits() {
+        assert_eq!(parse_expiry("3600"), Some(3600));
+        assert_eq!(parse_expiry("03600"), Some(3600));
+        for invalid in ["", "0", "3601", "+3600", "-3600", "3600 ", "1e3"] {
+            assert_eq!(parse_expiry(invalid), None, "{invalid}");
+        }
     }
 }

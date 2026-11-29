@@ -36,7 +36,7 @@ Usage:
   freebird-privacy-pass-service init-issuer-pow <issuer-state-dir>
   freebird-privacy-pass-service init-issuer-app-admission <issuer-state-dir>
   freebird-privacy-pass-service provision <issuer-state-dir>
-  freebird-privacy-pass-service provision-live <issuer-state-dir>
+  freebird-privacy-pass-service provision-live <issuer-state-dir> [--scope <scope> [--expires <unix>]]
   freebird-privacy-pass-service app-add <issuer-state-dir> <name> <daily-cap>
   freebird-privacy-pass-service app-revoke <issuer-state-dir> <name>
   freebird-privacy-pass-service app-cap <issuer-state-dir> <name> <daily-cap>
@@ -101,6 +101,16 @@ key once on stdout: store it securely; the Issuer keeps only its digest. Each
 application gets an admission cap per UTC day. app-* commands use a running
 Issuer's control socket, or run offline only when the Issuer is stopped.
 recover-issuer-admission revokes EVERY application; re-add them with new keys.
+provision-live asks the running Issuer over its control socket for one invitation and
+prints the code on stdout. With --scope, the invitation buys one type 0xDA7A token for
+exactly that scope: 1 to 128 visible ASCII characters with no spaces. That needs public
+metadata on the Issuer. --expires <unix> is a whole hour in Unix seconds. It needs
+max_token_lifetime_hours above 0, and it must fall between one hour from now and that
+cap. Without --expires, a scoped invitation takes the Issuer's default expiry when the cap
+is set, and otherwise does not expire. Output: the code on the first line of stdout, and
+the expiry in Unix seconds on a second line when the code expires. Unscoped output is one
+line, as before.
+provision works offline, and it has no configuration, so it issues unscoped invitations only.
 Initialization requires a fresh directory;
 partial failures are never reset automatically.";
 
@@ -186,6 +196,17 @@ fn app_clients(dir: &Path) -> Result<Option<Arc<AppClients>>> {
 
 const APP_STATE: &str =
     "cannot open app admission state (invalid, missing, or already owned); stop issuer first";
+
+/// Prints a scoped invitation: the code on the first line, and its expiry in Unix seconds on a second
+/// line when it has one. The live Issuer decides the scope and expiry rules.
+async fn provision_scoped_command(dir: &str, scope: &str, expires: Option<u64>) -> Result<()> {
+    let (code, expiry) = control::provision_scoped_live(Path::new(dir), scope, expires).await?;
+    let text = match expiry {
+        Some(expiry) => format!("{code}\n{expiry}\n"),
+        None => format!("{code}\n"),
+    };
+    print_app(&text)
+}
 
 fn print_app(text: &str) -> Result<()> {
     let mut stdout = io::stdout().lock();
@@ -620,7 +641,12 @@ async fn serve_issuer(run: IssuerRun<'_>) -> Result<()> {
     };
     let pow = if pow_on {
         Some(Arc::new(
-            Pow::open(dir, store.clone()).map_err(|_| POW_STATE)?,
+            Pow::open(dir, store.clone())
+                .map_err(|_| POW_STATE)?
+                .with_scoped_policy(app_admission::ScopedPolicy::new(
+                    metadata_on,
+                    run.max_token_lifetime_hours,
+                )),
         ))
     } else {
         None
@@ -640,7 +666,10 @@ async fn serve_issuer(run: IssuerRun<'_>) -> Result<()> {
     let control = ControlListener::bind(dir).map_err(|_| "cannot bind issuer control socket")?;
     tokio::select! {
         result = serve(router, run.bind) => result,
-        result = control.serve(store, clients) =>
+        result = control.serve(store, clients, app_admission::ScopedPolicy::new(
+            metadata_on,
+            run.max_token_lifetime_hours,
+        )) =>
             result.map_err(|_| "issuer control server failed"),
     }
 }
@@ -1669,6 +1698,15 @@ async fn run(args: &[String]) -> Result<()> {
             writeln!(stdout, "{invitation}")
                 .and_then(|()| stdout.flush())
                 .map_err(|_| "invitation output failed; no automatic retry")
+        }
+        [command, dir, flag, scope] if command == "provision-live" && flag == "--scope" => {
+            provision_scoped_command(dir, scope, None).await
+        }
+        [command, dir, flag, scope, expires_flag, expires]
+            if command == "provision-live" && flag == "--scope" && expires_flag == "--expires" =>
+        {
+            let expires = app_admission::parse_expiry(expires).ok_or(control::EXPIRES_ARGUMENT)?;
+            provision_scoped_command(dir, scope, Some(expires)).await
         }
         [command, dir] if command == "provision-live" => {
             let invitation = control::provision_live(Path::new(dir)).await?;

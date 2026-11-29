@@ -126,3 +126,73 @@ test('send: a caller abort surfaces as aborted, not as a timeout', async () => {
   await assert.rejects(send('access', new URL(`${ISSUER}/x`), { signal: controller.signal }, config),
     error => error.reason === 'aborted');
 });
+
+// A solved payload with the given puzzle `data`, encoded as the Issuer's standard base64 JSON.
+const solvedPayload = data => Buffer.from(JSON.stringify({
+  challenge: { parameters: data === undefined ? {} : { data } },
+  solution: {},
+})).toString('base64');
+const scoped = scope => solvedPayload({ scope });
+
+test('admissionFromPow with a scope: returns the scoped code, its scope, and its expiry when it has one', async () => {
+  const { calls, fetch } = recorder(Response.json({ admission: code, scope: 'ballot:42', expires: 7200 }));
+  const payload = scoped('ballot:42');
+  assert.deepEqual(await admissionFromPow(ISSUER, payload, { fetch, scope: 'ballot:42' }),
+    { admission: code, scope: 'ballot:42', expires: 7200 });
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].init.body, JSON.stringify({ payload }));
+});
+
+test('admissionFromPow with a scope: a code without an expiry has no expires member', async () => {
+  const { fetch } = recorder(Response.json({ admission: code, scope: 'ballot:42' }));
+  const result = await admissionFromPow(ISSUER, scoped('ballot:42'), { fetch, scope: 'ballot:42' });
+  assert.deepEqual(result, { admission: code, scope: 'ballot:42' });
+  assert.equal('expires' in result, false);
+});
+
+test('admissionFromPow with a scope: a reply for another scope or a malformed expiry is a protocol error', async () => {
+  for (const body of [
+    { admission: code },
+    { admission: code, scope: 'ballot:43' },
+    { admission: code, scope: 'ballot:42', expires: 3601 },
+    { admission: code, scope: 'ballot:42', expires: 0 },
+    { admission: code, scope: 'ballot:42', expires: '7200' },
+  ]) {
+    const { fetch } = recorder(Response.json(body));
+    await assert.rejects(admissionFromPow(ISSUER, scoped('ballot:42'), { fetch, scope: 'ballot:42' }), error => {
+      assert.ok(error instanceof FreebirdError);
+      assert.equal(error.reason, 'protocol');
+      assert.equal(error.message.includes(code), false);
+      return true;
+    });
+  }
+});
+
+test('admissionFromPow with a scope: a payload solved for another scope is refused before any request', async () => {
+  const { calls, fetch } = recorder(Response.json({ admission: code, scope: 'ballot:42' }));
+  for (const payload of [
+    scoped('ballot:43'),
+    solvedPayload(undefined),
+    solvedPayload({ scope: 'ballot:42', extra: 1 }),
+    solvedPayload({ scope: 42 }),
+    'not base64 json!',
+    Buffer.from('null').toString('base64'),
+  ]) {
+    await assert.rejects(admissionFromPow(ISSUER, payload, { fetch, scope: 'ballot:42' }), TypeError);
+  }
+  assert.equal(calls.length, 0);
+});
+
+test('admissionFromPow with a scope: a malformed scope option is refused before any request', async () => {
+  const { calls, fetch } = recorder(Response.json({ admission: code, scope: 'ballot:42' }));
+  for (const scope of ['', 'bad scope', 'ü', 'x'.repeat(129), 42]) {
+    await assert.rejects(admissionFromPow(ISSUER, scoped(scope), { fetch, scope }), TypeError);
+  }
+  assert.equal(calls.length, 0);
+});
+
+test('admissionFromPow without a scope: an unscoped payload still returns the code string', async () => {
+  const { calls, fetch } = recorder(Response.json({ admission: code }));
+  assert.equal(await admissionFromPow(ISSUER, solvedPayload(undefined), { fetch }), code);
+  assert.equal(calls.length, 1);
+});

@@ -120,13 +120,16 @@ def main():
                             require(headers.get("access-control-allow-origin") == allowed, "preflight origin")
                             require(headers.get("access-control-allow-methods") == "GET, POST", "preflight methods")
                             require(headers.get("access-control-allow-headers") ==
-                                    "Content-Type, Freebird-Admission, Authorization", "preflight headers")
+                                    "Content-Type, Freebird-Admission, Authorization, Freebird-Scope",
+                                    "preflight headers")
                             require(headers.get("access-control-max-age") == "600", "preflight max-age")
                         else:
                             require("access-control-allow-origin" not in headers, "other origin allowed")
 
             phase = "initialization"
             cli("init-issuer", issuer)
+            # Public metadata enables scoped puzzles. Its key takes about 17 seconds to generate.
+            cli("init-issuer-public-metadata", issuer)
             phase = "browser origin without puzzle state"
             number = port()
             start([*arguments_for(number), allowed], "issuer-before-pow.diagnostic")
@@ -206,6 +209,40 @@ def main():
             status, headers, _ = request(number, "GET", paths[2], origin="https://other.example")
             require(status == 200 and "access-control-allow-origin" not in headers, "other origin CORS")
             require(child.poll() is None, "issuer stopped serving")
+            phase = "scoped challenge and admission"
+            # The scope travels in a header because nginx's puzzle location refuses query strings.
+            status, headers, scoped_bytes = request(number, "GET", paths[0],
+                                                    headers={"Freebird-Scope": "ballot:42"})
+            require(status == 200 and headers.get("cache-control") == "no-store", "scoped challenge")
+            require(headers.get("access-control-allow-origin") == allowed, "scoped challenge CORS")
+            scoped_challenge = json.loads(scoped_bytes)
+            require(scoped_challenge["parameters"].get("data") == {"scope": "ballot:42"},
+                    "scoped challenge does not bind its scope")
+            require(request(number, "GET", paths[0],
+                            headers={"Freebird-Scope": "bad scope"})[0] == 400,
+                    "malformed scope accepted")
+            scoped_payload = run(["cargo", "run", "--locked", "-q", "-p",
+                                  "freebird-privacy-pass-service", "--example", "pow_solve",
+                                  "--release"], input_bytes=scoped_bytes).strip()
+            secrets.append(scoped_payload)
+            scoped_submission = json.dumps({"payload": scoped_payload.decode()}).encode()
+            status, headers, response = request(number, "POST", paths[1], scoped_submission,
+                                                headers={"Content-Type": "application/json"})
+            require(status == 200 and headers.get("cache-control") == "no-store", "scoped admission")
+            value = json.loads(response)
+            require(value.get("scope") == "ballot:42" and "expires" not in value,
+                    "scoped admission reply")
+            scoped_code = value["admission"]
+            secrets.append(scoped_code.encode())
+            require(request(number, "POST", paths[1], scoped_submission,
+                            headers={"Content-Type": "application/json"})[0] == 403,
+                    "scoped replay accepted")
+            # A scoped code buys only its scope, so unscoped issuance refuses it.
+            require(request(number, "POST", paths[3], body,
+                            headers={"Content-Type": "application/private-token-request",
+                                     "Freebird-Admission": scoped_code})[0] == 403,
+                    "scoped admission accepted without its scope")
+            require(child.poll() is None, "issuer stopped serving")
             phase = "without browser origin"
             stop()
             number = port()
@@ -228,7 +265,8 @@ def main():
             require(not any(secret in captured for secret in secrets),
                     "PoW test failed: sensitive diagnostics detected; contents suppressed")
     print("PoW: ALTCHA solved; admission accepted once; replay refused; "
-          "single-origin CORS; puzzle routes absent without state; "
+          "scoped puzzle admitted once for its scope; single-origin CORS; "
+          "puzzle routes absent without state; "
           "no CORS without browser origin; diagnostics secret-free.")
 
 

@@ -58,6 +58,8 @@ def main():
         try:
             issuer = tmp / "issuer"
             run(["init-issuer", issuer])
+            # Public metadata turns on scoped invitations. Its key takes about 17 seconds to generate.
+            run(["init-issuer-public-metadata", issuer])
             require(stat.S_IMODE(issuer.stat().st_mode) == 0o700, "state must be private")
             status = run(["issuer-key-status", issuer])
             match = re.search(rb"^active ([0-9a-f]{64}) ", status, re.MULTILINE)
@@ -108,6 +110,20 @@ def main():
             require(live_status in (200, 500), "live invitation did not pass admission")
             require(issue(number, secrets[0], body) == 403, "live invitation was reusable")
             require(child.poll() is None, "issuer stopped serving")
+            phase = "scoped live provisioning"
+            scoped = run(["provision-live", issuer, "--scope", "ballot:42"])
+            require(re.fullmatch(rb"[A-Za-z0-9_-]{43}\n", scoped) is not None,
+                    "invalid scoped invitation output")
+            secrets.append(scoped[:-1])
+            # The positional Issuer has no lifetime cap, so a scoped code does not expire: there is no
+            # second line, and an explicit expiry is refused. A malformed scope fails before connecting.
+            run(["provision-live", issuer, "--scope", "ballot:42", "--expires", "3600"],
+                succeeds=False)
+            run(["provision-live", issuer, "--scope", "bad scope"], succeeds=False)
+            # A scoped code buys only its scope, so unscoped issuance refuses it.
+            require(issue(number, scoped[:-1], body) == 403,
+                    "scoped invitation accepted without its scope")
+            require(child.poll() is None, "issuer stopped serving")
         except (RuntimeError, OSError, ValueError, subprocess.SubprocessError):
             raise RuntimeError(f"live provisioning failed during {phase}; diagnostics suppressed") from None
         finally:
@@ -125,7 +141,8 @@ def main():
             require(not any(secret in captured for secret in secrets),
                     "live provisioning failed: sensitive diagnostics detected; contents suppressed")
     print("Live provisioning: two distinct invitations; offline lock enforced; "
-          "issuance admission accepted once; diagnostics secret-free.")
+          "issuance admission accepted once; scoped invitation refused without its scope; "
+          "diagnostics secret-free.")
 
 
 if __name__ == "__main__":
