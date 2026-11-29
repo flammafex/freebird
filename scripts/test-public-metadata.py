@@ -40,8 +40,8 @@ def main():
         require(len(os.fsencode(tmp / "issuer-state/control.sock")) < 104,
                 "temporary base too long for control socket")
 
-        def run(args, data=b"", timeout=600, succeeds=True):
-            result = subprocess.run(list(map(str, args)), cwd=root, input=data,
+        def run(args, data=b"", timeout=600, succeeds=True, cwd=None):
+            result = subprocess.run(list(map(str, args)), cwd=cwd or root, input=data,
                                     capture_output=True, timeout=timeout)
             diagnostics.append(result.stderr)
             require((result.returncode == 0) == succeeds,
@@ -162,6 +162,23 @@ def main():
             require(output == b"public metadata: issuance 200; finalization ok\n"
                     b"public metadata: redemption 200; replay 401\n", "interop status mismatch")
             print("public metadata interop: passed", flush=True)
+
+            phase = "go interop"
+
+            def write_code(path, code):
+                fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                with os.fdopen(fd, "w") as stream:
+                    stream.write(code + "\n")
+
+            go_code = tmp / "go-code"
+            write_code(go_code, admission("ballot:42"))
+            output = run(["go", "run", ".", "metadata", f"http://127.0.0.1:{issuer_port}",
+                          f"http://127.0.0.1:{origin_port}/private-token/protected",
+                          go_code, "ballot:42"], cwd=root / "interop/go")
+            require(output == b"Go public metadata: issuance 200; finalization ok\n"
+                    b"Go public metadata: redemption 200; replay 401\n",
+                    "go interop status mismatch")
+            print("public metadata go interop: passed", flush=True)
 
             phase = "issuer checks"
 
@@ -325,6 +342,16 @@ def main():
                     b"public metadata: issuance 200; finalization ok\n"
                     b"public metadata: redemption 200; replay 401\n",
                     "fetch-ahead interop status mismatch")
+            phase = "fetch-ahead go interop"
+            go_code = fetch / "go-code"
+            write_code(go_code, expiring_code(expiry)["admission"])
+            output = run(["go", "run", ".", "metadata", f"http://127.0.0.1:{issuer_port}",
+                          f"http://127.0.0.1:{origin_port}/private-token/protected",
+                          go_code, "ballot:7", str(expiry)], cwd=root / "interop/go")
+            require(output == b"Go public metadata: fixed challenge ok\n"
+                    b"Go public metadata: issuance 200; finalization ok\n"
+                    b"Go public metadata: redemption 200; replay 401\n",
+                    "fetch-ahead go interop status mismatch")
             phase = "fetch-ahead issuer checks"
             entry = next(e for e in directory_keys()
                          if e["token-type"] == 55930 and "not-before" not in e)
