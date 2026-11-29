@@ -757,10 +757,14 @@ fn remove_block(text: &str, start: &str, end: &str) -> Result<String> {
 
 const POW_ZONE: &str = "limit_req_zone $binary_remote_addr zone=freebird_pow:10m rate=10r/m;\n";
 const APP_ZONE: &str = "limit_req_zone $binary_remote_addr zone=freebird_app:10m rate=60r/m;\n";
+const CREDIT_ZONE: &str =
+    "limit_req_zone $binary_remote_addr zone=freebird_credit:10m rate=30r/m;\n";
 const POW_LOCATION: &str = "    location ^~ /freebird/pow/ {\n";
 const APP_LOCATION: &str = "    # Application servers request admission with an empty `POST`. The endpoint does not allow CORS.\n    location = /freebird/app/admission {\n";
 const REVERSE_LOCATION: &str = "    location = /freebird/app/reverse {\n";
 const CREDIT_LOCATION: &str = "    # A browser fetches the anonymous-credit challenge for the current epoch and credit key.\n    location = /freebird/credit/challenge {\n";
+const CREDIT_REFUND_LOCATION: &str = "    # A client collects the refund of an anonymous-credit spend whose response it lost.\n    location = /freebird/credit/refund {\n";
+const CREDIT_SETTLE_LOCATION: &str = "    # An application settles a held anonymous-credit spend with the amount it used.\n    # The endpoint does not allow CORS.\n    location = /freebird/app/credit/settle {\n";
 const STANDING_LOCATION: &str = "    # A browser or app fetches the standing-token challenge for one application.\n    location ^~ /freebird/standing/ {\n";
 const BLOCK_END: &str = "\n    }\n";
 
@@ -784,13 +788,14 @@ pub fn render_nginx(config: &Config, source: &str) -> Result<String> {
     let issuer = PublicName::parse(&config.issuer_name)?;
     let origin = PublicName::parse(&config.origin_name)?;
     let mut text = TEMPLATE.to_owned();
-    let mut issuer_upstreams = 8;
+    let mut issuer_upstreams = 12;
     let origin_only = config.roles == Roles::Origin;
     if origin_only {
         // An Origin-only host serves no Issuer, so it drops both Issuer server blocks and the
         // rate-limit zones that only Issuer routes use. The demo's CSP still names the Issuer.
         text = replace(&text, POW_ZONE, "", 1)?;
         text = replace(&text, APP_ZONE, "", 1)?;
+        text = replace(&text, CREDIT_ZONE, "", 1)?;
         let blocks: Vec<&str> = text.split("\nserver {\n").collect();
         let kept: Vec<&str> = blocks
             .iter()
@@ -805,6 +810,8 @@ pub fn render_nginx(config: &Config, source: &str) -> Result<String> {
             "nginx template changed: expected two Issuer server blocks"
         );
         text = kept.join("\nserver {\n");
+        // The commented credit example names the Issuer's loopback listener, so this host drops it.
+        text = remove_block(&text, "# BEGIN credit example\n", "# END credit example\n")?;
         issuer_upstreams = 0;
     } else if !config.pow {
         text = replace(&text, POW_ZONE, "", 1)?;
@@ -825,7 +832,13 @@ pub fn render_nginx(config: &Config, source: &str) -> Result<String> {
         issuer_upstreams -= 1;
     }
     if !origin_only && config.credit_amount == 0 {
+        text = replace(&text, CREDIT_ZONE, "", 1)?;
         text = remove_block(&text, CREDIT_LOCATION, BLOCK_END)?;
+        text = remove_block(&text, CREDIT_REFUND_LOCATION, BLOCK_END)?;
+        issuer_upstreams -= 2;
+    }
+    if !origin_only && (config.credit_amount == 0 || !config.app_admission) {
+        text = remove_block(&text, CREDIT_SETTLE_LOCATION, BLOCK_END)?;
         issuer_upstreams -= 1;
     }
     // A generic batch of `batch_size` requests needs a larger issuance body than one request.
@@ -1372,14 +1385,14 @@ mod standing_config_tests {
         assert!(!text.contains("/freebird/standing/"));
         assert!(!text.contains("standing-token challenge"));
         assert!(text.contains("/freebird/app/reverse"));
-        assert_eq!(text.matches("127.0.0.1:8081").count(), 5);
+        assert_eq!(text.matches("127.0.0.1:8081").count(), 7);
 
         settings.standing_tokens = true;
         let on = Config::from_settings(&settings, Path::new(".")).unwrap();
         let text = render_nginx(&on, "freebird.conf").unwrap();
         assert!(text.contains("location ^~ /freebird/standing/ {"));
         assert!(text.contains("# A browser or app fetches the standing-token challenge"));
-        assert_eq!(text.matches("127.0.0.1:8081").count(), 6);
+        assert_eq!(text.matches("127.0.0.1:8081").count(), 8);
     }
 }
 
@@ -1430,7 +1443,7 @@ mod credit_config_tests {
     }
 
     #[test]
-    fn credit_location_is_rendered_only_when_enabled() {
+    fn credit_locations_are_rendered_only_when_enabled() {
         let mut settings = Settings::new("issuer.test", "origin.test");
         settings.public_metadata = true;
         settings.app_admission = true;
@@ -1438,23 +1451,48 @@ mod credit_config_tests {
         settings.standing_tokens = true;
         let off = Config::from_settings(&settings, Path::new(".")).unwrap();
         let text = render_nginx(&off, "freebird.conf").unwrap();
-        assert!(!text.contains("/freebird/credit/challenge"));
-        assert!(!text.contains("anonymous-credit challenge"));
+        assert!(!text.contains("location = /freebird/credit/challenge {"));
+        assert!(!text.contains("location = /freebird/credit/refund {"));
+        assert!(!text.contains("location = /freebird/app/credit/settle {"));
+        assert!(!text.contains("zone=freebird_credit"));
         assert!(text.contains("/freebird/standing/"));
-        assert_eq!(text.matches("127.0.0.1:8081").count(), 6);
+        // Credits off removes the challenge, refund, and settle locations, leaving the two
+        // loopback lines of the commented example.
+        assert_eq!(text.matches("127.0.0.1:8081").count(), 8);
 
         settings.credit_amount = 100;
         let on = Config::from_settings(&settings, Path::new(".")).unwrap();
         let text = render_nginx(&on, "freebird.conf").unwrap();
         assert!(text.contains("location = /freebird/credit/challenge {"));
+        assert!(text.contains("location = /freebird/credit/refund {"));
+        assert!(text.contains("location = /freebird/app/credit/settle {"));
+        assert!(text.contains("limit_req zone=freebird_app burst=20 nodelay;"));
         assert!(text.contains("# A browser fetches the anonymous-credit challenge"));
-        // The challenge proxies to the Issuer like the other Issuer locations.
+        // The public refund endpoint has its own rate limit, which exists whenever credits do.
+        assert!(text.contains("zone=freebird_credit:10m rate=30r/m;"));
+        assert!(text.contains("limit_req zone=freebird_credit burst=10 nodelay;"));
+        assert_eq!(text.matches("127.0.0.1:8081").count(), 11);
+
+        // Without app admission, settlement is not served, but refunds still are.
+        settings.app_admission = false;
+        settings.reverse_max_tokens = 0;
+        settings.standing_tokens = false;
+        let no_app = Config::from_settings(&settings, Path::new(".")).unwrap();
+        let text = render_nginx(&no_app, "freebird.conf").unwrap();
+        assert!(text.contains("location = /freebird/credit/refund {"));
+        assert!(!text.contains("location = /freebird/app/credit/settle {"));
+        assert!(
+            text.contains("zone=freebird_credit:10m") && !text.contains("zone=freebird_app:10m")
+        );
         assert_eq!(text.matches("127.0.0.1:8081").count(), 7);
-        // Credits are issuer-only, so an Origin-only rendering never has the location.
+
+        // Credits are issuer-only, so an Origin-only rendering never has these locations.
         let origin =
             "roles = \"origin\"\nissuer_name = \"issuer.test\"\norigin_name = \"origin.test\"\n";
         let origin = Config::parse(origin, Path::new(".")).unwrap();
         let text = render_nginx(&origin, "freebird.conf").unwrap();
-        assert!(!text.contains("/freebird/credit/challenge"));
+        assert!(!text.contains("location = /freebird/credit/refund {"));
+        assert!(!text.contains("location = /freebird/credit/challenge {"));
+        assert!(!text.contains("limit_req_zone"));
     }
 }

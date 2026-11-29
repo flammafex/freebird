@@ -266,6 +266,17 @@ impl CreditPublicKey {
     }
 }
 
+/// Reads the nullifier from canonical spend-proof bytes without verifying the proof. Use it only to
+/// find a stored spend; the spend must still be verified before it is trusted.
+pub fn spend_nullifier(spend_proof_bytes: &[u8]) -> Result<[u8; 32], Error> {
+    let proof = decode_canonical(
+        spend_proof_bytes,
+        SpendProof::<CREDIT_BITS>::from_cbor,
+        SpendProof::<CREDIT_BITS>::to_cbor,
+    )?;
+    Ok(proof.nullifier().to_bytes())
+}
+
 /// Checks that `request_bytes` is a canonical issuance request whose proof verifies. The proof
 /// depends only on the public parameters, so a throwaway key does the check and the Issuer's
 /// secret is never used. Issuers call this before they consume admission.
@@ -637,6 +648,19 @@ mod tests {
         let mut padded = bytes.clone();
         padded.push(0);
         assert!(Credential::from_bytes(&padded).is_err());
+    }
+
+    #[test]
+    fn spend_nullifiers_match_the_verified_spend() {
+        let (params, sk, pk, ctx) = setup();
+        let credential = issued(&params, &sk, &pk, &ctx, 100);
+        let (spend, _) = credential.prove_spend(&params, 30).unwrap();
+        let (nullifier, _, _) = sk.verify_and_refund(&params, &spend, &ctx, 0).unwrap();
+        assert_eq!(spend_nullifier(&spend).unwrap(), nullifier);
+        assert_eq!(
+            spend_nullifier(&spend[..spend.len() - 1]),
+            Err(Error::Malformed)
+        );
     }
 
     #[test]

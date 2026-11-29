@@ -55,11 +55,11 @@ const CREDIT_RESPONSE_MEDIA: &str = "application/private-credential-response";
 
 /// What the Issuer needs to issue credits: the parameters for its name, the amount in each
 /// credential, the length of an epoch, and the Origin name that every credit challenge names.
-struct CreditIssuing {
-    params: CreditParams,
-    amount: u64,
-    epoch_seconds: u64,
-    origin_name: String,
+pub(crate) struct CreditIssuing {
+    pub(crate) params: CreditParams,
+    pub(crate) amount: u64,
+    pub(crate) epoch_seconds: u64,
+    pub(crate) origin_name: String,
 }
 
 pub struct Issuer {
@@ -73,10 +73,10 @@ pub struct Issuer {
     metadata_keys: Arc<Vec<MetadataSigningKey>>,
     /// Records the highest observed hour so that a clock rollback cannot select an older key.
     latch: AtomicU64,
-    admission: Arc<AdmissionStore>,
-    issuer_name: String,
+    pub(crate) admission: Arc<AdmissionStore>,
+    pub(crate) issuer_name: String,
     request_url: String,
-    signers: Arc<Semaphore>,
+    pub(crate) signers: Arc<Semaphore>,
     /// Every key with a start time, in start order, including retired keys. The published
     /// history lists the ones that have started.
     history: Vec<Entry>,
@@ -88,8 +88,10 @@ pub struct Issuer {
     /// The credit key series (token type 0xE5AD), when `credit_amount` is set. Its store stays
     /// locked while the issuer serves.
     _credit_store: Option<CreditKeyStore>,
-    credit_keys: Arc<Vec<CreditSigningKey>>,
-    credit: Option<CreditIssuing>,
+    pub(crate) credit_keys: Arc<Vec<CreditSigningKey>>,
+    pub(crate) credit: Option<CreditIssuing>,
+    /// The spend state for anonymous credits, opened at startup when credits are on.
+    pub(crate) credit_db: Option<Arc<crate::credit_spend::CreditDb>>,
 }
 
 impl Issuer {
@@ -273,6 +275,7 @@ impl Issuer {
             _credit_store: None,
             credit_keys: Arc::new(Vec::new()),
             credit: None,
+            credit_db: None,
         })
     }
 
@@ -319,7 +322,7 @@ impl Issuer {
     }
 
     /// The credit key selected at `now`, with the same latch as the other series.
-    fn selected_credit(&self, now: u64) -> Option<usize> {
+    pub(crate) fn selected_credit(&self, now: u64) -> Option<usize> {
         let hour = now / SECONDS_PER_HOUR;
         let effective = self.latch.fetch_max(hour, Ordering::SeqCst).max(hour);
         let hours: Vec<u64> = self
@@ -994,6 +997,7 @@ pub fn router(issuer: Arc<Issuer>) -> Router {
         .route("/freebird/key-history", get(key_history))
         .route("/freebird/standing/:name", get(standing_challenge))
         .route("/freebird/credit/challenge", get(credit_challenge))
+        .route("/freebird/credit/refund", post(crate::credit_spend::refund))
         .with_state(issuer)
 }
 
@@ -1743,6 +1747,7 @@ mod tests {
             _credit_store: None,
             credit_keys: Arc::new(Vec::new()),
             credit: None,
+            credit_db: None,
         };
         assert!(empty.directory_at(0).is_err());
         let code = adm.provision(0).unwrap();

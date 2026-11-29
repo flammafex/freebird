@@ -7,6 +7,7 @@ use freebird_privacy_pass_service::{
     browser::BrowserOrigin,
     config::{self, Config, Roles, Settings},
     control::{self, ControlListener},
+    credit_spend::{self, CreditDb},
     follow::{self, Follower},
     issuer::{self, Issuer},
     key_store::{CreditKeyStore, KeyState, KeyStore, MetadataKeyStore},
@@ -495,10 +496,14 @@ async fn serve_issuer(run: IssuerRun<'_>) -> Result<()> {
         return Err("config enables reverse issuance but its state is missing; run setup with reverse_max_tokens set");
     }
     if run.credit_amount > 0
-        && !dir
+        && !(dir
             .join("issuer-credit-keys.sqlite")
             .try_exists()
             .map_err(|_| "cannot inspect credit state")?
+            && dir
+                .join("credit.sqlite")
+                .try_exists()
+                .map_err(|_| "cannot inspect credit state")?)
     {
         return Err("config enables credit_amount but its state is missing; run setup with credit_amount set");
     }
@@ -542,6 +547,10 @@ async fn serve_issuer(run: IssuerRun<'_>) -> Result<()> {
             .map_err(|_| {
                 "cannot open credit issuer keys (invalid state, already owned, or no active key)"
             })?
+            .with_credit_spends(Arc::new(
+                CreditDb::open(dir)
+                    .map_err(|_| "cannot open credit spend state (invalid or already owned)")?,
+            ))
     } else {
         issuer
     };
@@ -580,6 +589,10 @@ async fn serve_issuer(run: IssuerRun<'_>) -> Result<()> {
             .with_batch_size(run.batch_size)
             .with_max_token_lifetime(run.max_token_lifetime_hours),
     );
+    // Spend routes stay off the browser-facing router: nginx's `auth_request` and an app's
+    // settlement reach them over loopback only.
+    let spending =
+        (run.credit_amount > 0).then(|| credit_spend::router(issuer.clone(), clients.clone()));
     let app = clients.clone().map(|clients| {
         Arc::new(
             AppAdmission::new(clients, store.clone())
@@ -618,6 +631,10 @@ async fn serve_issuer(run: IssuerRun<'_>) -> Result<()> {
     let router = issuer::with_app_admission(router, app);
     let router = match reverse {
         Some(reverse) => router.merge(reverse::router(reverse)),
+        None => router,
+    };
+    let router = match spending {
+        Some(spending) => router.merge(spending),
         None => router,
     };
     let control = ControlListener::bind(dir).map_err(|_| "cannot bind issuer control socket")?;
@@ -1342,6 +1359,8 @@ fn setup_both(path: &Path, config: &Config, created: bool) -> Result<()> {
     if config.credit_amount > 0 {
         CreditKeyStore::initialize_at(issuer.join("issuer-credit-keys.sqlite"), unix_now()?)
             .map_err(|_| "credit key initialization failed; partial state retained")?;
+        CreditDb::initialize(issuer)
+            .map_err(|_| "credit spend state initialization failed; partial state retained")?;
     }
     if config.public_metadata {
         eprintln!("Generating public metadata key; this can take a minute.");
@@ -1862,6 +1881,40 @@ mod tests {
             "{error}"
         );
         assert!(!dir.path().join("admission.sqlite").exists());
+    }
+
+    #[tokio::test]
+    async fn serving_refuses_credits_without_their_spend_state() {
+        use super::*;
+        let dir = tempfile::tempdir().unwrap();
+        // The keys exist, but the spend state does not, so the refusal comes from the second check.
+        freebird_privacy_pass_service::key_store::CreditKeyStore::initialize_at(
+            dir.path().join("issuer-credit-keys.sqlite"),
+            0,
+        )
+        .unwrap();
+        let run = IssuerRun {
+            dir: dir.path(),
+            name: "issuer.test",
+            request_url: "https://issuer.test/private-token/issue",
+            bind: "127.0.0.1:0".parse().unwrap(),
+            browser: None,
+            pow: Some(false),
+            app: Some(false),
+            public_metadata: Some(false),
+            batch_size: 1,
+            max_token_lifetime_hours: 0,
+            reverse_max_tokens: 0,
+            standing_tokens: false,
+            credit_amount: 5,
+            credit_epoch_days: 30,
+            origin_name: "origin.test",
+        };
+        let error = serve_issuer(run).await.err().unwrap().to_string();
+        assert!(
+            error.contains("run setup with credit_amount set"),
+            "{error}"
+        );
     }
 
     #[test]

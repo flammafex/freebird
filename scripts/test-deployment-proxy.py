@@ -84,7 +84,7 @@ def main():
             replace("listen 443 ssl;", f"listen 127.0.0.1:{tls} ssl;", 2)
             replace("(:80)?", f"(:{http})?", 2)
             replace("(:443)?", f"(:{tls})?", 2)
-            replace("127.0.0.1:8081", f"127.0.0.1:{issuer_port}", 8)
+            replace("127.0.0.1:8081", f"127.0.0.1:{issuer_port}", 12)
             # Replace one Origin address in active rules and two in the app-protection example.
             replace("127.0.0.1:8082", f"127.0.0.1:{origin_port}", 3)
             replace("/var/log/nginx/freebird-access.log", str(tmp / "access.log"), 1)

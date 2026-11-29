@@ -299,7 +299,7 @@ fn maintain(db: &Connection, keys: &[(u16, KeyRecord)], now: u64, fill: bool) ->
     Ok(())
 }
 
-fn refusal(error: Refusal) -> StatusCode {
+pub(crate) fn refusal(error: Refusal) -> StatusCode {
     match error {
         Refusal::Unauthorized => StatusCode::UNAUTHORIZED,
         Refusal::Capped { .. } => StatusCode::TOO_MANY_REQUESTS,
