@@ -225,6 +225,78 @@ def main():
                     "follower logged while disabled")
             stop_all()
             print("key follow disabled: passed")
+
+            phase = "live rotation without an Issuer restart"
+            live = tmp / "live"
+            live.mkdir()
+            live_config = live / "freebird.toml"
+            live_issuer_dir = live / "issuer-state"
+            live_origin_dir = live / "origin-state"
+            backups = live / "backups"
+            backups.mkdir()
+            run([binary, "setup", live_config], data=(
+                b"issuer.test\norigin.test\n\nn\nn\nissuer-state\norigin-state\n"))
+            live_issuer_port, live_origin_port = port(), port()
+            text = live_config.read_text()
+            text = set_value(text, "issuer_listen", f'"127.0.0.1:{live_issuer_port}"')
+            text = set_value(text, "origin_listen", f'"127.0.0.1:{live_origin_port}"')
+            text = set_value(text, "key_notice_hours", "2")
+            text = set_value(text, "follow_issuer", "true")
+            text = set_value(text, "backup_dir", f'"{backups}"')
+            live_config.write_text(text)
+            # Without a following origin, the new key could not reach the origin, so rotation refuses.
+            unfollowed = live / "freebird-unfollowed.toml"
+            unfollowed.write_text(set_value(text, "follow_issuer", "false"))
+            run([binary, "rotate-live", unfollowed], succeeds=False)
+            issuer, _ = start([binary, "serve-issuer", "--config", live_config], "issuer-live")
+            wait_ready(live_issuer_port, issuer)
+            origin, _ = start([binary, "serve-origin", "--config", live_config], "origin-live")
+            wait_ready(live_origin_port, origin)
+            rotated = run([binary, "rotate-live", live_config]).decode()
+            match = re.search(r"start at (\d+) \(Unix seconds\)", rotated)
+            require(match is not None, "rotate-live did not report its start time")
+            start_at = int(match.group(1))
+            require(issuer.poll() is None, "issuer stopped during the live rotation")
+            scheduled = re.search(rf"^scheduled ([0-9a-f]{{64}}) {start_at} - -$",
+                                  run([binary, "issuer-key-status-live", live_issuer_dir]).decode(),
+                                  re.MULTILINE)
+            require(scheduled is not None, "live status lacks the scheduled key")
+            live_new = scheduled.group(1)
+            status, document = http_get(live_issuer_port, DIRECTORY)
+            require(status == 200, "directory status mismatch")
+            keys = json.loads(document)["token-keys"]
+            require(key_id(keys[0]) == live_new and keys[0].get("not-before") == start_at,
+                    "directory must list the live key first with its start time")
+            # The following origin checks the directory at startup, so restart it to see the new key.
+            origin.terminate()
+            origin.wait(timeout=10)
+            origin, origin_log = start([binary, "serve-origin", "--config", live_config],
+                                       "origin-live-install")
+            wait_ready(live_origin_port, origin)
+            wait_line(origin, origin_log, rf"key follower: installed key {live_new} "
+                      rf"announced by the Issuer to start at {start_at}")
+            origin.terminate()
+            origin.wait(timeout=10)
+            require(issuer.poll() is None, "issuer stopped before the origin was stopped")
+            origin_text = run([binary, "origin-key-status", live_origin_dir]).decode()
+            require(re.search(rf"^installed {live_new} {start_at} - -$", origin_text, re.MULTILINE),
+                    "origin status lacks the live key with the same start time")
+            again = run([binary, "rotate-live", live_config]).decode()
+            require(f"start at {start_at} (Unix seconds)" in again,
+                    "a repeated rotate-live must keep the pending start time")
+            # rotation-due exits 0 while the live key history differs from the newest backup.
+            due = subprocess.run([str(binary), "rotation-due", str(live_config)], cwd=tmp,
+                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60)
+            require(due.returncode == 0, "rotation-due must report the live change as due")
+            require(issuer.poll() is None, "issuer stopped during the checks")
+            issuer.terminate()
+            issuer.wait(timeout=10)
+            # The stopped retire writes the cold backup, after which nothing is due.
+            run([binary, "retire", live_config])
+            due = subprocess.run([str(binary), "rotation-due", str(live_config)], cwd=tmp,
+                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60)
+            require(due.returncode == 1, "rotation-due must report nothing due after the backup")
+            print("key follow live rotation: passed")
         except (RuntimeError, OSError, subprocess.SubprocessError) as error:
             detail = str(error) if type(error) is RuntimeError else type(error).__name__
             raise RuntimeError(f"{phase}: {detail}") from None

@@ -35,6 +35,15 @@ CREATE TABLE keys (
 
 const V1_REFUSAL: &str = "key schema v1 unsupported; no migration — initialize fresh state";
 const CLOCK_BEHIND: &str = "clock is behind the key store high-water mark";
+
+/// Refusal messages for key changes. The offline commands and the live control socket both print
+/// these, so an operator sees the same words whichever path refuses a change.
+pub const STAGE_REFUSED: &str = "key staging failed (existing staged or scheduled key, clock, or invalid state); no activation performed";
+pub const ACTIVATE_CANDIDATE_MISMATCH: &str =
+    "key ID does not match the staged or scheduled issuer candidate";
+pub const ACTIVATE_REFUSED: &str = "issuer key activation refused (state missing, already owned by a running issuer, or invalid time); no change committed";
+pub const RETIRE_REFUSED: &str = "issuer key retirement refused (unknown, already retired, not superseded, or invalid state/clock); no change committed";
+pub const STATUS_UNREADABLE: &str = "cannot read issuer key status";
 const SECONDS_PER_HOUR: u64 = 3600;
 const ACCEPTANCE_GRACE: u64 = 300;
 

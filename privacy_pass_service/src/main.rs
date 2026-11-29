@@ -9,12 +9,13 @@ use freebird_privacy_pass_service::{
     control::{self, ControlListener},
     credit_spend::{self, CreditDb},
     follow::{self, Follower},
-    issuer::{self, Issuer},
-    key_store::{CreditKeyStore, KeyState, KeyStore, MetadataKeyStore},
+    issuer::{self, Issuer, LiveSeries},
+    key_status::{self, StatusRow},
+    key_store::{self, CreditKeyStore, KeyState, KeyStore, MetadataKeyStore},
     origin::{self, Origin, OriginKeyState},
     pow::{self, Pow},
     reverse::{self, Reverse, ReverseDb},
-    rotation,
+    rotation::{self, LiveAction},
     standing::Standing,
 };
 use std::{
@@ -47,6 +48,12 @@ Usage:
   freebird-privacy-pass-service issuer-key-status <issuer-state-dir>
   freebird-privacy-pass-service activate-issuer-key <issuer-state-dir> <key-id-hex> <activation-unix-seconds>
   freebird-privacy-pass-service retire-issuer-key <issuer-state-dir> <key-id-hex>
+  freebird-privacy-pass-service issuer-key-status-live <issuer-state-dir>
+  freebird-privacy-pass-service stage-issuer-key-live <issuer-state-dir> [--metadata]
+  freebird-privacy-pass-service activate-issuer-key-live <issuer-state-dir> <key-id-hex> <activation-unix-seconds> [--metadata]
+  freebird-privacy-pass-service retire-issuer-key-live <issuer-state-dir> <key-id-hex> [--metadata]
+  freebird-privacy-pass-service rotate-live <config-file>
+  freebird-privacy-pass-service retire-live <config-file>
   freebird-privacy-pass-service serve-issuer <issuer-state-dir> <issuer-name> <https-request-url> <loopback-bind>
   freebird-privacy-pass-service serve-issuer <issuer-state-dir> <issuer-name> <https-request-url> <loopback-bind> <browser-origin>
   freebird-privacy-pass-service init-origin <origin-state-dir> <genesis-spki-der-path> <key-id-hex>
@@ -101,6 +108,16 @@ key once on stdout: store it securely; the Issuer keeps only its digest. Each
 application gets an admission cap per UTC day. app-* commands use a running
 Issuer's control socket, or run offline only when the Issuer is stopped.
 recover-issuer-admission revokes EVERY application; re-add them with new keys.
+The -live key commands change a running Issuer through its control socket. They refuse with
+the offline commands' messages, and the Issuer reloads each change without a restart.
+issuer-key-status-live prints the lines that issuer-key-status prints. stage-issuer-key-live
+prints the new key's ID; with --metadata it stages a public-metadata key, which can take a
+minute. activate-issuer-key-live and retire-issuer-key-live take the offline arguments, and
+--metadata selects the public-metadata series. rotate-live schedules a rotation at the same
+start time as rotate, and needs follow_issuer = true, so that the following origin installs
+each new key from the directory. retire-live retires superseded keys in both series. Neither
+live rotation nor live retirement writes the cold backup or key-history catalog: run retire
+while the services are stopped.
 provision-live asks the running Issuer over its control socket for one invitation and
 prints the code on stdout. With --scope, the invitation buys one type 0xDA7A token for
 exactly that scope: 1 to 128 visible ASCII characters with no spaces. That needs public
@@ -208,6 +225,137 @@ async fn provision_scoped_command(dir: &str, scope: &str, expires: Option<u64>) 
     print_app(&text)
 }
 
+/// The control socket's name for a series: `metadata` for public metadata, `blind` for type 2.
+fn series_name(metadata: bool) -> &'static str {
+    if metadata {
+        "metadata"
+    } else {
+        "blind"
+    }
+}
+
+/// Stages a key in the running Issuer and prints its ID. A metadata key can take a minute to generate.
+async fn stage_issuer_key_live(dir: &str, metadata: bool) -> Result<()> {
+    let id = control::key_change_live(
+        Path::new(dir),
+        &format!("stage-key {}\n", series_name(metadata)),
+        control::KEY_STAGE_TIMEOUT,
+    )
+    .await?;
+    if id.is_empty() {
+        return Err(control::KEY_ERROR);
+    }
+    print_app(&format!("{id}\n"))
+}
+
+/// Schedules a staged or scheduled key in the running Issuer, with the offline activation's checks.
+async fn activate_issuer_key_live(dir: &str, key_id: &str, at: &str, metadata: bool) -> Result<()> {
+    let key_id = parse_key_id(key_id)?;
+    let at = parse_seconds(at)?;
+    control::key_change_live(
+        Path::new(dir),
+        &format!(
+            "schedule-key {} {} {at}\n",
+            series_name(metadata),
+            public_id(&key_id)
+        ),
+        control::KEY_CHANGE_TIMEOUT,
+    )
+    .await
+    .map(|_| ())
+}
+
+/// Retires a superseded key of the running Issuer, with the offline retirement's checks.
+async fn retire_issuer_key_live(dir: &str, key_id: &str, metadata: bool) -> Result<()> {
+    let key_id = parse_key_id(key_id)?;
+    control::key_change_live(
+        Path::new(dir),
+        &format!(
+            "retire-key {} {}\n",
+            series_name(metadata),
+            public_id(&key_id)
+        ),
+        control::KEY_CHANGE_TIMEOUT,
+    )
+    .await
+    .map(|_| ())
+}
+
+/// Plans and runs a live rotation (`start`) or retirement (`!start`) through the control socket only.
+/// The following Origin installs each new key from the directory, so the Issuer is not restarted.
+async fn rotate_live(path: &str, start: bool) -> Result<()> {
+    let config = load_config(path)?;
+    if config.roles != Roles::Both {
+        return Err(
+            "live rotation runs on a host with both roles; an Origin-only host follows its own remote Issuer",
+        );
+    }
+    if start && !config.follow_issuer {
+        return Err(
+            "rotate-live needs follow_issuer = true, so that the Origin installs each new key from the directory",
+        );
+    }
+    let dir = config.issuer_state.clone();
+    let now = unix_now()?;
+    let status = control::key_status_live(&dir).await?;
+    let plan = rotation::live_plan(
+        &status,
+        config.public_metadata,
+        now,
+        config.key_notice,
+        start,
+    )
+    .map_err(leak)?;
+    let mut retired = 0usize;
+    for series in &plan.series {
+        let name = match series.series {
+            LiveSeries::Blind => "blind",
+            LiveSeries::Metadata => "metadata",
+        };
+        for key_id in &series.retire {
+            control::key_change_live(
+                &dir,
+                &format!("retire-key {name} {}\n", public_id(key_id)),
+                control::KEY_CHANGE_TIMEOUT,
+            )
+            .await?;
+            retired += 1;
+        }
+        if !start {
+            continue;
+        }
+        let key_id = match &series.action {
+            LiveAction::Nothing => continue,
+            LiveAction::Schedule(key_id) => *key_id,
+            LiveAction::Stage => {
+                let id = control::key_change_live(
+                    &dir,
+                    &format!("stage-key {name}\n"),
+                    control::KEY_STAGE_TIMEOUT,
+                )
+                .await?;
+                parse_key_id(&id)?
+            }
+        };
+        control::key_change_live(
+            &dir,
+            &format!("schedule-key {name} {} {}\n", public_id(&key_id), plan.at),
+            control::KEY_CHANGE_TIMEOUT,
+        )
+        .await?;
+    }
+    let mut text = String::new();
+    if start {
+        text.push_str(&format!(
+            "Scheduled the issuer's keys to start at {} (Unix seconds). The following origin installs them from the directory.\n",
+            plan.at
+        ));
+    }
+    text.push_str(&format!("Retired {retired} superseded issuer keys live.\n"));
+    text.push_str("The cold backup and key-history catalog are not written by a live change. Take them while the services are stopped: run `retire <config-file>` (freebird-retire.timer does this) or a stopped backup.\n");
+    print_app(&text)
+}
+
 fn print_app(text: &str) -> Result<()> {
     let mut stdout = io::stdout().lock();
     stdout
@@ -230,40 +378,11 @@ fn parse_seconds(value: &str) -> Result<u64> {
     value.parse().map_err(|_| INVALID_TIME)
 }
 
-fn hex_digit(byte: u8) -> Option<u8> {
-    match byte {
-        b'0'..=b'9' => Some(byte - b'0'),
-        b'a'..=b'f' => Some(byte - b'a' + 10),
-        b'A'..=b'F' => Some(byte - b'A' + 10),
-        _ => None,
-    }
-}
-
 fn parse_key_id(value: &str) -> Result<[u8; 32]> {
-    let digits = value.as_bytes();
-    if digits.len() != 64 {
-        return Err(INVALID_KEY_ID);
-    }
-    let mut id = [0; 32];
-    for (index, slot) in id.iter_mut().enumerate() {
-        let high = hex_digit(digits[index * 2]).ok_or(INVALID_KEY_ID)?;
-        let low = hex_digit(digits[index * 2 + 1]).ok_or(INVALID_KEY_ID)?;
-        *slot = high << 4 | low;
-    }
-    Ok(id)
+    key_status::parse_key_id(value).ok_or(INVALID_KEY_ID)
 }
 
-fn public_id(id: &[u8; 32]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    id.iter()
-        .flat_map(|byte| {
-            [
-                HEX[(byte >> 4) as usize] as char,
-                HEX[(byte & 15) as usize] as char,
-            ]
-        })
-        .collect()
-}
+use freebird_privacy_pass_service::key_status::public_id;
 
 /// Rejects a public key file if it is not canonical SPKI DER or its SHA-256 digest differs from the supplied ID.
 /// Run this check before creating a state directory so that invalid input leaves no directory behind.
@@ -296,48 +415,12 @@ fn export_public(spki: &[u8], path: &Path) -> Result<()> {
         .map_err(|_| "export persistence failed; output retained for operator inspection")
 }
 
-/// Provides the fields for one key in the status output, which prints times in Unix seconds and `None` as `-`.
-struct StatusRow {
-    state: &'static str,
-    key_id: [u8; 32],
-    activation: Option<u64>,
-    issuance_end: Option<u64>,
-    acceptance_deadline: Option<u64>,
-}
-
-fn seconds(value: Option<u64>) -> String {
-    value.map_or_else(|| "-".to_owned(), |v| v.to_string())
-}
-
 fn print_status(now: u64, high_water: u64, rows: &[StatusRow]) -> Result<()> {
     let mut stdout = io::stdout().lock();
-    writeln!(stdout, "now {now}")
-        .and_then(|()| writeln!(stdout, "high-water {high_water}"))
-        .and_then(|()| {
-            rows.iter().try_for_each(|row| {
-                writeln!(
-                    stdout,
-                    "{} {} {} {} {}",
-                    row.state,
-                    public_id(&row.key_id),
-                    seconds(row.activation),
-                    seconds(row.issuance_end),
-                    seconds(row.acceptance_deadline),
-                )
-            })
-        })
+    stdout
+        .write_all(key_status::render(now, high_water, rows).as_bytes())
         .and_then(|()| stdout.flush())
         .map_err(|_| "key status output failed")
-}
-
-fn issuer_state(state: KeyState) -> &'static str {
-    match state {
-        KeyState::Staged => "staged",
-        KeyState::Scheduled => "scheduled",
-        KeyState::Active => "active",
-        KeyState::RetiredForIssuance => "retired-for-issuance",
-        KeyState::Retired => "retired",
-    }
 }
 
 fn origin_state(state: OriginKeyState) -> &'static str {
@@ -356,7 +439,7 @@ fn issuer_key_status(dir: &Path) -> Result<()> {
         .manifest(now)
         .map_err(|error| surface(&error, "cannot read issuer key status"))?;
     let mut rows = Vec::with_capacity(manifest.keys.len());
-    issuer_rows(&manifest.keys, issuer_state, &mut rows)?;
+    rows.extend(key_status::rows(&manifest.keys, key_status::issuer_state)?);
     // Scoped-token keys follow the type-2 lines, as at the Origin, so type-2 output is unchanged.
     let metadata = dir.join("issuer-metadata-keys.sqlite");
     if metadata
@@ -366,7 +449,10 @@ fn issuer_key_status(dir: &Path) -> Result<()> {
         let manifest = MetadataKeyStore::open(&metadata)
             .and_then(|store| store.manifest(now))
             .map_err(|error| surface(&error, "cannot read public metadata key status"))?;
-        issuer_rows(&manifest.keys, issuer_metadata_state, &mut rows)?;
+        rows.extend(key_status::rows(
+            &manifest.keys,
+            key_status::metadata_state,
+        )?);
     }
     // Anonymous credit keys come last, with their own `credit-` state names.
     let credit = dir.join("issuer-credit-keys.sqlite");
@@ -377,49 +463,9 @@ fn issuer_key_status(dir: &Path) -> Result<()> {
         let manifest = CreditKeyStore::open(&credit)
             .and_then(|store| store.manifest(now))
             .map_err(|error| surface(&error, "cannot read credit key status"))?;
-        issuer_rows(&manifest.keys, issuer_credit_state, &mut rows)?;
+        rows.extend(key_status::rows(&manifest.keys, key_status::credit_state)?);
     }
     print_status(manifest.now, manifest.high_water, &rows)
-}
-
-fn issuer_rows(
-    keys: &[freebird_privacy_pass_service::key_store::KeyRecord],
-    state: fn(KeyState) -> &'static str,
-    rows: &mut Vec<StatusRow>,
-) -> Result<()> {
-    for key in keys {
-        rows.push(StatusRow {
-            state: state(key.state),
-            key_id: key.key_id,
-            activation: key
-                .activation_hour
-                .map(|hour| hour.checked_mul(HOUR).ok_or("key status out of range"))
-                .transpose()?,
-            issuance_end: key.issuance_end,
-            acceptance_deadline: key.acceptance_deadline,
-        });
-    }
-    Ok(())
-}
-
-fn issuer_metadata_state(state: KeyState) -> &'static str {
-    match state {
-        KeyState::Staged => "metadata-staged",
-        KeyState::Scheduled => "metadata-scheduled",
-        KeyState::Active => "metadata-active",
-        KeyState::RetiredForIssuance => "metadata-retired-for-issuance",
-        KeyState::Retired => "metadata-retired",
-    }
-}
-
-fn issuer_credit_state(state: KeyState) -> &'static str {
-    match state {
-        KeyState::Staged => "credit-staged",
-        KeyState::Scheduled => "credit-scheduled",
-        KeyState::Active => "credit-active",
-        KeyState::RetiredForIssuance => "credit-retired-for-issuance",
-        KeyState::Retired => "credit-retired",
-    }
 }
 
 fn origin_key_status(dir: &Path) -> Result<()> {
@@ -651,6 +697,8 @@ async fn serve_issuer(run: IssuerRun<'_>) -> Result<()> {
     } else {
         None
     };
+    // The control socket keeps its own handle, so that live key changes reach the running Issuer.
+    let live_issuer = issuer.clone();
     // Browser access and the puzzle are independent; either can be on without the other.
     let router = issuer::router_with(issuer, pow, run.browser);
     // Merge the application route after browser CORS so that server-to-server replies have no CORS headers.
@@ -669,7 +717,7 @@ async fn serve_issuer(run: IssuerRun<'_>) -> Result<()> {
         result = control.serve(store, clients, app_admission::ScopedPolicy::new(
             metadata_on,
             run.max_token_lifetime_hours,
-        )) =>
+        ), Some(live_issuer)) =>
             result.map_err(|_| "issuer control server failed"),
     }
 }
@@ -1544,12 +1592,10 @@ async fn run(args: &[String]) -> Result<()> {
         }
         [command, dir] if command == "stage-issuer-key" => {
             let now = unix_now()?;
-            keys(Path::new(dir))?.stage(now).map(|_| ()).map_err(|error| {
-                surface(
-                    &error,
-                    "key staging failed (existing staged or scheduled key, clock, or invalid state); no activation performed",
-                )
-            })
+            keys(Path::new(dir))?
+                .stage(now)
+                .map(|_| ())
+                .map_err(|error| surface(&error, key_store::STAGE_REFUSED))
         }
         [command, dir, key_id, output] if command == "export-issuer-spki" => {
             let key_id = parse_key_id(key_id)?;
@@ -1560,15 +1606,40 @@ async fn run(args: &[String]) -> Result<()> {
             export_public(&spki, Path::new(output))
         }
         [command, dir] if command == "issuer-key-status" => issuer_key_status(Path::new(dir)),
+        [command, dir] if command == "issuer-key-status-live" => {
+            let text = control::key_status_live(Path::new(dir)).await?;
+            print_app(&text)
+        }
+        [command, dir] if command == "stage-issuer-key-live" => {
+            stage_issuer_key_live(dir, false).await
+        }
+        [command, dir, flag] if command == "stage-issuer-key-live" && flag == "--metadata" => {
+            stage_issuer_key_live(dir, true).await
+        }
+        [command, dir, key_id, at] if command == "activate-issuer-key-live" => {
+            activate_issuer_key_live(dir, key_id, at, false).await
+        }
+        [command, dir, key_id, at, flag]
+            if command == "activate-issuer-key-live" && flag == "--metadata" =>
+        {
+            activate_issuer_key_live(dir, key_id, at, true).await
+        }
+        [command, dir, key_id] if command == "retire-issuer-key-live" => {
+            retire_issuer_key_live(dir, key_id, false).await
+        }
+        [command, dir, key_id, flag]
+            if command == "retire-issuer-key-live" && flag == "--metadata" =>
+        {
+            retire_issuer_key_live(dir, key_id, true).await
+        }
+        [command, path] if command == "rotate-live" => rotate_live(path, true).await,
+        [command, path] if command == "retire-live" => rotate_live(path, false).await,
         [command, dir, key_id] if command == "retire-issuer-key" => {
             let key_id = parse_key_id(key_id)?;
             let now = unix_now()?;
-            keys(Path::new(dir))?.retire(key_id, now).map_err(|error| {
-                surface(
-                    &error,
-                    "issuer key retirement refused (unknown, already retired, not superseded, or invalid state/clock); no change committed",
-                )
-            })
+            keys(Path::new(dir))?
+                .retire(key_id, now)
+                .map_err(|error| surface(&error, key_store::RETIRE_REFUSED))
         }
         [command, dir, key_id, at] if command == "activate-issuer-key" => {
             let key_id = parse_key_id(key_id)?;
@@ -1577,7 +1648,7 @@ async fn run(args: &[String]) -> Result<()> {
             let store = keys(Path::new(dir))?;
             let manifest = store
                 .manifest(now)
-                .map_err(|_| "cannot read issuer key status")?;
+                .map_err(|_| key_store::STATUS_UNREADABLE)?;
             let candidate = manifest
                 .keys
                 .iter()
@@ -1589,17 +1660,12 @@ async fn run(args: &[String]) -> Result<()> {
                         .find(|key| key.state == KeyState::Scheduled)
                 });
             if candidate.map(|key| key.key_id) != Some(key_id) {
-                return Err("key ID does not match the staged or scheduled issuer candidate");
+                return Err(key_store::ACTIVATE_CANDIDATE_MISMATCH);
             }
             store
                 .schedule_activation(at, now)
                 .map(|_| ())
-                .map_err(|error| {
-                    surface(
-                        &error,
-                        "issuer key activation refused (state missing, already owned by a running issuer, or invalid time); no change committed",
-                    )
-                })
+                .map_err(|error| surface(&error, key_store::ACTIVATE_REFUSED))
         }
         [command, dir, spki_path, key_id] if command == "init-origin" => {
             let key_id = parse_key_id(key_id)?;
@@ -1965,9 +2031,9 @@ mod tests {
             KeyState::RetiredForIssuance,
             KeyState::Retired,
         ] {
-            assert!(issuer_credit_state(state).starts_with("credit-"));
+            assert!(key_status::credit_state(state).starts_with("credit-"));
         }
-        assert_eq!(issuer_credit_state(KeyState::Active), "credit-active");
+        assert_eq!(key_status::credit_state(KeyState::Active), "credit-active");
     }
 
     #[test]

@@ -5,6 +5,14 @@ use crate::admission::AdmissionStore;
 use crate::app_admission::{
     self, AppClients, AppRow, ExpiryRefusal, ScopedError, ScopedPolicy, MAX_DAILY_CAP,
 };
+use crate::issuer::{
+    Issuer, LiveError, LiveSeries, CREDIT_STATUS_UNREADABLE, METADATA_OFF,
+    METADATA_STATUS_UNREADABLE, RELOAD_FAILED,
+};
+use crate::key_status;
+use crate::key_store::{
+    ACTIVATE_CANDIDATE_MISMATCH, ACTIVATE_REFUSED, RETIRE_REFUSED, STAGE_REFUSED, STATUS_UNREADABLE,
+};
 use freebird_common::privacy_pass::extensions::valid_scope;
 use std::{
     fs, io,
@@ -43,6 +51,26 @@ pub const SCOPED_EXPIRY_RANGE: &str =
     "--expires must be a whole hour from one hour from now up to the Issuer's lifetime cap";
 pub const SCOPED_ERROR: &str =
     "scoped live provisioning failed; is the issuer running and are you its service user?";
+pub const KEY_ERROR: &str =
+    "key command failed; is the issuer running, and are you its service user?";
+/// A metadata key takes 10 to 60 seconds to generate in release, so a stage waits up to this long.
+pub const KEY_STAGE_TIMEOUT: Duration = Duration::from_secs(180);
+/// The wait for every other key change, which only touches the store.
+pub const KEY_CHANGE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Every refusal message that a key command can return, so that the client maps replies back to the
+/// same constants, with no need to echo arbitrary text.
+const KEY_MESSAGES: &[&str] = &[
+    STAGE_REFUSED,
+    ACTIVATE_CANDIDATE_MISMATCH,
+    ACTIVATE_REFUSED,
+    RETIRE_REFUSED,
+    STATUS_UNREADABLE,
+    METADATA_OFF,
+    METADATA_STATUS_UNREADABLE,
+    CREDIT_STATUS_UNREADABLE,
+    RELOAD_FAILED,
+    KEY_ERROR,
+];
 
 pub struct ControlListener {
     listener: UnixListener,
@@ -81,11 +109,14 @@ impl ControlListener {
     /// Handles one connection at a time to limit the number of open connections and provisioning jobs.
     /// Accept errors stop the server. Errors in a request, store operation, or reply leave it running.
     /// Pass `None` for `apps` to disable application commands. `scoped` applies to `provision-scoped`.
+    /// Pass the running Issuer as `keys` to enable the key commands, which change its key series live.
+    /// Connections are served one at a time, so each key change finishes before the next begins.
     pub async fn serve(
         self,
         store: Arc<AdmissionStore>,
         apps: Option<Arc<AppClients>>,
         scoped: ScopedPolicy,
+        keys: Option<Arc<Issuer>>,
     ) -> io::Result<()> {
         loop {
             let (stream, _) = self.listener.accept().await?;
@@ -93,7 +124,7 @@ impl ControlListener {
             if !matches!(stream.peer_cred(), Ok(cred) if cred.uid() == self.owner_uid) {
                 continue;
             }
-            handle(stream, store.clone(), apps.clone(), scoped).await;
+            handle(stream, store.clone(), apps.clone(), scoped, keys.clone()).await;
         }
     }
 }
@@ -113,6 +144,101 @@ pub fn parse_scoped(bytes: &[u8]) -> Option<(Vec<u8>, Option<u64>)> {
         )),
         _ => None,
     }
+}
+
+/// One live key request. Each change is refused exactly when the offline command refuses it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeyCommand {
+    Status,
+    Stage(LiveSeries),
+    Schedule {
+        series: LiveSeries,
+        key_id: [u8; 32],
+        at: u64,
+    },
+    Retire {
+        series: LiveSeries,
+        key_id: [u8; 32],
+    },
+}
+
+fn series_named(text: &str) -> Option<LiveSeries> {
+    match text {
+        "blind" => Some(LiveSeries::Blind),
+        "metadata" => Some(LiveSeries::Metadata),
+        _ => None,
+    }
+}
+
+/// Accepts `key-status`, `stage-key <series>`, `schedule-key <series> <key-id> <at>`, or
+/// `retire-key <series> <key-id>`, separated by single spaces and ended by one newline. The series is
+/// `blind` or `metadata`, the key ID is 64 hex digits, and `at` is decimal Unix seconds.
+pub fn parse_key(bytes: &[u8]) -> Option<KeyCommand> {
+    let line = std::str::from_utf8(bytes.strip_suffix(b"\n")?).ok()?;
+    let fields: Vec<&str> = line.split(' ').collect();
+    match fields.as_slice() {
+        ["key-status"] => Some(KeyCommand::Status),
+        ["stage-key", series] => Some(KeyCommand::Stage(series_named(series)?)),
+        ["schedule-key", series, id, at] => {
+            if at.is_empty() || !at.bytes().all(|byte| byte.is_ascii_digit()) {
+                return None;
+            }
+            Some(KeyCommand::Schedule {
+                series: series_named(series)?,
+                key_id: key_status::parse_key_id(id)?,
+                at: at.parse().ok()?,
+            })
+        }
+        ["retire-key", series, id] => Some(KeyCommand::Retire {
+            series: series_named(series)?,
+            key_id: key_status::parse_key_id(id)?,
+        }),
+        _ => None,
+    }
+}
+
+fn failure_reply(error: LiveError) -> String {
+    match error {
+        LiveError::Refused(message) => format!("refused {message}\n"),
+        LiveError::Failed(message) => format!("failed {message}\n"),
+    }
+}
+
+/// Runs one key command against the running Issuer. Replies are `ok`, `ok <key-id>` for a new key,
+/// the status listing ending in `end`, `refused <message>` when nothing changed, or
+/// `failed <message>` when a change was committed but could not be reloaded.
+fn key_reply(issuer: &Issuer, command: KeyCommand, now: u64) -> String {
+    match command {
+        KeyCommand::Status => match issuer.status_text(now) {
+            Ok(text) => format!("{text}end\n"),
+            Err(message) => format!("refused {message}\n"),
+        },
+        KeyCommand::Stage(series) => match issuer.live_stage(series, now) {
+            Ok(id) => format!("ok {}\n", key_status::public_id(&id)),
+            Err(error) => failure_reply(error),
+        },
+        KeyCommand::Schedule { series, key_id, at } => {
+            match issuer.live_schedule(series, key_id, at, now) {
+                Ok(()) => "ok\n".to_owned(),
+                Err(error) => failure_reply(error),
+            }
+        }
+        KeyCommand::Retire { series, key_id } => match issuer.live_retire(series, key_id, now) {
+            Ok(()) => "ok\n".to_owned(),
+            Err(error) => failure_reply(error),
+        },
+    }
+}
+
+async fn key_task(issuer: Arc<Issuer>, command: KeyCommand) -> String {
+    tokio::task::spawn_blocking(move || {
+        let now = app_admission::now_seconds().and_then(|now| u64::try_from(now).ok())?;
+        Some(key_reply(&issuer, command, now))
+    })
+    .await
+    .ok()
+    .flatten()
+    .unwrap_or_else(|| ERROR.to_owned())
 }
 
 /// Issues one scoped invitation under the same rules as app admission. The reply is `ok <code>`, or
@@ -253,6 +379,7 @@ async fn respond(
     store: Arc<AdmissionStore>,
     apps: Option<Arc<AppClients>>,
     scoped: ScopedPolicy,
+    keys: Option<Arc<Issuer>>,
 ) -> String {
     if valid_request(&request) {
         let invitation = tokio::task::spawn_blocking(move || {
@@ -268,6 +395,12 @@ async fn respond(
     }
     if let Some((scope, explicit)) = parse_scoped(&request) {
         return scoped_reply(store, scoped, scope, explicit).await;
+    }
+    if let Some(command) = parse_key(&request) {
+        return match keys {
+            Some(issuer) => key_task(issuer, command).await,
+            None => ERROR.to_owned(),
+        };
     }
     let (Some(apps), Some(command)) = (apps, parse_app(&request)) else {
         return ERROR.to_owned();
@@ -287,9 +420,10 @@ async fn handle(
     store: Arc<AdmissionStore>,
     apps: Option<Arc<AppClients>>,
     scoped: ScopedPolicy,
+    keys: Option<Arc<Issuer>>,
 ) {
     let response = match timeout(TIMEOUT, read_request(&mut stream)).await {
-        Ok(Ok(request)) => respond(request, store, apps, scoped).await,
+        Ok(Ok(request)) => respond(request, store, apps, scoped, keys).await,
         _ => ERROR.to_owned(),
     };
     let _ = timeout(TIMEOUT, stream.write_all(response.as_bytes())).await;
@@ -452,6 +586,80 @@ pub async fn provision_scoped_live(
     validate_scoped_response(&response)
 }
 
+/// Sends one request and returns the reply text. `wait` covers the reply, which a metadata stage can
+/// take minutes to produce.
+async fn key_exchange(dir: &Path, line: &str, wait: Duration) -> Result<String, &'static str> {
+    let mut stream = timeout(TIMEOUT, UnixStream::connect(dir.join(SOCKET)))
+        .await
+        .map_err(|_| KEY_ERROR)?
+        .map_err(|_| KEY_ERROR)?;
+    timeout(TIMEOUT, stream.write_all(line.as_bytes()))
+        .await
+        .map_err(|_| KEY_ERROR)?
+        .map_err(|_| KEY_ERROR)?;
+    let mut response = Vec::new();
+    timeout(wait, stream.take(RESPONSE_LIMIT).read_to_end(&mut response))
+        .await
+        .map_err(|_| KEY_ERROR)?
+        .map_err(|_| KEY_ERROR)?;
+    String::from_utf8(response).map_err(|_| KEY_ERROR)
+}
+
+/// Maps a reply's message to the fixed constant of the same text, or to the generic key error.
+fn known_message(text: &str) -> &'static str {
+    KEY_MESSAGES
+        .iter()
+        .copied()
+        .find(|message| *message == text)
+        .unwrap_or(KEY_ERROR)
+}
+
+/// Parses a change reply: `ok` gives an empty string, `ok <key-id>` gives the key ID, and a refusal
+/// or failure gives its fixed message.
+fn change_reply(reply: &str) -> Result<String, &'static str> {
+    let line = reply.strip_suffix('\n').ok_or(KEY_ERROR)?;
+    if line == "ok" {
+        return Ok(String::new());
+    }
+    if let Some(id) = line.strip_prefix("ok ") {
+        return if key_status::parse_key_id(id).is_some() {
+            Ok(id.to_owned())
+        } else {
+            Err(KEY_ERROR)
+        };
+    }
+    if let Some(message) = line
+        .strip_prefix("refused ")
+        .or_else(|| line.strip_prefix("failed "))
+    {
+        return Err(known_message(message));
+    }
+    Err(KEY_ERROR)
+}
+
+/// Sends one key change and returns the new key's ID for a stage, or an empty string for the other
+/// changes. The error is the fixed message that the Issuer gave, or the generic key error.
+pub async fn key_change_live(
+    dir: &Path,
+    line: &str,
+    wait: Duration,
+) -> Result<String, &'static str> {
+    let reply = key_exchange(dir, line, wait).await?;
+    change_reply(&reply)
+}
+
+/// Returns the status listing as the offline `issuer-key-status` prints it, with its lines.
+pub async fn key_status_live(dir: &Path) -> Result<String, &'static str> {
+    let reply = key_exchange(dir, "key-status\n", TIMEOUT).await?;
+    if let Some(body) = reply
+        .strip_suffix("end\n")
+        .filter(|body| body.starts_with("now "))
+    {
+        return Ok(body.to_owned());
+    }
+    Err(change_reply(&reply).err().unwrap_or(KEY_ERROR))
+}
+
 /// Checks the scoped reply format, and maps each fixed refusal to its message.
 fn validate_scoped_response(bytes: &[u8]) -> Result<(String, Option<u64>), &'static str> {
     let text = std::str::from_utf8(bytes)
@@ -563,7 +771,8 @@ mod tests {
         let metadata = fs::symlink_metadata(dir.path().join(SOCKET)).unwrap();
         assert!(metadata.file_type().is_socket());
         assert_eq!(metadata.permissions().mode() & 0o777, 0o600);
-        let server = tokio::spawn(listener.serve(store.clone(), None, ScopedPolicy::default()));
+        let server =
+            tokio::spawn(listener.serve(store.clone(), None, ScopedPolicy::default(), None));
 
         // An unknown request returns an error and leaves the listener open for the next request.
         let mut stream = UnixStream::connect(dir.path().join(SOCKET)).await.unwrap();
@@ -761,7 +970,7 @@ mod tests {
         let (dir, store) = setup();
         app_admission::initialize(dir.path()).unwrap();
         let listener = ControlListener::bind(dir.path()).unwrap();
-        let server = tokio::spawn(listener.serve(store, None, ScopedPolicy::default()));
+        let server = tokio::spawn(listener.serve(store, None, ScopedPolicy::default(), None));
         // The server returns `error` because application admission is disabled. An offline retry
         // could run against the store on disk, so the client must return the live error.
         let mut stream = UnixStream::connect(dir.path().join(SOCKET)).await.unwrap();
@@ -789,8 +998,12 @@ mod tests {
         app_admission::initialize(dir.path()).unwrap();
         let clients = Arc::new(AppClients::open(dir.path()).unwrap());
         let listener = ControlListener::bind(dir.path()).unwrap();
-        let server =
-            tokio::spawn(listener.serve(store, Some(clients.clone()), ScopedPolicy::default()));
+        let server = tokio::spawn(listener.serve(
+            store,
+            Some(clients.clone()),
+            ScopedPolicy::default(),
+            None,
+        ));
         let key = app_command(dir.path(), "app-add alpha 2\n").await.unwrap();
         assert!(key.starts_with("ok fba_") && key.ends_with('\n') && key.len() == 51);
         assert_eq!(
@@ -842,7 +1055,7 @@ mod tests {
         drop(stale);
         assert!(fs::symlink_metadata(&path).unwrap().file_type().is_socket());
         let listener = ControlListener::bind(dir.path()).unwrap();
-        let server = tokio::spawn(listener.serve(store, None, ScopedPolicy::default()));
+        let server = tokio::spawn(listener.serve(store, None, ScopedPolicy::default(), None));
         assert!(provision_live(dir.path()).await.is_ok());
         server.abort();
         assert!(server.await.unwrap_err().is_cancelled());
@@ -971,7 +1184,8 @@ mod tests {
         let (dir, store) = setup();
         let listener = ControlListener::bind(dir.path()).unwrap();
         // A zero lifetime cap: the code does not expire, and an explicit expiry is refused.
-        let server = tokio::spawn(listener.serve(store.clone(), None, ScopedPolicy::new(true, 0)));
+        let server =
+            tokio::spawn(listener.serve(store.clone(), None, ScopedPolicy::new(true, 0), None));
         let (code, expires) = provision_scoped_live(dir.path(), "ballot:42", None)
             .await
             .unwrap();
@@ -1004,7 +1218,8 @@ mod tests {
         let (dir, store) = setup();
         let listener = ControlListener::bind(dir.path()).unwrap();
         // A three-hour cap: the default expiry falls between one hour and three hours from now.
-        let server = tokio::spawn(listener.serve(store.clone(), None, ScopedPolicy::new(true, 3)));
+        let server =
+            tokio::spawn(listener.serve(store.clone(), None, ScopedPolicy::new(true, 3), None));
         let before = app_admission::now_seconds().unwrap() as u64;
         let (_, default) = provision_scoped_live(dir.path(), "ballot:42", None)
             .await
@@ -1037,7 +1252,7 @@ mod tests {
         let _spawn_guard = crate::SPAWN_LOCK.read().await;
         let (dir, store) = setup();
         let listener = ControlListener::bind(dir.path()).unwrap();
-        let server = tokio::spawn(listener.serve(store, None, ScopedPolicy::new(false, 2)));
+        let server = tokio::spawn(listener.serve(store, None, ScopedPolicy::new(false, 2), None));
         assert_eq!(
             provision_scoped_live(dir.path(), "ballot:42", None).await,
             Err(SCOPED_METADATA_OFF)
@@ -1045,5 +1260,264 @@ mod tests {
         // An unscoped invitation is unaffected by the scoped policy.
         assert!(provision_live(dir.path()).await.is_ok());
         server.abort();
+    }
+
+    fn metadata_fixture(second: bool) -> freebird_crypto::public_metadata::MetadataSecretKey {
+        let der: &[u8] = if second {
+            include_bytes!(
+                "../../common/test-fixtures/privacy-pass/freebird-test-metadata-key-1.pk8"
+            )
+        } else {
+            include_bytes!(
+                "../../common/test-fixtures/privacy-pass/partially-blind-rsa-02-test-key.pk8"
+            )
+        };
+        freebird_crypto::public_metadata::MetadataSecretKey::from_pkcs8(der).unwrap()
+    }
+
+    /// An Issuer in `dir` whose genesis keys are active from hour 0. Public metadata is on when `metadata` is set.
+    fn live_issuer(dir: &Path, store: Arc<AdmissionStore>, metadata: bool) -> Arc<Issuer> {
+        let key = dir.join("issuer-keys.sqlite");
+        Issuer::initialize_key(&key).unwrap();
+        let mut issuer = Issuer::open(
+            &key,
+            store,
+            "issuer.test",
+            "https://issuer.test/private-token/issue",
+            0,
+        )
+        .unwrap();
+        if metadata {
+            let path = dir.join("issuer-metadata-keys.sqlite");
+            crate::key_store::MetadataKeyStore::initialize_with_key_at(
+                &path,
+                metadata_fixture(false),
+                0,
+            )
+            .unwrap();
+            issuer = issuer.with_metadata_keys(&path, 0).unwrap();
+        }
+        Arc::new(issuer)
+    }
+
+    /// An Issuer whose first successor of each series started at hour 1, so the genesis keys are
+    /// superseded by the real clock and can be retired.
+    fn superseded_issuer(dir: &Path, store: Arc<AdmissionStore>) -> Arc<Issuer> {
+        let key = dir.join("issuer-keys.sqlite");
+        Issuer::initialize_key(&key).unwrap();
+        let blind = crate::key_store::KeyStore::open(&key).unwrap();
+        blind.stage(0).unwrap();
+        blind.schedule_activation(3600, 0).unwrap();
+        drop(blind);
+        let path = dir.join("issuer-metadata-keys.sqlite");
+        crate::key_store::MetadataKeyStore::initialize_with_key_at(
+            &path,
+            metadata_fixture(false),
+            0,
+        )
+        .unwrap();
+        let metadata = crate::key_store::MetadataKeyStore::open(&path).unwrap();
+        metadata.stage_key(0, metadata_fixture(true)).unwrap();
+        metadata.schedule_activation(3600, 0).unwrap();
+        drop(metadata);
+        let issuer = Issuer::open(
+            &key,
+            store,
+            "issuer.test",
+            "https://issuer.test/private-token/issue",
+            0,
+        )
+        .unwrap()
+        .with_metadata_keys(&path, 0)
+        .unwrap();
+        Arc::new(issuer)
+    }
+
+    #[tokio::test]
+    async fn key_commands_stage_schedule_and_refuse_with_the_offline_messages() {
+        let _spawn_guard = crate::SPAWN_LOCK.read().await;
+        let (dir, store) = setup();
+        let issuer = live_issuer(dir.path(), store.clone(), true);
+        let listener = ControlListener::bind(dir.path()).unwrap();
+        let server = tokio::spawn(listener.serve(
+            store.clone(),
+            None,
+            ScopedPolicy::default(),
+            Some(issuer.clone()),
+        ));
+        let status = key_status_live(dir.path()).await.unwrap();
+        assert!(status.starts_with("now ") && status.contains("\nactive "));
+        assert!(status.contains("\nmetadata-active "));
+
+        let now = app_admission::now_seconds().unwrap() as u64;
+        let at = (now / 3600 + 3) * 3600;
+        let blind = key_change_live(dir.path(), "stage-key blind\n", KEY_STAGE_TIMEOUT)
+            .await
+            .unwrap();
+        assert_eq!(blind.len(), 64);
+        key_change_live(
+            dir.path(),
+            &format!("schedule-key blind {blind} {at}\n"),
+            KEY_CHANGE_TIMEOUT,
+        )
+        .await
+        .unwrap();
+        // Scheduling reloads at once: the directory lists the new key with its start time.
+        let directory: serde_json::Value =
+            serde_json::from_str(&issuer.directory_at(now).unwrap()).unwrap();
+        assert!(directory["token-keys"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| entry["token-type"] == 2 && entry["not-before"] == at));
+
+        // Staging a metadata key generates one, which is too slow for a test, so the key is a fixture.
+        let metadata =
+            key_status::public_id(&issuer.stage_metadata_fixture(metadata_fixture(true), now));
+        key_change_live(
+            dir.path(),
+            &format!("schedule-key metadata {metadata} {at}\n"),
+            KEY_CHANGE_TIMEOUT,
+        )
+        .await
+        .unwrap();
+        let status = key_status_live(dir.path()).await.unwrap();
+        assert!(status.contains(&format!("scheduled {blind} {at} - -\n")));
+        assert!(status.contains(&format!("metadata-scheduled {metadata} {at} - -\n")));
+
+        // Refusals carry the offline messages, and nothing changes.
+        let unknown = key_status::public_id(&[9; 32]);
+        assert_eq!(
+            key_change_live(dir.path(), "stage-key blind\n", KEY_STAGE_TIMEOUT).await,
+            Err(STAGE_REFUSED)
+        );
+        assert_eq!(
+            key_change_live(
+                dir.path(),
+                &format!("schedule-key blind {unknown} {at}\n"),
+                KEY_CHANGE_TIMEOUT
+            )
+            .await,
+            Err(ACTIVATE_CANDIDATE_MISMATCH)
+        );
+        assert_eq!(
+            key_change_live(
+                dir.path(),
+                &format!("retire-key blind {unknown}\n"),
+                KEY_CHANGE_TIMEOUT
+            )
+            .await,
+            Err(RETIRE_REFUSED)
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn retire_key_commands_drop_superseded_private_keys_in_both_series() {
+        let _spawn_guard = crate::SPAWN_LOCK.read().await;
+        let (dir, store) = setup();
+        let issuer = superseded_issuer(dir.path(), store.clone());
+        let blind = key_status::public_id(&issuer.snapshot().blind[0].public.key_id());
+        let metadata = key_status::public_id(&issuer.snapshot().metadata[0].public.key_id());
+        let listener = ControlListener::bind(dir.path()).unwrap();
+        let server = tokio::spawn(listener.serve(
+            store.clone(),
+            None,
+            ScopedPolicy::default(),
+            Some(issuer.clone()),
+        ));
+        let status = key_status_live(dir.path()).await.unwrap();
+        assert!(status.contains(&format!("retired-for-issuance {blind} ")));
+        assert!(status.contains(&format!("metadata-retired-for-issuance {metadata} ")));
+        key_change_live(
+            dir.path(),
+            &format!("retire-key blind {blind}\n"),
+            KEY_CHANGE_TIMEOUT,
+        )
+        .await
+        .unwrap();
+        key_change_live(
+            dir.path(),
+            &format!("retire-key metadata {metadata}\n"),
+            KEY_CHANGE_TIMEOUT,
+        )
+        .await
+        .unwrap();
+        // The retired keys leave the signing sets, and a second retirement is refused.
+        assert_eq!(issuer.snapshot().blind.len(), 1);
+        assert_eq!(issuer.snapshot().metadata.len(), 1);
+        let status = key_status_live(dir.path()).await.unwrap();
+        assert!(status.contains(&format!("retired {blind} ")));
+        assert!(status.contains(&format!("metadata-retired {metadata} ")));
+        assert_eq!(
+            key_change_live(
+                dir.path(),
+                &format!("retire-key blind {blind}\n"),
+                KEY_CHANGE_TIMEOUT
+            )
+            .await,
+            Err(RETIRE_REFUSED)
+        );
+        server.abort();
+    }
+
+    #[test]
+    fn key_command_lines_parse_only_in_their_exact_form() {
+        let id = "ab".repeat(32);
+        assert_eq!(parse_key(b"key-status\n"), Some(KeyCommand::Status));
+        assert_eq!(
+            parse_key(b"stage-key metadata\n"),
+            Some(KeyCommand::Stage(LiveSeries::Metadata))
+        );
+        assert_eq!(
+            parse_key(format!("schedule-key blind {id} 7200\n").as_bytes()),
+            Some(KeyCommand::Schedule {
+                series: LiveSeries::Blind,
+                key_id: [0xab; 32],
+                at: 7200,
+            })
+        );
+        assert_eq!(
+            parse_key(format!("retire-key metadata {id}\n").as_bytes()),
+            Some(KeyCommand::Retire {
+                series: LiveSeries::Metadata,
+                key_id: [0xab; 32],
+            })
+        );
+        for invalid in [
+            "key-status".to_owned(),
+            "stage-key credit\n".to_owned(),
+            "stage-key blind extra\n".to_owned(),
+            format!("schedule-key blind {id} +7200\n"),
+            format!("schedule-key blind {id}\n"),
+            format!("retire-key blind {}\n", "zz".repeat(32)),
+            "stage-key blind\nkey-status\n".to_owned(),
+        ] {
+            assert_eq!(parse_key(invalid.as_bytes()), None, "{invalid}");
+        }
+    }
+
+    #[test]
+    fn key_replies_are_checked_and_map_to_the_fixed_messages() {
+        let id = "cd".repeat(32);
+        assert_eq!(change_reply("ok\n"), Ok(String::new()));
+        assert_eq!(change_reply(&format!("ok {id}\n")), Ok(id.clone()));
+        assert_eq!(
+            change_reply(&format!("refused {STAGE_REFUSED}\n")),
+            Err(STAGE_REFUSED)
+        );
+        assert_eq!(
+            change_reply(&format!("failed {RELOAD_FAILED}\n")),
+            Err(RELOAD_FAILED)
+        );
+        // Text that is not a fixed message, or a malformed reply, becomes the generic key error.
+        for bad in [
+            "refused something else\n",
+            "ok short\n",
+            "ok\nextra\n",
+            "error\n",
+        ] {
+            assert_eq!(change_reply(bad), Err(KEY_ERROR), "{bad}");
+        }
     }
 }

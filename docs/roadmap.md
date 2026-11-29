@@ -33,11 +33,11 @@ The [integration kit](integration.md) lets an application protect routes and req
 
 The browser and server packages are in this repository. They are not published while release publishing is blocked.
 
-## Online scheduling would remove the rotation restart
+## Online scheduling removes the rotation restart
 
 The Issuer's directory announces each scheduled key with its RFC 9578 `not-before` time, and Origins install and retire keys from it while they serve. On a host with both roles, `systemctl start freebird-rotate` performs a whole rotation with a cold backup and catalog, and `freebird-retire.timer` finishes it. Each step stops both services for a few seconds.
 
-**Online scheduling on the Issuer** is the remaining planned step. The Issuer would stage and schedule keys over its control socket and load the new key while it serves. With following Origins, a rotation would then need no restart at all, although the cold backup that records each key change would still stop both services briefly.
+**Online scheduling on the Issuer** is implemented for ordinary and scoped-token keys. `rotate-live` stages and schedules keys over the Issuer's control socket, and the Issuer loads them while it serves, so with following Origins a rotation needs no restart. The cold backup that records each key change still stops both services briefly. Credit keys do not rotate yet.
 
 ## Publishing follows independent review
 

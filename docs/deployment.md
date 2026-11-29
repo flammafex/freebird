@@ -322,6 +322,28 @@ including remote Origins. They install the new key from the directory before
 `S`. To rotate without the units, stop both services and run
 `"$bin" rotate /etc/freebird/freebird.conf` as root. Run `retire` after `S+420`.
 
+### Rotate without stopping the Issuer when the Origin follows.
+
+With `follow_issuer = true`, the running Issuer can stage and schedule keys
+over its control socket and load them while it serves:
+
+```sh
+runuser -u freebird-issuer -- "$bin" rotate-live /etc/freebird/freebird.conf
+```
+
+`rotate-live` retires keys that are due, stages a key for each enabled series,
+and schedules it for the same hour `S` as `rotate`. The directory announces the
+key at once, and the Origin installs it from the directory. The command refuses
+without `follow_issuer = true` on a host that runs both roles. It cannot read
+the Origin's state while the Origin runs, so check the Origin's log for the
+installation. `retire-live` retires due keys the same way, and
+`issuer-key-status-live`, `stage-issuer-key-live`, `activate-issuer-key-live`,
+and `retire-issuer-key-live` are the live counterparts of the offline commands.
+A live change writes no cold backup or catalog: `rotation-due` reports work due
+until the stopped `retire` from `freebird-retire.timer`, or one you run, writes
+them. Staging a scoped-token key takes up to a minute, during which the control
+socket answers nothing else.
+
 ### Rotate on the Issuer alone when the Origin follows.
 
 The Origin follows the Issuer's directory by default (`follow_issuer = true`),

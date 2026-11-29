@@ -97,7 +97,10 @@ The log shows `key follower: installed key <new> announced by the Issuer to
 start at <time>`. The directory now lists the new key first with its
 `not-before` time, and tokens keep working with the current key until then.
 Restarting the Origin only makes it check at once; otherwise it checks every
-five minutes. Starting the Issuer also reruns `init`, which keeps the
+five minutes, and after a failed check it retries after 15 seconds, then
+less often. Without stopping the Issuer, `$compose exec -T issuer
+freebird-privacy-pass-service rotate-live /etc/freebird/freebird.conf` does
+the same rotation over the Issuer's control socket. Starting the Issuer also reruns `init`, which keeps the
 existing state and exits.
 
 ## Stop or reset the stack.

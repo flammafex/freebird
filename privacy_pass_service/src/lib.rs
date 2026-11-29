@@ -17,6 +17,7 @@ pub mod credit_spend;
 pub mod follow;
 pub mod issuer;
 pub mod key_history;
+pub mod key_status;
 pub mod key_store;
 pub mod origin;
 pub mod pow;

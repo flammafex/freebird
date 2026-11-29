@@ -5,9 +5,11 @@ use crate::app_admission::valid_name;
 use crate::app_admission::AppAdmission;
 use crate::browser::{self, BrowserOrigin};
 use crate::key_history::{self, Entry};
+use crate::key_status;
 use crate::key_store::{
-    select_active, CreditKeyStore, CreditSigningKey, KeyRecord, KeyStore, MetadataKeyStore,
-    MetadataSigningKey, SigningKey,
+    select_active, CreditKeyStore, CreditSigningKey, KeyKind, KeyRecord, KeyState, KeyStore,
+    MetadataKeyStore, MetadataSigningKey, SigningKey, Store, ACTIVATE_CANDIDATE_MISMATCH,
+    ACTIVATE_REFUSED, RETIRE_REFUSED, STAGE_REFUSED, STATUS_UNREADABLE,
 };
 use crate::pow::Pow;
 use crate::reverse::CredentialRequest;
@@ -40,7 +42,7 @@ use std::{
     path::Path,
     sync::{
         atomic::{AtomicU64, Ordering},
-        Arc,
+        Arc, RwLock,
     },
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -62,24 +64,125 @@ pub(crate) struct CreditIssuing {
     pub(crate) origin_name: String,
 }
 
+/// The key state that a live change replaces: the signing keys of each series, the merged key
+/// history, and the records that the reverse flow and standing tokens check. A request takes one
+/// `Arc<Keys>` and uses it from key selection to signing, so a reload never changes a request's keys.
+pub(crate) struct Keys {
+    /// Type-2 private keys that have an activation hour, in activation order.
+    pub(crate) blind: Vec<SigningKey>,
+    /// Public-metadata private keys in activation order. Empty when public metadata is off.
+    pub(crate) metadata: Vec<MetadataSigningKey>,
+    /// Every key with a start time, in start order, including retired keys. The published history
+    /// lists the ones that have started.
+    history: Vec<Entry>,
+    /// Records of every series for the reverse flow and standing tokens, with successor windows.
+    pub(crate) records: Vec<(u16, KeyRecord)>,
+}
+
+impl Keys {
+    /// Reads every series from its store, as startup does. The stores are locked by the caller's
+    /// Issuer, so the result is consistent with the stores' high-water marks.
+    fn load(blind: &KeyStore, metadata: Option<&MetadataKeyStore>, now: u64) -> Result<Self> {
+        let blind_manifest = blind.manifest(now)?;
+        let blind_keys = blind.signing_keys(now)?;
+        let mut history = key_history::started(&blind_manifest.keys, u64::MAX, 2);
+        let mut records: Vec<(u16, KeyRecord)> = blind_manifest
+            .keys
+            .into_iter()
+            .map(|key| (2, key))
+            .collect();
+        let mut metadata_keys = Vec::new();
+        if let Some(store) = metadata {
+            let manifest = store.manifest(now)?;
+            metadata_keys = store.signing_keys(now)?;
+            history = key_history::merge(
+                history,
+                key_history::started(&manifest.keys, u64::MAX, METADATA_TOKEN_TYPE),
+            );
+            records.extend(
+                manifest
+                    .keys
+                    .into_iter()
+                    .map(|key| (METADATA_TOKEN_TYPE, key)),
+            );
+        }
+        Ok(Self {
+            blind: blind_keys,
+            metadata: metadata_keys,
+            history,
+            records,
+        })
+    }
+}
+
+/// The swappable holder for `Keys`. Readers clone the `Arc` under a short read lock, so a reload
+/// never waits for a request, and a request never sees a partly replaced schedule.
+pub(crate) struct LiveKeys {
+    current: RwLock<Arc<Keys>>,
+}
+
+impl LiveKeys {
+    fn new(keys: Keys) -> Self {
+        Self {
+            current: RwLock::new(Arc::new(keys)),
+        }
+    }
+
+    pub(crate) fn snapshot(&self) -> Arc<Keys> {
+        match self.current.read() {
+            Ok(current) => current.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        }
+    }
+
+    fn replace(&self, keys: Keys) {
+        match self.current.write() {
+            Ok(mut current) => *current = Arc::new(keys),
+            Err(poisoned) => *poisoned.into_inner() = Arc::new(keys),
+        }
+    }
+}
+
+/// A key series that operators can change while the Issuer runs. The anonymous-credit series is
+/// not live yet: it keeps its startup keys until a later change adds its rotation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LiveSeries {
+    Blind,
+    Metadata,
+}
+
+/// Why a live key change did not complete. `Refused` means nothing changed, and its message is the
+/// offline command's message. `Failed` means the change was committed but the running Issuer could
+/// not reload it, so the Issuer keeps serving from its previous schedule until it restarts.
+#[derive(Debug, PartialEq, Eq)]
+pub enum LiveError {
+    Refused(&'static str),
+    Failed(&'static str),
+}
+
+pub const RELOAD_FAILED: &str =
+    "key change committed, but the running issuer could not reload its keys; restart the issuer before relying on it";
+pub const METADATA_STATUS_UNREADABLE: &str = "cannot read public metadata key status";
+pub const CREDIT_STATUS_UNREADABLE: &str = "cannot read credit key status";
+pub const METADATA_OFF: &str =
+    "public metadata is off on this issuer, so it has no metadata key series";
+
 pub struct Issuer {
-    /// Keeps the key store locked while the issuer serves so that offline maintenance cannot change it.
-    _key_store: KeyStore,
-    /// Stores activated and scheduled private keys in order of activation hour.
-    keys: Arc<Vec<SigningKey>>,
+    /// Keeps the type-2 key store locked while the issuer serves. Live changes go through this
+    /// handle, which the control socket also holds.
+    key_store: Arc<KeyStore>,
     /// The optional type `0xDA7A` key series, also locked while the issuer serves. It shares
     /// the latch with the type-2 series.
-    metadata_store: Option<MetadataKeyStore>,
-    metadata_keys: Arc<Vec<MetadataSigningKey>>,
+    metadata_store: Option<Arc<MetadataKeyStore>>,
+    /// The signing keys, history, and records for the reverse flow and standing tokens. A live
+    /// change swaps in a new snapshot, and requests keep the one they started with.
+    live: Arc<LiveKeys>,
     /// Records the highest observed hour so that a clock rollback cannot select an older key.
     latch: AtomicU64,
     pub(crate) admission: Arc<AdmissionStore>,
     pub(crate) issuer_name: String,
     request_url: String,
     pub(crate) signers: Arc<Semaphore>,
-    /// Every key with a start time, in start order, including retired keys. The published
-    /// history lists the ones that have started.
-    history: Vec<Entry>,
     /// The most tokens one admission can buy in a generic batch; 1 turns batching off.
     batch_size: usize,
     max_token_lifetime: u64,
@@ -105,24 +208,14 @@ impl Issuer {
         self
     }
 
-    pub(crate) fn reverse_keys(&self, now: u64) -> Result<Vec<(u16, KeyRecord)>> {
-        let mut keys: Vec<_> = self
-            ._key_store
-            .manifest(now)?
-            .keys
-            .into_iter()
-            .map(|key| (2, key))
-            .collect();
-        if let Some(store) = &self.metadata_store {
-            keys.extend(
-                store
-                    .manifest(now)?
-                    .keys
-                    .into_iter()
-                    .map(|key| (METADATA_TOKEN_TYPE, key)),
-            );
-        }
-        Ok(keys)
+    /// The live key holder, for the reverse and standing state that reads the same records.
+    pub(crate) fn live(&self) -> Arc<LiveKeys> {
+        self.live.clone()
+    }
+
+    /// The current key snapshot. A request takes one and uses it until it finishes.
+    pub(crate) fn snapshot(&self) -> Arc<Keys> {
+        self.live.snapshot()
     }
 
     pub(crate) fn reverse_permit(
@@ -136,14 +229,17 @@ impl Issuer {
 
     pub(crate) fn reverse_target(
         &self,
+        keys: &Keys,
         request: &CredentialRequest,
         now: u64,
     ) -> std::result::Result<usize, StatusCode> {
         match request {
             CredentialRequest::Blind(requests, _) => {
-                let index = self.selected(now).ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+                let index = self
+                    .selected(keys, now)
+                    .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
                 if requests.iter().any(|request| {
-                    request.truncated_token_key_id != self.keys[index].public.key_id()[31]
+                    request.truncated_token_key_id != keys.blind[index].public.key_id()[31]
                 }) {
                     return Err(StatusCode::BAD_REQUEST);
                 }
@@ -151,10 +247,10 @@ impl Issuer {
             }
             CredentialRequest::Metadata(extended) => {
                 let index = self
-                    .selected_metadata(now)
+                    .selected_metadata(keys, now)
                     .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
                 if extended.request.truncated_token_key_id
-                    != self.metadata_keys[index].public.key_id()[31]
+                    != keys.metadata[index].public.key_id()[31]
                 {
                     return Err(StatusCode::BAD_REQUEST);
                 }
@@ -179,6 +275,7 @@ impl Issuer {
 
     pub(crate) fn reverse_sign(
         &self,
+        keys: &Keys,
         request: &CredentialRequest,
         index: usize,
     ) -> std::result::Result<Vec<u8>, StatusCode> {
@@ -187,7 +284,7 @@ impl Issuer {
                 let responses: Vec<_> = requests
                     .iter()
                     .map(|request| {
-                        self.keys[index]
+                        keys.blind[index]
                             .secret
                             .blind_sign(&request.blinded_msg)
                             .map(|blind_sig| Some(TokenResponse { blind_sig }))
@@ -204,7 +301,7 @@ impl Issuer {
                         .to_vec())
                 }
             }
-            CredentialRequest::Metadata(extended) => self.metadata_keys[index]
+            CredentialRequest::Metadata(extended) => keys.metadata[index]
                 .secret
                 .blind_sign(
                     &extended.extensions.serialize(),
@@ -247,28 +344,25 @@ impl Issuer {
         {
             bail!("issuer request URI must identify this issuer's issuance endpoint");
         }
-        let key_store = KeyStore::open(key_path)?;
-        let keys = key_store.signing_keys(now)?;
+        let key_store = Arc::new(KeyStore::open(key_path)?);
         // Credit keys are deliberately absent: credit tokens are verified privately by the Issuer,
         // so an offline verifier of the published history could not check them.
-        let history = key_history::started(&key_store.manifest(now)?.keys, u64::MAX, 2);
+        let keys = Keys::load(&key_store, None, now)?;
         let hour = now / SECONDS_PER_HOUR;
-        let hours: Vec<u64> = keys.iter().map(|k| k.activation_hour).collect();
+        let hours: Vec<u64> = keys.blind.iter().map(|k| k.activation_hour).collect();
         ensure!(
             select_active(&hours, hour).is_some(),
             "no active issuer key at this time"
         );
         Ok(Self {
-            _key_store: key_store,
-            keys: Arc::new(keys),
+            key_store,
             metadata_store: None,
-            metadata_keys: Arc::new(Vec::new()),
+            live: Arc::new(LiveKeys::new(keys)),
             latch: AtomicU64::new(hour),
             admission,
             issuer_name,
             request_url,
             signers: Arc::new(Semaphore::new(SIGNER_CAPACITY)),
-            history,
             batch_size: 1,
             max_token_lifetime: 0,
             standing: None,
@@ -335,28 +429,153 @@ impl Issuer {
 
     /// Enables the separate public-metadata key series, keeping its store locked.
     pub fn with_metadata_keys(mut self, path: impl AsRef<Path>, now: u64) -> Result<Self> {
-        let store = MetadataKeyStore::open(path)?;
-        let keys = store.signing_keys(now)?;
+        let store = Arc::new(MetadataKeyStore::open(path)?);
+        let keys = Keys::load(&self.key_store, Some(store.as_ref()), now)?;
         let hour = self.latch.load(Ordering::SeqCst);
-        let hours: Vec<_> = keys.iter().map(|key| key.activation_hour).collect();
+        let hours: Vec<_> = keys
+            .metadata
+            .iter()
+            .map(|key| key.activation_hour)
+            .collect();
         ensure!(
             select_active(&hours, hour).is_some(),
             "no active metadata issuer key at this time"
         );
-        self.history = key_history::merge(
-            self.history,
-            key_history::started(&store.manifest(now)?.keys, u64::MAX, METADATA_TOKEN_TYPE),
-        );
-        self.metadata_keys = Arc::new(keys);
+        self.live.replace(keys);
         self.metadata_store = Some(store);
         Ok(self)
     }
 
-    fn selected_metadata(&self, now: u64) -> Option<usize> {
+    /// Reads every series from its store and swaps the result in. The caller has just committed a
+    /// change, so `now` is at or after each store's high-water mark. The latch rules are unchanged:
+    /// the active key must exist at the later of the latch and `now`, for each enabled series.
+    pub(crate) fn reload(&self, now: u64) -> Result<()> {
+        let keys = Keys::load(&self.key_store, self.metadata_store.as_deref(), now)?;
+        let effective = self
+            .latch
+            .load(Ordering::SeqCst)
+            .max(now / SECONDS_PER_HOUR);
+        let hours: Vec<u64> = keys.blind.iter().map(|key| key.activation_hour).collect();
+        ensure!(
+            select_active(&hours, effective).is_some(),
+            "no active issuer key at this time"
+        );
+        if self.metadata_store.is_some() {
+            let hours: Vec<u64> = keys
+                .metadata
+                .iter()
+                .map(|key| key.activation_hour)
+                .collect();
+            ensure!(
+                select_active(&hours, effective).is_some(),
+                "no active metadata issuer key at this time"
+            );
+        }
+        self.live.replace(keys);
+        Ok(())
+    }
+
+    fn metadata_store(&self) -> std::result::Result<&MetadataKeyStore, LiveError> {
+        self.metadata_store
+            .as_deref()
+            .ok_or(LiveError::Refused(METADATA_OFF))
+    }
+
+    /// Swaps in the stores' current state after a committed change.
+    fn commit(&self, now: u64) -> std::result::Result<(), LiveError> {
+        self.reload(now)
+            .map_err(|_| LiveError::Failed(RELOAD_FAILED))
+    }
+
+    /// Stages a new key in `series` and returns its ID. Refused as the offline `stage-issuer-key` is.
+    pub(crate) fn live_stage(
+        &self,
+        series: LiveSeries,
+        now: u64,
+    ) -> std::result::Result<[u8; 32], LiveError> {
+        let id = match series {
+            LiveSeries::Blind => self.key_store.stage(now),
+            LiveSeries::Metadata => self.metadata_store()?.stage(now),
+        }
+        .map_err(|_| LiveError::Refused(STAGE_REFUSED))?;
+        self.commit(now)?;
+        Ok(id)
+    }
+
+    /// Schedules the staged or scheduled key `key_id` to start at `at`, as the offline activation does.
+    pub(crate) fn live_schedule(
+        &self,
+        series: LiveSeries,
+        key_id: [u8; 32],
+        at: u64,
+        now: u64,
+    ) -> std::result::Result<(), LiveError> {
+        match series {
+            LiveSeries::Blind => schedule_in(&self.key_store, key_id, at, now)?,
+            LiveSeries::Metadata => schedule_in(self.metadata_store()?, key_id, at, now)?,
+        }
+        self.commit(now)
+    }
+
+    /// Removes the private material of a superseded key in `series`, as the offline retirement does.
+    pub(crate) fn live_retire(
+        &self,
+        series: LiveSeries,
+        key_id: [u8; 32],
+        now: u64,
+    ) -> std::result::Result<(), LiveError> {
+        match series {
+            LiveSeries::Blind => self.key_store.retire(key_id, now),
+            LiveSeries::Metadata => self.metadata_store()?.retire(key_id, now),
+        }
+        .map_err(|_| LiveError::Refused(RETIRE_REFUSED))?;
+        self.commit(now)
+    }
+
+    /// The status listing, with the same lines as the offline `issuer-key-status`. Metadata lines
+    /// appear when public metadata is on, and credit lines when credits are on.
+    pub(crate) fn status_text(&self, now: u64) -> std::result::Result<String, &'static str> {
+        let manifest = self
+            .key_store
+            .manifest(now)
+            .map_err(|_| STATUS_UNREADABLE)?;
+        let mut rows = key_status::rows(&manifest.keys, key_status::issuer_state)?;
+        if let Some(store) = &self.metadata_store {
+            let metadata = store
+                .manifest(now)
+                .map_err(|_| METADATA_STATUS_UNREADABLE)?;
+            rows.extend(key_status::rows(
+                &metadata.keys,
+                key_status::metadata_state,
+            )?);
+        }
+        if let Some(store) = &self._credit_store {
+            let credit = store.manifest(now).map_err(|_| CREDIT_STATUS_UNREADABLE)?;
+            rows.extend(key_status::rows(&credit.keys, key_status::credit_state)?);
+        }
+        Ok(key_status::render(manifest.now, manifest.high_water, &rows))
+    }
+
+    /// Stages a metadata key from a fixture secret. Generating a metadata key takes too long for
+    /// unit tests, so tests that need a staged metadata key use this instead of `live_stage`.
+    #[cfg(test)]
+    pub(crate) fn stage_metadata_fixture(
+        &self,
+        secret: freebird_crypto::public_metadata::MetadataSecretKey,
+        now: u64,
+    ) -> [u8; 32] {
+        self.metadata_store
+            .as_ref()
+            .expect("public metadata is on")
+            .stage_key(now, secret)
+            .expect("stage metadata fixture")
+    }
+
+    fn selected_metadata(&self, keys: &Keys, now: u64) -> Option<usize> {
         let hour = now / SECONDS_PER_HOUR;
         let effective = self.latch.fetch_max(hour, Ordering::SeqCst).max(hour);
-        let hours: Vec<_> = self
-            .metadata_keys
+        let hours: Vec<_> = keys
+            .metadata
             .iter()
             .map(|key| key.activation_hour)
             .collect();
@@ -364,18 +583,19 @@ impl Issuer {
     }
 
     /// Updates the highest observed hour with `now` if it is later, then returns the index of the selected key.
-    fn selected(&self, now: u64) -> Option<usize> {
+    fn selected(&self, keys: &Keys, now: u64) -> Option<usize> {
         let hour = now / SECONDS_PER_HOUR;
         let previous = self.latch.fetch_max(hour, Ordering::SeqCst);
         let effective = previous.max(hour);
-        let hours: Vec<u64> = self.keys.iter().map(|k| k.activation_hour).collect();
+        let hours: Vec<u64> = keys.blind.iter().map(|k| k.activation_hour).collect();
         select_active(&hours, effective)
     }
 
     /// Returns the directory body at `now`: every scheduled key, then the key selected at `now`.
     pub fn directory_at(&self, now: u64) -> Result<String> {
-        let index = self.selected(now).context("no active issuer key")?;
-        Ok(self.directory_for(index, now))
+        let keys = self.snapshot();
+        let index = self.selected(&keys, now).context("no active issuer key")?;
+        Ok(self.directory_for(&keys, index, now))
     }
 
     /// Lists keys in RFC 9578 Section 4 preference order. Scheduled keys come first, latest
@@ -383,7 +603,7 @@ impl Issuer {
     /// install it before it activates. The selected key comes last without `not-before`, as in
     /// the RFC's example, so a Client uses it now even if the Client's clock is slightly behind.
     /// Superseded keys are omitted. The Issuer still signs only with the selected key.
-    fn directory_for(&self, index: usize, now: u64) -> String {
+    fn directory_for(&self, keys: &Keys, index: usize, now: u64) -> String {
         let entry = |key: &SigningKey, scheduled: bool| {
             let mut entry = serde_json::json!({
                 "token-type": 2,
@@ -394,14 +614,14 @@ impl Issuer {
             }
             entry
         };
-        // `keys` is sorted by activation hour, so the keys after `index` are the scheduled ones.
-        let mut token_keys: Vec<_> = self.keys[index + 1..]
+        // `blind` is sorted by activation hour, so the keys after `index` are the scheduled ones.
+        let mut token_keys: Vec<_> = keys.blind[index + 1..]
             .iter()
             .rev()
             .map(|key| entry(key, true))
-            .chain(std::iter::once(entry(&self.keys[index], false)))
+            .chain(std::iter::once(entry(&keys.blind[index], false)))
             .collect();
-        if let Some(index) = self.selected_metadata(now) {
+        if let Some(index) = self.selected_metadata(keys, now) {
             let entry = |key: &MetadataSigningKey, scheduled: bool| {
                 let mut entry = serde_json::json!({
                     "token-type": METADATA_TOKEN_TYPE,
@@ -414,11 +634,11 @@ impl Issuer {
                 entry
             };
             token_keys.extend(
-                self.metadata_keys[index + 1..]
+                keys.metadata[index + 1..]
                     .iter()
                     .rev()
                     .map(|key| entry(key, true))
-                    .chain(std::iter::once(entry(&self.metadata_keys[index], false))),
+                    .chain(std::iter::once(entry(&keys.metadata[index], false))),
             );
         }
         if let Some(index) = self.selected_credit(now) {
@@ -451,11 +671,16 @@ impl Issuer {
     /// Returns the published key history at `now`: every key that has started, as of the
     /// highest hour this process has observed, so it never shrinks when the clock steps back.
     pub fn key_history_at(&self, now: u64) -> String {
+        let keys = self.snapshot();
+        self.key_history_for(&keys, now)
+    }
+
+    fn key_history_for(&self, keys: &Keys, now: u64) -> String {
         let hour = self
             .latch
             .fetch_max(now / SECONDS_PER_HOUR, Ordering::SeqCst);
         let effective = now.max(hour.saturating_mul(SECONDS_PER_HOUR));
-        let started: Vec<Entry> = self
+        let started: Vec<Entry> = keys
             .history
             .iter()
             .filter(|entry| entry.not_before <= effective)
@@ -466,11 +691,11 @@ impl Issuer {
 
     /// The cache lifetime for the directory and key history: at most 60 seconds, and never past
     /// the next scheduled activation, when both documents change.
-    fn max_age(&self, index: usize, now: u64) -> u64 {
-        let next_type_two = self.keys.get(index + 1).map(|key| key.activation_hour);
+    fn max_age(&self, keys: &Keys, index: usize, now: u64) -> u64 {
+        let next_type_two = keys.blind.get(index + 1).map(|key| key.activation_hour);
         let next_metadata = self
-            .selected_metadata(now)
-            .and_then(|index| self.metadata_keys.get(index + 1))
+            .selected_metadata(keys, now)
+            .and_then(|index| keys.metadata.get(index + 1))
             .map(|key| key.activation_hour);
         let next_credit = self
             .selected_credit(now)
@@ -487,7 +712,8 @@ impl Issuer {
     }
 
     fn key_history_response_at(&self, now: u64) -> Response {
-        let Some(index) = self.selected(now) else {
+        let keys = self.snapshot();
+        let Some(index) = self.selected(&keys, now) else {
             return StatusCode::SERVICE_UNAVAILABLE.into_response();
         };
         (
@@ -495,10 +721,10 @@ impl Issuer {
                 (header::CONTENT_TYPE, "application/json".to_owned()),
                 (
                     header::CACHE_CONTROL,
-                    format!("public, max-age={}", self.max_age(index, now)),
+                    format!("public, max-age={}", self.max_age(&keys, index, now)),
                 ),
             ],
-            self.key_history_at(now),
+            self.key_history_for(&keys, now),
         )
             .into_response()
     }
@@ -506,10 +732,11 @@ impl Issuer {
     /// Use the same key selection for the body and cache lifetime so that the cached directory
     /// expires by the next scheduled activation.
     fn directory_response_at(&self, now: u64) -> Response {
-        let Some(index) = self.selected(now) else {
+        let keys = self.snapshot();
+        let Some(index) = self.selected(&keys, now) else {
             return StatusCode::SERVICE_UNAVAILABLE.into_response();
         };
-        let max_age = self.max_age(index, now);
+        let max_age = self.max_age(&keys, index, now);
         (
             [
                 (
@@ -518,7 +745,7 @@ impl Issuer {
                 ),
                 (header::CACHE_CONTROL, format!("public, max-age={max_age}")),
             ],
-            self.directory_for(index, now),
+            self.directory_for(&keys, index, now),
         )
             .into_response()
     }
@@ -627,17 +854,16 @@ impl Issuer {
             _ => return StatusCode::BAD_REQUEST.into_response(),
         }
         let scope = scope.to_vec();
-        let Some(index) = self.selected_metadata(now) else {
+        let keys = self.snapshot();
+        let Some(index) = self.selected_metadata(&keys, now) else {
             return StatusCode::SERVICE_UNAVAILABLE.into_response();
         };
-        if extended.request.truncated_token_key_id != self.metadata_keys[index].public.key_id()[31]
-        {
+        if extended.request.truncated_token_key_id != keys.metadata[index].public.key_id()[31] {
             return StatusCode::BAD_REQUEST.into_response();
         }
-        let keys = self.metadata_keys.clone();
         match self
             .consume_and_sign(parts, now, Some((scope, expires)), move || {
-                keys[index]
+                keys.metadata[index]
                     .secret
                     .blind_sign(
                         &extended.extensions.serialize(),
@@ -671,14 +897,15 @@ impl Issuer {
             Ok(request) => request,
             Err(_) => return StatusCode::UNPROCESSABLE_ENTITY.into_response(),
         };
-        let Some(index) = self.selected(now) else {
+        let keys = self.snapshot();
+        let Some(index) = self.selected(&keys, now) else {
             return StatusCode::SERVICE_UNAVAILABLE.into_response();
         };
-        if token_request.truncated_token_key_id != self.keys[index].public.key_id()[31] {
+        if token_request.truncated_token_key_id != keys.blind[index].public.key_id()[31] {
             return StatusCode::UNPROCESSABLE_ENTITY.into_response();
         }
         match self
-            .sign(parts, index, vec![Some(token_request)], now, standing)
+            .sign(parts, keys, index, vec![Some(token_request)], now, standing)
             .await
         {
             Ok(mut signatures) => match signatures.pop().flatten() {
@@ -711,10 +938,11 @@ impl Issuer {
             Ok(entries) if entries.len() <= self.batch_size => entries,
             _ => return StatusCode::UNPROCESSABLE_ENTITY.into_response(),
         };
-        let Some(index) = self.selected(now) else {
+        let keys = self.snapshot();
+        let Some(index) = self.selected(&keys, now) else {
             return StatusCode::SERVICE_UNAVAILABLE.into_response();
         };
-        let selected = self.keys[index].public.key_id()[31];
+        let selected = keys.blind[index].public.key_id()[31];
         let requests: Vec<Option<TokenRequest>> = entries
             .into_iter()
             .map(|entry| match entry {
@@ -729,7 +957,7 @@ impl Issuer {
         if requests.iter().all(Option::is_none) {
             return StatusCode::UNPROCESSABLE_ENTITY.into_response();
         }
-        match self.sign(parts, index, requests, now, standing).await {
+        match self.sign(parts, keys, index, requests, now, standing).await {
             Ok(signatures) => {
                 let responses: Vec<Option<TokenResponse>> = signatures
                     .into_iter()
@@ -865,10 +1093,11 @@ impl Issuer {
         if !valid_name(&name) {
             return StatusCode::NOT_FOUND.into_response();
         }
-        let Some(index) = self.selected_metadata(now) else {
+        let keys = self.snapshot();
+        let Some(index) = self.selected_metadata(&keys, now) else {
             return StatusCode::SERVICE_UNAVAILABLE.into_response();
         };
-        let spki = self.metadata_keys[index].public.to_spki().to_vec();
+        let spki = keys.metadata[index].public.to_spki().to_vec();
         let Ok(extensions) = Extensions::scope(scope_for(&name).as_bytes()) else {
             return StatusCode::NOT_FOUND.into_response();
         };
@@ -896,21 +1125,22 @@ impl Issuer {
     /// Checks the admission header, takes a signer permit, and in one blocking job commits the
     /// code's removal and then signs each present request with the selected key. A lost or
     /// failed response still consumes the code, which is never refunded.
+    /// Signs with the key that `index` selected in `keys`, the same snapshot the request selected from.
     async fn sign(
         &self,
         parts: &Parts,
+        keys: Arc<Keys>,
         index: usize,
         requests: Vec<Option<TokenRequest>>,
         now: u64,
         standing: Option<StandingSpend>,
     ) -> std::result::Result<Vec<Option<[u8; 256]>>, StatusCode> {
-        let keys = self.keys.clone();
         let sign = move || {
             requests
                 .into_iter()
                 .map(|request| {
                     request
-                        .map(|request| keys[index].secret.blind_sign(&request.blinded_msg))
+                        .map(|request| keys.blind[index].secret.blind_sign(&request.blinded_msg))
                         .transpose()
                         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
                 })
@@ -985,6 +1215,36 @@ impl Issuer {
         .await;
         result.map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
     }
+}
+
+/// Schedules `key_id` for `at` in one series, with the offline activation's candidate check and
+/// refusals. The candidate is the staged key, or else the scheduled key.
+fn schedule_in<K: KeyKind>(
+    store: &Store<K>,
+    key_id: [u8; 32],
+    at: u64,
+    now: u64,
+) -> std::result::Result<(), LiveError> {
+    let manifest = store
+        .manifest(now)
+        .map_err(|_| LiveError::Refused(STATUS_UNREADABLE))?;
+    let candidate = manifest
+        .keys
+        .iter()
+        .find(|key| key.state == KeyState::Staged)
+        .or_else(|| {
+            manifest
+                .keys
+                .iter()
+                .find(|key| key.state == KeyState::Scheduled)
+        });
+    if candidate.map(|key| key.key_id) != Some(key_id) {
+        return Err(LiveError::Refused(ACTIVATE_CANDIDATE_MISMATCH));
+    }
+    store
+        .schedule_activation(at, now)
+        .map(|_| ())
+        .map_err(|_| LiveError::Refused(ACTIVATE_REFUSED))
 }
 
 pub fn router(issuer: Arc<Issuer>) -> Router {
@@ -1218,6 +1478,7 @@ pub(crate) mod credit_support {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::key_status;
     use crate::key_store::KeyStore;
     use freebird_common::privacy_pass::{
         extensions::{Extension, Extensions},
@@ -1334,7 +1595,8 @@ mod tests {
         let _spawn_guard = crate::SPAWN_LOCK.read().await;
         let (_dir, issuer) = metadata_fixture(false);
         let issuer = issuer.with_max_token_lifetime(2);
-        let public = &issuer.metadata_keys[0].public;
+        let keys = issuer.snapshot();
+        let public = &keys.metadata[0].public;
         let extensions = Extensions::scope_with_expiry(b"ballot:1", 3600).unwrap();
         let input = metadata_token_input(&[7; 32], &[8; 32], &public.key_id());
         let (blinded_msg, state) = public.blind(&extensions.serialize(), &input).unwrap();
@@ -1426,7 +1688,8 @@ mod tests {
     async fn metadata_issuance_binds_scope_and_rejects_wrong_admission_scopes() {
         let _spawn_guard = crate::SPAWN_LOCK.read().await;
         let (_dir, issuer) = metadata_fixture(false);
-        let public = &issuer.metadata_keys[0].public;
+        let keys = issuer.snapshot();
+        let public = &keys.metadata[0].public;
         let (extended, state, input) = metadata_blinded(public, b"ballot:1");
         let wrong_scope = issuer
             .admission
@@ -1457,7 +1720,8 @@ mod tests {
             .admission
             .provision_scoped(T0 as i64, b"ballot:1")
             .unwrap();
-        let ordinary = blinded(&issuer.keys[0].public, &issuer.keys[0].public.key_id());
+        let keys = issuer.snapshot();
+        let ordinary = blinded(&keys.blind[0].public, &keys.blind[0].public.key_id());
         assert_eq!(
             issue_at_with(&issuer, ordinary.wire, &code, T0)
                 .await
@@ -1494,7 +1758,8 @@ mod tests {
     async fn metadata_bad_requests_leave_admission_unspent() {
         let _spawn_guard = crate::SPAWN_LOCK.read().await;
         let (_dir, issuer) = metadata_fixture(false);
-        let (extended, _, _) = metadata_blinded(&issuer.metadata_keys[0].public, b"ballot:1");
+        let keys = issuer.snapshot();
+        let (extended, _, _) = metadata_blinded(&keys.metadata[0].public, b"ballot:1");
         let code = issuer
             .admission
             .provision_scoped(T0 as i64, b"ballot:1")
@@ -1559,7 +1824,8 @@ mod tests {
         assert_eq!(keys[3]["token-type"], METADATA_TOKEN_TYPE);
         assert!(keys[3].get("not-before").is_none());
         let just_before = S - SECONDS_PER_HOUR - 10;
-        assert_eq!(issuer.max_age(0, just_before), 10);
+        let keys = issuer.snapshot();
+        assert_eq!(issuer.max_age(&keys, 0, just_before), 10);
         let history: serde_json::Value = serde_json::from_str(&issuer.key_history_at(S)).unwrap();
         let entries = history["keys"].as_array().unwrap();
         let order: Vec<_> = entries
@@ -1580,8 +1846,9 @@ mod tests {
                 (S, 2)
             ]
         );
-        assert_eq!(issuer.selected_metadata(T0), Some(1));
-        assert_eq!(issuer.selected(T0), Some(1));
+        let keys = issuer.snapshot();
+        assert_eq!(issuer.selected_metadata(&keys, T0), Some(1));
+        assert_eq!(issuer.selected(&keys, T0), Some(1));
         assert_eq!(issuer.key_history_at(T0), issuer.key_history_at(S));
     }
 
@@ -1731,16 +1998,19 @@ mod tests {
         // Build the issuer directly with an empty key set to exercise failed selection.
         // `Issuer::open` rejects an empty key set before any request can arrive.
         let empty = Issuer {
-            _key_store: store,
-            keys: Arc::new(Vec::new()),
+            key_store: Arc::new(store),
             metadata_store: None,
-            metadata_keys: Arc::new(Vec::new()),
+            live: Arc::new(LiveKeys::new(Keys {
+                blind: Vec::new(),
+                metadata: Vec::new(),
+                history: Vec::new(),
+                records: Vec::new(),
+            })),
             latch: AtomicU64::new(0),
             admission: adm.clone(),
             issuer_name: "issuer.test".to_owned(),
             request_url: ISSUER_URL.to_owned(),
             signers: Arc::new(Semaphore::new(SIGNER_CAPACITY)),
-            history: Vec::new(),
             batch_size: 1,
             max_token_lifetime: 0,
             standing: None,
@@ -1767,9 +2037,9 @@ mod tests {
         let (k0, k1) = two_key_store(&key);
 
         let early = open_at(&key, adm.clone(), T0).unwrap();
-        assert_eq!(early.keys.len(), 2);
-        let k0_spki = early.keys[0].public.to_spki().to_vec();
-        let k1_spki = early.keys[1].public.to_spki().to_vec();
+        assert_eq!(early.snapshot().blind.len(), 2);
+        let k0_spki = early.snapshot().blind[0].public.to_spki().to_vec();
+        let k1_spki = early.snapshot().blind[1].public.to_spki().to_vec();
         // Before `S`, the scheduled key comes first with its future `not-before`, then the
         // selected key without `not-before`. Clients use the selected key.
         assert_eq!(
@@ -1778,14 +2048,14 @@ mod tests {
         );
         let code = adm.provision(T0 as i64).unwrap();
         // A request for the wrong key returns HTTP 422 and leaves the invitation usable.
-        let wrong = blinded(&early.keys[1].public, &k1);
+        let wrong = blinded(&early.snapshot().blind[1].public, &k1);
         assert_eq!(
             issue_at_with(&early, wrong.wire, &code, T0).await.status(),
             StatusCode::UNPROCESSABLE_ENTITY
         );
-        let right = blinded(&early.keys[0].public, &k0);
+        let right = blinded(&early.snapshot().blind[0].public, &k0);
         let response = issue_at_with(&early, right.wire.clone(), &code, T0).await;
-        assert_signed(response, &early.keys[0].public, right).await;
+        assert_signed(response, &early.snapshot().blind[0].public, right).await;
         drop(early);
 
         let late = open_at(&key, adm.clone(), S).unwrap();
@@ -1799,14 +2069,14 @@ mod tests {
             vec![k1_spki]
         );
         let code = adm.provision(S as i64).unwrap();
-        let stale = blinded(&late.keys[0].public, &k0);
+        let stale = blinded(&late.snapshot().blind[0].public, &k0);
         assert_eq!(
             issue_at_with(&late, stale.wire, &code, S).await.status(),
             StatusCode::UNPROCESSABLE_ENTITY
         );
-        let fresh = blinded(&late.keys[1].public, &k1);
+        let fresh = blinded(&late.snapshot().blind[1].public, &k1);
         let response = issue_at_with(&late, fresh.wire.clone(), &code, S).await;
-        assert_signed(response, &late.keys[1].public, fresh).await;
+        assert_signed(response, &late.snapshot().blind[1].public, fresh).await;
     }
 
     #[tokio::test]
@@ -1893,7 +2163,7 @@ mod tests {
         let key = dir.path().join("pp-signing.sqlite");
         let (k0, k1) = two_key_store(&key);
         let issuer = open_at(&key, adm.clone(), T0).unwrap();
-        let k1_spki = issuer.keys[1].public.to_spki().to_vec();
+        let k1_spki = issuer.snapshot().blind[1].public.to_spki().to_vec();
         // Advancing to K1's activation hour keeps K1 selected even if the clock goes back.
         assert_eq!(
             advertised(&issuer.directory_at(S).unwrap()),
@@ -1904,16 +2174,16 @@ mod tests {
             vec![k1_spki.clone()]
         );
         let code = adm.provision((S - 1) as i64).unwrap();
-        let stale = blinded(&issuer.keys[0].public, &k0);
+        let stale = blinded(&issuer.snapshot().blind[0].public, &k0);
         assert_eq!(
             issue_at_with(&issuer, stale.wire, &code, S - 1)
                 .await
                 .status(),
             StatusCode::UNPROCESSABLE_ENTITY
         );
-        let fresh = blinded(&issuer.keys[1].public, &k1);
+        let fresh = blinded(&issuer.snapshot().blind[1].public, &k1);
         let response = issue_at_with(&issuer, fresh.wire.clone(), &code, S - 1).await;
-        assert_signed(response, &issuer.keys[1].public, fresh).await;
+        assert_signed(response, &issuer.snapshot().blind[1].public, fresh).await;
         assert_eq!(advertised(&issuer.directory_at(T0).unwrap()), vec![k1_spki]);
     }
 
@@ -1921,8 +2191,8 @@ mod tests {
     async fn staged_key_is_not_advertised_or_issued_and_preserves_invitation() {
         let _spawn_guard = crate::SPAWN_LOCK.read().await;
         let (_dir, issuer) = fixture();
-        let staged_id = issuer._key_store.stage(T0).expect("stage a key");
-        let staged_spki = issuer._key_store.spki(staged_id).unwrap();
+        let staged_id = issuer.key_store.stage(T0).expect("stage a key");
+        let staged_spki = issuer.key_store.spki(staged_id).unwrap();
         let staged = PublicKey::from_spki(&staged_spki).unwrap();
         let code = issuer.admission.provision(unix_seconds_i64()).unwrap();
         let staged_request = blinded(&staged, &staged_id);
@@ -1937,16 +2207,16 @@ mod tests {
         let body = String::from_utf8(bytes.to_vec()).unwrap();
         assert_eq!(
             advertised(&body),
-            vec![issuer.keys[0].public.to_spki().to_vec()]
+            vec![issuer.snapshot().blind[0].public.to_spki().to_vec()]
         );
-        let active_id = issuer.keys[0].public.key_id();
-        let active_request = blinded(&issuer.keys[0].public, &active_id);
+        let active_id = issuer.snapshot().blind[0].public.key_id();
+        let active_request = blinded(&issuer.snapshot().blind[0].public, &active_id);
         let response = issue(
             State(issuer.clone()),
             request(active_request.wire.clone(), &code),
         )
         .await;
-        assert_signed(response, &issuer.keys[0].public, active_request).await;
+        assert_signed(response, &issuer.snapshot().blind[0].public, active_request).await;
     }
 
     fn batch_body(requests: &[&Blinded]) -> Vec<u8> {
@@ -1979,7 +2249,7 @@ mod tests {
         Issuer::initialize_key(&key).unwrap();
         let issuer = open_at(&key, adm.clone(), T0).unwrap().with_batch_size(4);
         assert_eq!(issuer.body_limit(), 4096);
-        let public = PublicKey::from_spki(issuer.keys[0].public.to_spki()).unwrap();
+        let public = PublicKey::from_spki(issuer.snapshot().blind[0].public.to_spki()).unwrap();
         let key_id = public.key_id();
         let requests: Vec<Blinded> = (0..3).map(|_| blinded(&public, &key_id)).collect();
         let code = adm.provision(T0 as i64).unwrap();
@@ -2046,7 +2316,7 @@ mod tests {
     async fn batching_is_off_by_default_and_limits_the_body() {
         let _spawn_guard = crate::SPAWN_LOCK.read().await;
         let (_dir, issuer) = fixture();
-        let public = PublicKey::from_spki(issuer.keys[0].public.to_spki()).unwrap();
+        let public = PublicKey::from_spki(issuer.snapshot().blind[0].public.to_spki()).unwrap();
         let request = blinded(&public, &public.key_id());
         let code = issuer.admission.provision(T0 as i64).unwrap();
         assert_eq!(
@@ -2089,7 +2359,7 @@ mod tests {
         let encoded = document["token-keys"][0]["token-key"].as_str().unwrap();
         let spki = Base64Url::decode_vec(encoded).unwrap();
         assert_eq!(Base64Url::encode_string(&spki), encoded);
-        let key_id = issuer.keys[0].public.key_id();
+        let key_id = issuer.snapshot().blind[0].public.key_id();
         assert_eq!(token_key_id(&spki), key_id);
         let public = PublicKey::from_spki(&spki).unwrap();
         let input = token_input(&[7; 32], &[8; 32], &key_id);
@@ -2176,6 +2446,115 @@ mod tests {
                 .await
                 .status(),
             StatusCode::FORBIDDEN
+        );
+    }
+
+    fn history_len(issuer: &Issuer, now: u64) -> usize {
+        let document: serde_json::Value =
+            serde_json::from_str(&issuer.key_history_at(now)).unwrap();
+        document["keys"].as_array().unwrap().len()
+    }
+
+    /// A live change moves the directory, the history, and the signing key together, at the
+    /// change's own clock: the scheduled key is listed at once, the history grows at its start, and
+    /// the old key stops signing then. Refusals match the offline commands' messages and change nothing.
+    #[tokio::test]
+    async fn live_changes_move_the_directory_history_and_signing_key_at_their_start() {
+        let _spawn_guard = crate::SPAWN_LOCK.read().await;
+        let dir = tempfile::tempdir().unwrap();
+        let adm = admission(dir.path());
+        let key = dir.path().join("pp-signing.sqlite");
+        Issuer::initialize_key(&key).unwrap();
+        let issuer = open_at(&key, adm.clone(), T0).unwrap();
+        let k0 = issuer.snapshot().blind[0].public.key_id();
+        let k0_spki = issuer.snapshot().blind[0].public.to_spki().to_vec();
+
+        let k1 = issuer.live_stage(LiveSeries::Blind, T0).unwrap();
+        assert_eq!(
+            issuer.live_stage(LiveSeries::Blind, T0),
+            Err(LiveError::Refused(STAGE_REFUSED))
+        );
+        assert_eq!(
+            issuer.live_schedule(LiveSeries::Blind, k0, S, T0),
+            Err(LiveError::Refused(ACTIVATE_CANDIDATE_MISMATCH))
+        );
+        assert_eq!(
+            issuer.live_retire(LiveSeries::Blind, k0, T0),
+            Err(LiveError::Refused(RETIRE_REFUSED))
+        );
+
+        issuer.live_schedule(LiveSeries::Blind, k1, S, T0).unwrap();
+        let k1_spki = issuer.snapshot().blind[1].public.to_spki().to_vec();
+        // The directory lists the scheduled key with its start time at once, and the history
+        // lists only the keys that have started by T0.
+        assert_eq!(
+            advertised_with_times(&issuer.directory_at(T0).unwrap()),
+            vec![(k1_spki.clone(), Some(S)), (k0_spki, None)]
+        );
+        assert_eq!(history_len(&issuer, T0), 1);
+        let status = issuer.status_text(T0).unwrap();
+        assert!(status.contains(&format!(
+            "scheduled {} {S} - -\n",
+            key_status::public_id(&k1)
+        )));
+
+        // At S the history grows, and the new key signs while the old one is refused.
+        assert_eq!(history_len(&issuer, S), 2);
+        let code = adm.provision(S as i64).unwrap();
+        let stale = blinded(&issuer.snapshot().blind[0].public, &k0);
+        assert_eq!(
+            issue_at_with(&issuer, stale.wire, &code, S).await.status(),
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+        let fresh = blinded(&issuer.snapshot().blind[1].public, &k1);
+        let response = issue_at_with(&issuer, fresh.wire.clone(), &code, S).await;
+        assert_signed(response, &issuer.snapshot().blind[1].public, fresh).await;
+
+        // Retirement at S removes the old key's private material, and the store refuses a repeat.
+        issuer.live_retire(LiveSeries::Blind, k0, S).unwrap();
+        assert_eq!(issuer.snapshot().blind.len(), 1);
+        let old = issuer
+            .snapshot()
+            .records
+            .iter()
+            .find(|(_, record)| record.key_id == k0)
+            .map(|(_, record)| record.has_private)
+            .unwrap();
+        assert!(!old);
+        assert_eq!(history_len(&issuer, S), 2);
+        assert_eq!(
+            issuer.live_retire(LiveSeries::Blind, k0, S),
+            Err(LiveError::Refused(RETIRE_REFUSED))
+        );
+    }
+
+    /// The metadata series follows the same rules as the type-2 series. Its key is staged from a
+    /// fixture, because generating one takes too long for a unit test.
+    #[test]
+    fn live_metadata_changes_follow_the_same_rules_and_reach_the_history() {
+        let _spawn_guard = crate::SPAWN_LOCK.blocking_read();
+        let (_dir, issuer) = metadata_fixture(false);
+        let k0 = issuer.snapshot().metadata[0].public.key_id();
+        let k1 = issuer.stage_metadata_fixture(metadata_secret(true), T0);
+        assert_eq!(
+            issuer.live_stage(LiveSeries::Metadata, T0),
+            Err(LiveError::Refused(STAGE_REFUSED))
+        );
+        issuer
+            .live_schedule(LiveSeries::Metadata, k1, S, T0)
+            .unwrap();
+        let document: serde_json::Value =
+            serde_json::from_str(&issuer.directory_at(T0).unwrap()).unwrap();
+        let entries = document["token-keys"].as_array().unwrap();
+        assert!(entries
+            .iter()
+            .any(|entry| entry["token-type"] == METADATA_TOKEN_TYPE && entry["not-before"] == S));
+        assert_eq!(history_len(&issuer, S), 3);
+        issuer.live_retire(LiveSeries::Metadata, k0, S).unwrap();
+        assert_eq!(issuer.snapshot().metadata.len(), 1);
+        assert_eq!(
+            issuer.live_retire(LiveSeries::Metadata, k0, S),
+            Err(LiveError::Refused(RETIRE_REFUSED))
         );
     }
 }

@@ -2,7 +2,7 @@
 //! redeemed through nginx after auth_request succeeds: the Issuer cannot prove spend.
 use crate::{
     app_admission::{bearer_key, AppClients, Refusal},
-    issuer::Issuer,
+    issuer::{Issuer, Keys, LiveKeys},
     key_store::KeyRecord,
     standing::{scope_for, StandingSpend, STANDING_PREFIX},
 };
@@ -165,15 +165,14 @@ struct Store {
 /// write runs in one immediate transaction on the single connection.
 pub struct ReverseDb {
     store: Arc<Mutex<Store>>,
-    /// The Issuer's key records, taken at startup. The schedule cannot change while serving.
-    pub(crate) keys: Vec<(u16, KeyRecord)>,
+    /// The Issuer's live key records. A live key change swaps them, and each check takes one snapshot.
+    live: Arc<LiveKeys>,
     _lock: File,
 }
 
 pub struct Reverse {
     issuer: Arc<Issuer>,
     clients: Arc<AppClients>,
-    keys: Vec<(u16, KeyRecord)>,
     max_tokens: usize,
     store: Arc<Mutex<Store>>,
     _db: Arc<ReverseDb>,
@@ -320,15 +319,21 @@ impl ReverseDb {
         let integrity: String = db.query_row("PRAGMA integrity_check", [], |row| row.get(0))?;
         ensure!(integrity == "ok", "invalid reverse state");
         validate(&db)?;
-        let keys = issuer.reverse_keys(now)?;
+        let live = issuer.live();
+        let keys = live.snapshot();
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        fill_windows(&tx, &keys)?;
+        fill_windows(&tx, &keys.records)?;
         tx.commit()?;
         Ok(Self {
             store: Arc::new(Mutex::new(Store { db, last_fill: now })),
-            keys,
+            live,
             _lock: lock,
         })
+    }
+
+    /// The Issuer's key records as of the latest live change. A check takes one snapshot and uses it throughout.
+    pub(crate) fn keys(&self) -> Arc<Keys> {
+        self.live.snapshot()
     }
 
     /// Records a standing spend in a committed transaction before the token is signed, so a lost
@@ -342,7 +347,7 @@ impl ReverseDb {
         let tx = store
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        maintain(&tx, &self.keys, now, fill)?;
+        maintain(&tx, &self.keys().records, now, fill)?;
         let inserted = tx.execute(
             "INSERT OR IGNORE INTO standing_spent VALUES(?1,?2,?3)",
             params![
@@ -370,7 +375,6 @@ impl Reverse {
         Ok(Self {
             issuer,
             clients,
-            keys: db.keys.clone(),
             max_tokens,
             store: db.store.clone(),
             _db: db,
@@ -407,8 +411,9 @@ impl Reverse {
                 )
             }
         };
-        let key = self
-            .keys
+        let snapshot = self._db.keys();
+        let key = snapshot
+            .records
             .iter()
             .find(|(token_type, key)| *token_type == kind && key.key_id == id)
             .map(|(_, key)| key)
@@ -490,7 +495,8 @@ impl Reverse {
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-        maintain(&tx, &self.keys, now, fill).map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+        let records = self._db.keys();
+        maintain(&tx, &records.records, now, fill).map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
         let existing: Option<(Vec<u8>, Vec<u8>)> = tx
             .query_row(
                 "SELECT request_hash,response FROM reverse_issued WHERE token_id=?1",
@@ -505,14 +511,15 @@ impl Reverse {
             }
             response
         } else {
-            let index = self.issuer.reverse_target(&request, now)?;
+            let keys = self.issuer.snapshot();
+            let index = self.issuer.reverse_target(&keys, &request, now)?;
             self.clients
                 .reserve(
                     app_key,
                     i64::try_from(now).map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?,
                 )
                 .map_err(refusal)?;
-            let response = self.issuer.reverse_sign(&request, index)?;
+            let response = self.issuer.reverse_sign(&keys, &request, index)?;
             // Stored blind signatures cover blinded messages, so they link nothing.
             // The immediate transaction and mutex serialize first attempts; the PK
             // additionally prevents overwriting a winner if another writer races.
@@ -1229,5 +1236,36 @@ mod tests {
             .status(),
             StatusCode::SERVICE_UNAVAILABLE
         );
+    }
+
+    /// The reverse flow and standing checks share the Issuer's live key records, so a live change
+    /// shows in both at once: the new key has its activation, and the old key gets its successor window.
+    #[test]
+    fn a_live_key_change_reaches_the_reverse_and_standing_records() {
+        let _spawn_guard = crate::SPAWN_LOCK.blocking_read();
+        let f = fixture(1, 1);
+        let new_key = f
+            .issuer
+            .live_stage(crate::issuer::LiveSeries::Blind, NOW)
+            .unwrap();
+        f.issuer
+            .live_schedule(crate::issuer::LiveSeries::Blind, new_key, 10 * 3600, NOW)
+            .unwrap();
+        let keys = f.reverse._db.keys();
+        let record = keys
+            .records
+            .iter()
+            .find(|(_, record)| record.key_id == new_key)
+            .map(|(_, record)| record.clone())
+            .unwrap();
+        assert_eq!(record.activation_hour, Some(10));
+        let genesis = keys
+            .records
+            .iter()
+            .find(|(_, record)| record.activation_hour == Some(0))
+            .map(|(_, record)| record.clone())
+            .unwrap();
+        assert_eq!(genesis.issuance_end, Some(10 * 3600));
+        assert_eq!(genesis.acceptance_deadline, Some(10 * 3600 + 300));
     }
 }

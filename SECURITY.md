@@ -94,7 +94,8 @@ A failed or busy checkpoint neither undoes committed retirement nor changes the 
 Retirement does not guarantee zeroization or forensic erasure.
 
 The services reject legacy `signing.pk8` state, schema-v1 Issuer key stores, and schema-v1 or schema-v2 Origin stores without migration or reset. Fresh state uses the private `issuer-keys.sqlite` store.
-Freebird does not support HSM-backed keys, online Issuer rotation, multiple instances per role, or zeroization of superseded key memory.
+The Issuer's UID-restricted control socket can also stage, schedule, and retire keys while the Issuer serves (`rotate-live` and the `-live` key commands), with the same rules and refusals as the offline commands. A live change cannot check the Origin's state and writes no cold backup or catalog until a stopped `retire`.
+Freebird does not support HSM-backed keys, multiple instances per role, or zeroization of superseded key memory.
 
 ## Tests meet the other release gates
 

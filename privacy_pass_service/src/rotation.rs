@@ -12,6 +12,7 @@
 use crate::{
     config::Config,
     follow::hex,
+    issuer::LiveSeries,
     key_store::{KeyKind, KeyState, KeyStore, MetadataKeyStore, Store},
     origin::{Origin, OriginKeyState},
 };
@@ -541,6 +542,151 @@ pub fn due(config: &Config, root: &Path, now: u64) -> Result<bool> {
     Ok(recorded.as_ref() != Some(&live) || retirement_due_for(&live, now, config.public_metadata))
 }
 
+/// What a live rotation does with one series, decided from the Issuer's own key status.
+#[derive(Debug, PartialEq, Eq)]
+pub struct LiveSeriesPlan {
+    pub series: LiveSeries,
+    /// Superseded keys whose private material the Issuer removes first.
+    pub retire: Vec<[u8; 32]>,
+    pub action: LiveAction,
+}
+
+/// The change that a series needs before the shared start time is scheduled.
+#[derive(Debug, PartialEq, Eq)]
+pub enum LiveAction {
+    Nothing,
+    /// Stage a new key, then schedule it.
+    Stage,
+    /// Schedule a key that an interrupted run already staged.
+    Schedule([u8; 32]),
+}
+
+/// The live rotation: the shared start time S and each series' steps.
+#[derive(Debug, PartialEq, Eq)]
+pub struct LivePlan {
+    pub at: u64,
+    pub series: Vec<LiveSeriesPlan>,
+}
+
+struct StatusLine {
+    series: LiveSeries,
+    state: String,
+    key_id: [u8; 32],
+    activation: Option<u64>,
+}
+
+/// Reads the key status listing. Credit lines are skipped, because credit keys do not rotate live yet.
+fn status_lines(status: &str) -> Result<Vec<StatusLine>> {
+    let mut lines = Vec::new();
+    for line in status.lines() {
+        if line.starts_with("now ") || line.starts_with("high-water ") {
+            continue;
+        }
+        let fields: Vec<&str> = line.split(' ').collect();
+        ensure!(fields.len() == 5, "invalid key status line");
+        let (series, state) = match fields[0].strip_prefix("metadata-") {
+            Some(state) => (LiveSeries::Metadata, state),
+            None if fields[0].starts_with("credit-") => continue,
+            None => (LiveSeries::Blind, fields[0]),
+        };
+        let key_id =
+            crate::key_status::parse_key_id(fields[1]).context("invalid key ID in status")?;
+        let activation = match fields[2] {
+            "-" => None,
+            text => Some(
+                text.parse::<u64>()
+                    .context("invalid activation in status")?,
+            ),
+        };
+        lines.push(StatusLine {
+            series,
+            state: state.to_owned(),
+            key_id,
+            activation,
+        });
+    }
+    Ok(lines)
+}
+
+/// Plans a live rotation from the key status, with the offline `rotate` rules for the Issuer side:
+/// the pending schedule of each series, the shared start time, the two-series checks, and the
+/// interrupted-run continuation. The Origin side is not checked, because a running Origin does not
+/// expose its state to another process. The following Origin installs the key from the directory.
+pub fn live_plan(
+    status: &str,
+    metadata: bool,
+    now: u64,
+    notice: u64,
+    start: bool,
+) -> Result<LivePlan> {
+    let lines = status_lines(status)?;
+    let of = |series: LiveSeries| -> Vec<&StatusLine> {
+        lines.iter().filter(|line| line.series == series).collect()
+    };
+    let scheduled = |series: LiveSeries| -> Option<u64> {
+        of(series)
+            .into_iter()
+            .find(|line| line.state == "scheduled")
+            .and_then(|line| line.activation)
+    };
+    let normal_at = scheduled(LiveSeries::Blind);
+    let metadata_at = metadata.then(|| scheduled(LiveSeries::Metadata)).flatten();
+    if let (Some(a), Some(b)) = (normal_at, metadata_at) {
+        ensure!(
+            a == b,
+            "type-2 and metadata keys are pending at different UTC Unix seconds ({a} and {b}); keep the current schedules and run rotate-live again once they have started"
+        );
+    }
+    let at = normal_at
+        .or(metadata_at)
+        .unwrap_or_else(|| activation_for(now, notice));
+    if start && metadata && normal_at.is_some() != metadata_at.is_some() {
+        let (pending, missing) = if normal_at.is_some() {
+            ("type-2", "metadata")
+        } else {
+            ("metadata", "type-2")
+        };
+        ensure!(
+            at >= now.saturating_add(notice),
+            "the {pending} key is already scheduled for {at} UTC Unix seconds, too soon to give the {missing} key {} hours' notice; run rotate-live again after it starts",
+            notice / HOUR
+        );
+    }
+    let mut series = vec![plan_series(
+        &of(LiveSeries::Blind),
+        LiveSeries::Blind,
+        start,
+    )];
+    if metadata {
+        series.push(plan_series(
+            &of(LiveSeries::Metadata),
+            LiveSeries::Metadata,
+            start,
+        ));
+    }
+    Ok(LivePlan { at, series })
+}
+
+fn plan_series(lines: &[&StatusLine], series: LiveSeries, start: bool) -> LiveSeriesPlan {
+    let retire = lines
+        .iter()
+        .filter(|line| line.state == "retired-for-issuance")
+        .map(|line| line.key_id)
+        .collect();
+    let action = if !start || lines.iter().any(|line| line.state == "scheduled") {
+        LiveAction::Nothing
+    } else if let Some(line) = lines.iter().find(|line| line.state == "staged") {
+        LiveAction::Schedule(line.key_id)
+    } else {
+        LiveAction::Stage
+    };
+    LiveSeriesPlan {
+        series,
+        retire,
+        action,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -876,5 +1022,109 @@ mod tests {
             advance(&config, T0 + 1, true).unwrap().pending,
             Some((key_id, at))
         );
+    }
+}
+
+#[cfg(test)]
+mod live_plan_tests {
+    use super::*;
+
+    const NOW: u64 = 100 * HOUR + 1234;
+    const NOTICE: u64 = 2 * HOUR;
+
+    fn id(byte: u8) -> String {
+        format!("{byte:02x}").repeat(32)
+    }
+
+    fn bytes(byte: u8) -> [u8; 32] {
+        [byte; 32]
+    }
+
+    #[test]
+    fn a_fresh_rotation_stages_and_schedules_at_the_normal_start_time() {
+        let status = format!("now {NOW}\nhigh-water {NOW}\nactive {} 0 - -\n", id(1));
+        let plan = live_plan(&status, false, NOW, NOTICE, true).unwrap();
+        assert_eq!(plan.at, activation_for(NOW, NOTICE));
+        assert_eq!(plan.series.len(), 1);
+        assert_eq!(plan.series[0].series, LiveSeries::Blind);
+        assert_eq!(plan.series[0].action, LiveAction::Stage);
+        assert!(plan.series[0].retire.is_empty());
+    }
+
+    #[test]
+    fn an_interrupted_rotation_schedules_the_staged_key_and_a_pending_schedule_is_kept() {
+        let staged = format!(
+            "now {NOW}\nhigh-water {NOW}\nactive {} 0 - -\nstaged {} - - -\n",
+            id(1),
+            id(2)
+        );
+        let plan = live_plan(&staged, false, NOW, NOTICE, true).unwrap();
+        assert_eq!(plan.series[0].action, LiveAction::Schedule(bytes(2)));
+        let pending_at = 200 * HOUR;
+        let scheduled = format!(
+            "active {} 0 - -\nscheduled {} {pending_at} - -\n",
+            id(1),
+            id(2)
+        );
+        let plan = live_plan(&scheduled, false, NOW, NOTICE, true).unwrap();
+        assert_eq!(plan.at, pending_at);
+        assert_eq!(plan.series[0].action, LiveAction::Nothing);
+    }
+
+    #[test]
+    fn superseded_keys_are_retired_and_retirement_runs_without_a_start() {
+        let status = format!(
+            "active {} 0 - -\nretired-for-issuance {} 0 - -\nretired {} 0 - -\n",
+            id(2),
+            id(1),
+            id(3)
+        );
+        let plan = live_plan(&status, false, NOW, NOTICE, false).unwrap();
+        assert_eq!(plan.series[0].retire, vec![bytes(1)]);
+        assert_eq!(plan.series[0].action, LiveAction::Nothing);
+    }
+
+    #[test]
+    fn both_series_share_one_start_time_and_credit_lines_are_ignored() {
+        let status = format!(
+            "active {} 0 - -\nmetadata-active {} 0 - -\ncredit-active {} 0 - -\n",
+            id(1),
+            id(5),
+            id(6)
+        );
+        let plan = live_plan(&status, true, NOW, NOTICE, true).unwrap();
+        assert_eq!(plan.at, activation_for(NOW, NOTICE));
+        assert_eq!(plan.series.len(), 2);
+        assert_eq!(plan.series[1].series, LiveSeries::Metadata);
+        assert_eq!(plan.series[1].action, LiveAction::Stage);
+    }
+
+    #[test]
+    fn two_pending_schedules_at_different_times_are_refused() {
+        let status = format!(
+            "scheduled {} {} - -\nmetadata-scheduled {} {} - -\n",
+            id(1),
+            200 * HOUR,
+            id(2),
+            201 * HOUR
+        );
+        let error = live_plan(&status, true, NOW, NOTICE, true).unwrap_err();
+        assert!(error.to_string().contains("at different UTC Unix seconds"));
+    }
+
+    #[test]
+    fn a_lone_pending_schedule_too_soon_for_the_other_series_is_refused() {
+        let soon = NOW + HOUR;
+        let status = format!("scheduled {} {} - -\n", id(1), soon.div_ceil(HOUR) * HOUR);
+        let error = live_plan(&status, true, NOW, NOTICE, true).unwrap_err();
+        assert!(error.to_string().contains("too soon"));
+        // Without a start, nothing is scheduled, so the same status is only checked for retirement.
+        assert!(live_plan(&status, true, NOW, NOTICE, false).is_ok());
+    }
+
+    #[test]
+    fn malformed_status_lines_are_refused() {
+        assert!(live_plan("active only-two\n", false, NOW, NOTICE, true).is_err());
+        assert!(live_plan("active nothex 0 - -\n", false, NOW, NOTICE, true).is_err());
     }
 }

@@ -106,9 +106,9 @@ impl Standing {
         if challenge.digest() != token.challenge_digest {
             return Err(StatusCode::FORBIDDEN);
         }
-        let (_, record) = self
-            .db
-            .keys
+        let snapshot = self.db.keys();
+        let (_, record) = snapshot
+            .records
             .iter()
             .find(|(kind, key)| *kind == METADATA_TOKEN_TYPE && key.key_id == token.token_key_id)
             .ok_or(StatusCode::FORBIDDEN)?;
