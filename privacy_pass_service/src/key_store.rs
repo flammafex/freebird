@@ -4,6 +4,7 @@
 //! The operating system holds the lock while the store is open and releases it if the process exits.
 //! There is no check for rollback to an older database snapshot.
 
+use crate::fsutil::{parent, require_plain_schema};
 use anyhow::{bail, ensure, Context, Result};
 use freebird_common::privacy_pass::credit::CREDIT_TOKEN_TYPE;
 use freebird_crypto::credit::{CreditPublicKey, CreditSecretKey};
@@ -209,12 +210,6 @@ pub type MetadataSigningKey = Signing<PartiallyBlindRsa>;
 pub type CreditKeyStore = Store<CreditKind>;
 pub type CreditSigningKey = Signing<CreditKind>;
 
-fn parent(path: &Path) -> &Path {
-    path.parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."))
-}
-
 fn lock(path: &Path, initialize: bool) -> Result<File> {
     let mut name = path.as_os_str().to_owned();
     name.push(".lock");
@@ -258,16 +253,6 @@ fn connect(path: &Path, initialize: bool) -> Result<Connection> {
     let secure: i64 = db.query_row("PRAGMA secure_delete", [], |r| r.get(0))?;
     ensure!(secure == 1, "secure deletion unavailable");
     Ok(db)
-}
-
-fn require_plain_schema(db: &Connection) -> Result<()> {
-    let count: i64 = db.query_row(
-        "SELECT count(*) FROM sqlite_master WHERE type IN ('trigger','view')",
-        [],
-        |r| r.get(0),
-    )?;
-    ensure!(count == 0, "unexpected schema objects");
-    Ok(())
 }
 
 /// Check the schema version with a read-only connection before checking journal
@@ -973,6 +958,7 @@ impl<K: KeyKind> Store<K> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fsutil::hex;
     fn validate(db: &Connection) -> Result<Snapshot> {
         super::validate::<BlindRsa>(db)
     }
@@ -1130,10 +1116,6 @@ mod tests {
 
     fn state(manifest: &Manifest, id: [u8; 32]) -> KeyState {
         manifest.keys.iter().find(|k| k.key_id == id).unwrap().state
-    }
-
-    fn hex(bytes: &[u8]) -> String {
-        bytes.iter().map(|b| format!("{b:02x}")).collect()
     }
 
     /// Generate a key whose truncated ID does not match any suffix in `used`.

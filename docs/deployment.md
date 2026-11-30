@@ -31,8 +31,11 @@ SQLite writes. Do not use NFS. Synchronize the system clock and check it
 with `timedatectl status` before starting either service. Startup is refused
 if the clock is behind the time recorded in durable state.
 
-Install nginx, systemd, and a compiler toolchain that can build the checked-out
-source. Configure two distinct lowercase DNS names that point to this host.
+Install nginx, systemd, and a stable Rust toolchain that can build the
+checked-out source. Do not build with nightly Rust, which compiles a
+`curve25519-dalek` backend with a known arithmetic bug, as the
+[security policy](https://github.com/flammafex/freebird/blob/main/SECURITY.md)
+explains. Configure two distinct lowercase DNS names that point to this host.
 Names cannot include a trailing dot. They can include a port if clients use
 one. The [evaluation stack](evaluation.md) runs the same pieces in containers
 on your workstation if you want to try Freebird before preparing a host.

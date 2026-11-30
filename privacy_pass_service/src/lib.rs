@@ -8,6 +8,8 @@
 #[cfg(test)]
 pub(crate) static SPAWN_LOCK: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
 
+mod fsutil;
+
 pub mod admission;
 pub mod app_admission;
 pub mod browser;

@@ -1,0 +1,13 @@
+# cargo audit settings for the workspace lockfile. SECURITY.md records the
+# reason for every ignored advisory; keep the two lists identical.
+
+[advisories]
+ignore = [
+    # curve25519-dalek 4.1.3, used only through anonymous-credit-tokens 0.4.2,
+    # computes wrong scalar multiplications in its AVX-512 backend. Versions
+    # 4.0.0-4.1.3 compile that backend only with a nightly compiler. Freebird
+    # builds with stable Rust in CI and in the container image, so the affected
+    # code is not compiled. The fix needs curve25519-dalek 5.1.0, which
+    # anonymous-credit-tokens does not yet support. Remove this entry when it does.
+    "RUSTSEC-2026-0620",
+]

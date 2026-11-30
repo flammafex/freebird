@@ -21,14 +21,14 @@ There is no accepted upstream compatibility patch.
 
 The lockfile also pins `anonymous-credit-tokens 0.4.2` from crates.io, for experimental anonymous credit tokens (type `0xE5AD`). Its author also wrote the drafts it implements, and it describes itself as experimental and unaudited. It brings in `curve25519-dalek`, `blake3`, and `ciborium`. The Issuer uses it when `credit_amount` is set, and the browser package runs its client half compiled to WebAssembly (`packages/freebird-credit-wasm`, with `wasm-bindgen` pinned). The independent review must cover it, Freebird's wrapper in `crypto/src/credit.rs`, and the WebAssembly build.
 
-On 2026-11-16, an unsuppressed `cargo audit` of this lockfile exited 0 with three allowed warnings:
+On 2026-11-29, `cargo audit` of this lockfile exited 0 with one ignored advisory and one allowed warning:
 
+- `.cargo/audit.toml` ignores `RUSTSEC-2026-0620`, a scalar multiplication bug in the AVX-512 backend of `curve25519-dalek` 4.1.3, which reaches Freebird only through `anonymous-credit-tokens`. That version compiles the backend only with a nightly compiler. CI and the container image build with stable Rust, so the affected code is not compiled. The fix is in `curve25519-dalek` 5.1.0, which `anonymous-credit-tokens 0.4.2` does not support. Never build the Issuer with nightly Rust. The fuzz targets use nightly and may run the affected backend on an AVX-512 machine, which does not affect deployments. Remove the entry when `anonymous-credit-tokens` supports the fixed version.
 - The `pin-utils` crate is unmaintained, as recorded in `RUSTSEC-2026-0441`.
-- The `rustix` crate has unsound xattr functions, as recorded in `RUSTSEC-2026-0486`.
-- The `tokio` crate has unsound `AsyncFd` constructors, as recorded in `RUSTSEC-2026-0386`.
 
+The same day, the lockfile moved to `url` 2.5.9 for `RUSTSEC-2026-0592`, `rustix` 1.1.6 for `RUSTSEC-2026-0486`, and `tokio` 1.54.1 for `RUSTSEC-2026-0386`.
 `RUSTSEC-2023-0071` affects the RSA release candidate and does not appear in the audit with stable `rsa 0.10.0`.
-An exit code of 0 is not a security waiver and does not establish that the warnings or the signing path are harmless.
+An exit code of 0 is not a security waiver and does not establish that the ignored advisory, the warning, or the signing path is harmless.
 
 ## Durable state limits each credential to one use
 

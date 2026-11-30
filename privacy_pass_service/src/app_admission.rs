@@ -7,19 +7,18 @@
 //! one `Freebird-Scope` header. A scoped code buys one token for exactly that scope, so the
 //! application decides who is eligible for each scope, such as each ballot.
 use crate::admission::AdmissionStore;
+use crate::fsutil::{lock_exclusive, no_store, random_secret, require_plain_schema, sync_dir};
 use anyhow::{ensure, Result};
 use axum::{
     body::to_bytes,
     extract::{Request, State},
     http::{header, HeaderMap, HeaderValue, StatusCode},
-    response::{IntoResponse, Response},
+    response::Response,
     routing::post,
     Json, Router,
 };
 use base64ct::{Base64UrlUnpadded, Encoding};
 use freebird_common::privacy_pass::extensions::valid_scope;
-use fs2::FileExt;
-use rand::{rngs::OsRng, RngCore};
 use rusqlite::{
     params, Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior,
 };
@@ -113,12 +112,6 @@ pub fn enabled(dir: &Path) -> Result<bool> {
     }
 }
 
-fn random_secret() -> Result<[u8; 32]> {
-    let mut bytes = [0; 32];
-    OsRng.try_fill_bytes(&mut bytes)?;
-    Ok(bytes)
-}
-
 fn require_regular(path: &Path) -> Result<()> {
     ensure!(
         fs::symlink_metadata(path)?.file_type().is_file(),
@@ -134,25 +127,6 @@ fn require_absent(path: &Path) -> Result<()> {
     }
 }
 
-fn sync_dir(dir: &Path) -> Result<()> {
-    File::open(dir)?.sync_all()?;
-    Ok(())
-}
-
-fn lock(dir: &Path) -> Result<File> {
-    let file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(dir.join("app-clients.sqlite.lock"))?;
-    ensure!(file.metadata()?.is_file(), "invalid app admission lock");
-    FileExt::try_lock_exclusive(&file)?;
-    Ok(file)
-}
-
 fn configure(db: &Connection, initialize: bool) -> Result<()> {
     let query = if initialize {
         "PRAGMA journal_mode=WAL"
@@ -164,16 +138,6 @@ fn configure(db: &Connection, initialize: bool) -> Result<()> {
     db.pragma_update(None, "synchronous", "FULL")?;
     let synchronous: i64 = db.query_row("PRAGMA synchronous", [], |r| r.get(0))?;
     ensure!(synchronous == 2, "FULL synchronization unavailable");
-    Ok(())
-}
-
-fn require_plain_schema(db: &Connection) -> Result<()> {
-    let count: i64 = db.query_row(
-        "SELECT count(*) FROM sqlite_master WHERE type IN ('trigger','view')",
-        [],
-        |r| r.get(0),
-    )?;
-    ensure!(count == 0, "unexpected schema objects");
     Ok(())
 }
 
@@ -218,7 +182,10 @@ fn begin(db: &mut Connection) -> Result<Transaction<'_>> {
 
 /// Creates the application store only if its database is absent, so existing state is preserved.
 pub fn initialize(dir: &Path) -> Result<()> {
-    let _lock = lock(dir)?;
+    let _lock = lock_exclusive(
+        &dir.join("app-clients.sqlite.lock"),
+        "app admission state already owned",
+    )?;
     let path = dir.join(DB);
     require_absent(&path)?;
     OpenOptions::new()
@@ -287,7 +254,10 @@ fn reserve_in(
 impl AppClients {
     /// Locks and validates an existing store before opening it for use.
     pub fn open(dir: &Path) -> Result<Self> {
-        let lock = lock(dir)?;
+        let lock = lock_exclusive(
+            &dir.join("app-clients.sqlite.lock"),
+            "app admission state already owned",
+        )?;
         let db = open_db(dir)?;
         Ok(Self {
             db: Mutex::new(db),
@@ -492,14 +462,6 @@ pub fn router(app: Arc<AppAdmission>) -> Router {
     Router::new()
         .route("/freebird/app/admission", post(admission))
         .with_state(app)
-}
-
-fn no_store(response: impl IntoResponse) -> Response {
-    let mut response = response.into_response();
-    response
-        .headers_mut()
-        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    response
 }
 
 fn unauthorized() -> Response {

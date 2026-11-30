@@ -2,6 +2,7 @@
 //! If the database is rolled back, run offline recovery to invalidate old proofs.
 use crate::admission::AdmissionStore;
 use crate::app_admission::{self, ScopedError, ScopedPolicy};
+use crate::fsutil::{lock_exclusive, no_store, require_plain_schema, sync_dir};
 use altcha::{
     create_challenge, verify_solution, Challenge, CreateChallengeOptions, Payload,
     VerifySolutionOptions,
@@ -10,14 +11,13 @@ use anyhow::{ensure, Context, Result};
 use axum::{
     body::to_bytes,
     extract::{Request, State},
-    http::{header, HeaderMap, HeaderValue, StatusCode},
-    response::{IntoResponse, Response},
+    http::{header, HeaderMap, StatusCode},
+    response::Response,
     routing::{get, post},
     Json, Router,
 };
 use base64ct::{Base64, Base64UrlUnpadded, Encoding};
 use freebird_common::privacy_pass::extensions::valid_scope;
-use fs2::FileExt;
 use rand::{rngs::OsRng, RngCore};
 use rusqlite::{params, Connection, OpenFlags, TransactionBehavior};
 use serde::Deserialize;
@@ -69,25 +69,6 @@ fn require_absent(path: &Path) -> Result<()> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         _ => anyhow::bail!("PoW state already exists or cannot be inspected"),
     }
-}
-
-fn sync_dir(dir: &Path) -> Result<()> {
-    File::open(dir)?.sync_all()?;
-    Ok(())
-}
-
-fn lock(dir: &Path) -> Result<File> {
-    let file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(dir.join("pow.sqlite.lock"))?;
-    ensure!(file.metadata()?.is_file(), "invalid PoW lock");
-    FileExt::try_lock_exclusive(&file)?;
-    Ok(file)
 }
 
 fn read_key(dir: &Path) -> Result<String> {
@@ -152,16 +133,6 @@ fn configure(db: &Connection, initialize: bool) -> Result<()> {
     Ok(())
 }
 
-fn require_plain_schema(db: &Connection) -> Result<()> {
-    let count: i64 = db.query_row(
-        "SELECT count(*) FROM sqlite_master WHERE type IN ('trigger','view')",
-        [],
-        |r| r.get(0),
-    )?;
-    ensure!(count == 0, "unexpected schema objects");
-    Ok(())
-}
-
 fn open_db(dir: &Path) -> Result<Connection> {
     let path = dir.join("pow.sqlite");
     require_regular(&path)?;
@@ -201,7 +172,7 @@ pub fn enabled(dir: &Path) -> Result<bool> {
 /// Creates PoW state only if its files are absent, so existing state is preserved.
 /// Initialization takes the PoW lock and does not require the admission lock.
 pub fn initialize(dir: &Path) -> Result<()> {
-    let _lock = lock(dir)?;
+    let _lock = lock_exclusive(&dir.join("pow.sqlite.lock"), "PoW state already owned")?;
     require_absent(&dir.join("pow-key"))?;
     require_absent(&dir.join("pow.sqlite"))?;
     OpenOptions::new()
@@ -234,7 +205,7 @@ pub fn invalidate_for_restore(dir: &Path) -> Result<()> {
             result?;
         }
     }
-    let _lock = lock(dir)?;
+    let _lock = lock_exclusive(&dir.join("pow.sqlite.lock"), "PoW state already owned")?;
     read_key(dir)?;
     let mut db = open_db(dir)?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -305,7 +276,7 @@ fn scoped_status(error: ScopedError) -> StatusCode {
 
 impl Pow {
     pub fn open(dir: &Path, admission: Arc<AdmissionStore>) -> Result<Self> {
-        let lock = lock(dir)?;
+        let lock = lock_exclusive(&dir.join("pow.sqlite.lock"), "PoW state already owned")?;
         Ok(Self {
             secret: read_key(dir)?,
             db: Mutex::new(open_db(dir)?),
@@ -453,14 +424,6 @@ pub fn router(pow: Arc<Pow>) -> Router {
         .with_state(pow)
 }
 
-fn no_store(response: impl IntoResponse) -> Response {
-    let mut response = response.into_response();
-    response
-        .headers_mut()
-        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    response
-}
-
 /// `GET /freebird/pow/challenge`, with an optional `Freebird-Scope` header for a scoped puzzle. The scope
 /// is a header rather than a query string because nginx's puzzle location refuses query strings.
 async fn challenge(State(pow): State<Arc<Pow>>, headers: HeaderMap) -> Response {
@@ -527,7 +490,10 @@ mod tests {
     use crate::browser::BrowserOrigin;
     use crate::issuer::{self, Issuer};
     use altcha::{solve_challenge, SolveChallengeOptions};
-    use axum::{body::Body, http::Method};
+    use axum::{
+        body::Body,
+        http::{HeaderValue, Method},
+    };
     use std::os::unix::fs::symlink;
     use tower::Service;
 

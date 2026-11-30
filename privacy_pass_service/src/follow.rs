@@ -9,7 +9,10 @@
 //! the configured notice away and later than every key here, and only when no other key is
 //! pending. Every change and every refusal is logged. A failed fetch or a malformed directory
 //! changes nothing.
-use crate::origin::{Origin, OriginKeyState, OriginStatus};
+use crate::{
+    fsutil::hex,
+    origin::{Origin, OriginKeyState, OriginStatus},
+};
 use anyhow::{bail, ensure, Context, Result};
 use base64ct::{Base64Url, Encoding};
 use freebird_crypto::privacy_pass::PublicKey;
@@ -153,10 +156,6 @@ pub struct Plan {
     pub step: Step,
     /// Conditions that need an operator, in plain language for the log.
     pub notices: Vec<String>,
-}
-
-pub fn hex(id: &[u8; 32]) -> String {
-    id.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 /// Decides the next change from the directory and this Origin's committed schedule.

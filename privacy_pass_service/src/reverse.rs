@@ -2,6 +2,7 @@
 //! redeemed through nginx after auth_request succeeds: the Issuer cannot prove spend.
 use crate::{
     app_admission::{bearer_key, AppClients, Refusal},
+    fsutil::lock_exclusive,
     issuer::{Issuer, Keys, LiveKeys},
     key_store::KeyRecord,
     standing::{scope_for, StandingSpend, STANDING_PREFIX},
@@ -24,7 +25,6 @@ use freebird_common::privacy_pass::{
     PresentedToken, TokenRequest,
 };
 use freebird_crypto::{privacy_pass::PublicKey, public_metadata::MetadataPublicKey};
-use fs2::FileExt;
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension, TransactionBehavior};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -68,21 +68,6 @@ pub fn enabled(dir: &Path) -> Result<bool> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
         Err(error) => Err(error.into()),
     }
-}
-
-fn lock(dir: &Path) -> Result<File> {
-    let path = dir.join("reverse.sqlite.lock");
-    let file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(&path)?;
-    regular(&path)?;
-    FileExt::try_lock_exclusive(&file).context("reverse state already owned")?;
-    Ok(file)
 }
 
 fn configure(db: &Connection, initialize: bool) -> Result<()> {
@@ -132,7 +117,10 @@ fn validate(db: &Connection) -> Result<()> {
 }
 
 pub fn initialize(dir: &Path) -> Result<()> {
-    let _lock = lock(dir)?;
+    let _lock = lock_exclusive(
+        &dir.join("reverse.sqlite.lock"),
+        "reverse state already owned",
+    )?;
     let path = dir.join(DB);
     ensure!(
         matches!(fs::symlink_metadata(&path), Err(error) if error.kind() == std::io::ErrorKind::NotFound),
@@ -311,7 +299,10 @@ impl ReverseDb {
     /// Locks and validates the state, then fills in windows from the Issuer's key records.
     /// Run this at startup, before the Issuer is shared.
     pub fn open(dir: &Path, issuer: &Issuer, now: u64) -> Result<Self> {
-        let lock = lock(dir)?;
+        let lock = lock_exclusive(
+            &dir.join("reverse.sqlite.lock"),
+            "reverse state already owned",
+        )?;
         let path = dir.join(DB);
         regular(&path)?;
         let mut db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;

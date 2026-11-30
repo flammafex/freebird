@@ -91,6 +91,18 @@ def check_tree() -> list[str]:
         unit = (ROOT / f"deploy/systemd/freebird-{role}.service").read_text()
         if "ConditionPathExists=/etc/freebird/serving-enabled" not in unit:
             errors.append(f"{role} unit must require the external serving permission")
+    # SECURITY.md must explain every advisory that `cargo audit` ignores. The
+    # curve25519-dalek exception holds only while every build uses stable Rust.
+    audit = tomllib.loads((ROOT / ".cargo/audit.toml").read_text())
+    security = (ROOT / "SECURITY.md").read_text()
+    for advisory in audit["advisories"]["ignore"]:
+        if f"ignores `{advisory}`" not in security:
+            errors.append(f"SECURITY.md must explain ignored advisory {advisory}")
+    dockerfile = (ROOT / "deploy/container/Dockerfile").read_text()
+    if not re.search(r"(?m)^FROM rust:\d+\.\d+(\.\d+)?-", dockerfile):
+        errors.append("container image must build with a numbered stable Rust release")
+    if "nightly" in (ROOT / ".github/workflows/ci.yml").read_text():
+        errors.append("CI must build with stable Rust")
     return errors
 
 

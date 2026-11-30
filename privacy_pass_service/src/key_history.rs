@@ -9,7 +9,7 @@
 //!
 //! A key's tokens can be issued from its `not-before` until the next key's `not-before`, and
 //! the Origin accepts them for 300 seconds after that.
-use crate::key_store::KeyRecord;
+use crate::{fsutil::hex, key_store::KeyRecord};
 use base64ct::{Base64Url, Encoding};
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -84,10 +84,6 @@ pub fn merge(mut a: Vec<Entry>, b: Vec<Entry>) -> Vec<Entry> {
     a.extend(b);
     a.sort_by_key(|entry| (entry.not_before, entry.token_type));
     a
-}
-
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 /// Serializes the history document.

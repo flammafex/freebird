@@ -11,7 +11,7 @@
 //! staged or installed key, which the next run continues with.
 use crate::{
     config::Config,
-    follow::hex,
+    fsutil::{hex, sync_dir},
     issuer::LiveSeries,
     key_store::{CreditKeyStore, CreditKind, KeyKind, KeyState, KeyStore, MetadataKeyStore, Store},
     origin::{Origin, OriginKeyState},
@@ -481,11 +481,6 @@ pub fn catalog(issuer_db: &Path, origin_db: &Path) -> Result<Value> {
         catalog["issuer_credit"] = json!(history(&credit, true, CREDIT_VERSION)?);
     }
     Ok(catalog)
-}
-
-fn sync_dir(path: &Path) -> Result<()> {
-    File::open(path)?.sync_all()?;
-    Ok(())
 }
 
 /// Copies a stopped state directory: directories and regular files keep their modes, sockets

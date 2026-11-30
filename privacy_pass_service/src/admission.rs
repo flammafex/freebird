@@ -9,12 +9,11 @@
 //! with its scope, and an unscoped code only without one. A wrong scope looks like an unknown
 //! code and leaves the code unspent.
 
+use crate::fsutil::{lock_exclusive, parent, random_secret, require_plain_schema, sync_parent};
 use anyhow::{ensure, Context, Result};
 use base64ct::{Base64UrlUnpadded, Encoding};
 use freebird_common::privacy_pass::extensions::valid_scope;
-use fs2::FileExt;
 use hmac::{Hmac, Mac};
-use rand::{rngs::OsRng, RngCore};
 use rusqlite::{params, Connection, TransactionBehavior};
 use sha2::{Digest, Sha256};
 use std::{
@@ -46,32 +45,7 @@ pub struct AdmissionStore {
 fn lock(db: &Path) -> Result<File> {
     let mut name: OsString = db.as_os_str().to_owned();
     name.push(".lock");
-    let file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .open(PathBuf::from(name))?;
-    FileExt::try_lock_exclusive(&file).context("admission store already locked")?;
-    Ok(file)
-}
-
-fn parent(path: &Path) -> &Path {
-    path.parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."))
-}
-
-fn sync_parent(path: &Path) -> Result<()> {
-    File::open(parent(path))?.sync_all()?;
-    Ok(())
-}
-
-fn random_secret() -> Result<[u8; 32]> {
-    let mut bytes = [0; 32];
-    OsRng.try_fill_bytes(&mut bytes)?;
-    Ok(bytes)
+    lock_exclusive(Path::new(&name), "admission store already locked")
 }
 
 fn write_generation(path: &Path, secret: &[u8; 32]) -> Result<()> {
@@ -104,16 +78,6 @@ fn configure(db: &Connection, initializing: bool) -> Result<()> {
     db.pragma_update(None, "synchronous", "FULL")?;
     let synchronous: i64 = db.query_row("PRAGMA synchronous", [], |r| r.get(0))?;
     ensure!(synchronous == 2, "FULL synchronization unavailable");
-    Ok(())
-}
-
-fn require_plain_schema(db: &Connection) -> Result<()> {
-    let count: i64 = db.query_row(
-        "SELECT count(*) FROM sqlite_master WHERE type IN ('trigger','view')",
-        [],
-        |r| r.get(0),
-    )?;
-    ensure!(count == 0, "unexpected schema objects");
     Ok(())
 }
 

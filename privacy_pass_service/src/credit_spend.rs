@@ -16,6 +16,7 @@
 use crate::{
     app_admission::{bearer_key, now_seconds, valid_name, AppClients},
     config::MAX_CREDIT_AMOUNT,
+    fsutil::{hex, lock_exclusive},
     issuer::{CreditIssuing, Issuer, Keys},
     reverse::refusal,
 };
@@ -34,7 +35,6 @@ use freebird_common::privacy_pass::credit::{
     CreditTokenChallenge,
 };
 use freebird_crypto::credit::{request_context, spend_nullifier, CREDIT_BITS};
-use fs2::FileExt;
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension, TransactionBehavior};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -68,21 +68,6 @@ fn regular(path: &Path) -> Result<()> {
         "credit state permissions must be 0600"
     );
     Ok(())
-}
-
-fn lock(dir: &Path) -> Result<File> {
-    let path = dir.join("credit.sqlite.lock");
-    let file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(&path)?;
-    regular(&path)?;
-    FileExt::try_lock_exclusive(&file).context("credit state already owned")?;
-    Ok(file)
 }
 
 fn configure(db: &Connection, initialize: bool) -> Result<()> {
@@ -162,7 +147,10 @@ pub struct CreditDb {
 impl CreditDb {
     /// Creates the empty spend state. Setup calls this only when `credit_amount` is above 0.
     pub fn initialize(dir: &Path) -> Result<()> {
-        let _lock = lock(dir)?;
+        let _lock = lock_exclusive(
+            &dir.join("credit.sqlite.lock"),
+            "credit state already owned",
+        )?;
         let path = dir.join(DB);
         ensure!(
             matches!(fs::symlink_metadata(&path), Err(error) if error.kind() == std::io::ErrorKind::NotFound),
@@ -187,7 +175,10 @@ impl CreditDb {
 
     /// Locks and validates the existing spend state.
     pub fn open(dir: &Path) -> Result<Self> {
-        let lock = lock(dir)?;
+        let lock = lock_exclusive(
+            &dir.join("credit.sqlite.lock"),
+            "credit state already owned",
+        )?;
         let path = dir.join(DB);
         regular(&path)?;
         let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
@@ -286,10 +277,6 @@ fn settle(db: &Connection, nullifier: &[u8; 32], used: u64, refund: &[u8]) -> Re
     )?;
     ensure!(changed == 1, "settlement did not update one spend");
     Ok(())
-}
-
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 fn hex32(text: &str) -> Option<[u8; 32]> {

@@ -2,6 +2,7 @@
 //! Take the Origin offline to schedule key activation or retire a key.
 //! After restoring a cold snapshot, run `invalidate_context_for_restore`
 //! before serving requests to invalidate tokens issued with the restored secret.
+use crate::fsutil::{require_plain_schema, sync_parent};
 use anyhow::{bail, ensure, Context, Result};
 use axum::{
     extract::State,
@@ -208,16 +209,6 @@ fn ownership(path: &Path, fresh: bool) -> Result<File> {
     Ok(file)
 }
 
-fn sync_parent(path: &Path) -> Result<()> {
-    File::open(
-        path.parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or(Path::new(".")),
-    )?
-    .sync_all()?;
-    Ok(())
-}
-
 /// Stop the systemd services before restoring a cold snapshot and keep them offline
 /// until this function succeeds so that the restored state cannot be used to serve requests.
 /// The ownership lock does not prevent a restart between restoration and invalidation.
@@ -368,16 +359,6 @@ fn check_version(version: i64) -> Result<()> {
 fn integrity(db: &Connection) -> Result<()> {
     let integrity: String = db.query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
     ensure!(integrity == "ok", "corrupt Origin store");
-    Ok(())
-}
-
-fn require_plain_schema(db: &Connection) -> Result<()> {
-    let count: i64 = db.query_row(
-        "SELECT count(*) FROM sqlite_master WHERE type IN ('trigger','view')",
-        [],
-        |r| r.get(0),
-    )?;
-    ensure!(count == 0, "unexpected schema objects");
     Ok(())
 }
 
