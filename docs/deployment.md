@@ -1,8 +1,9 @@
 # One Ubuntu host runs both experimental services.
 
-Run Freebird for testing only on one Ubuntu 24.04 host. This is the only
-supported network topology. nginx terminates HTTPS, and systemd runs one Issuer
-and one Origin that listen only on loopback. Use a single-tenant host because
+Run Freebird for testing only. This guide sets up the supported topology on
+one Ubuntu 24.04 host: nginx terminates HTTPS, and systemd runs one Issuer and
+one Origin that listen only on loopback. An Origin can also run on its own host and
+[follow a remote Issuer](#run-an-origin-for-a-remote-issuer). Use a single-tenant host because
 other local accounts can connect directly to the loopback HTTP ports.
 
 Do not use this deployment for production authorization. It does not support

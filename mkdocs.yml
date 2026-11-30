@@ -6,6 +6,7 @@ theme:
   name: material
 nav:
   - Home: index.md
+  - Concepts and vocabulary: concepts.md
   - Local runner: quick-start.md
   - Single-host deployment: deployment.md
   - Container evaluation: evaluation.md

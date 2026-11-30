@@ -1,57 +1,131 @@
-# Freebird implements Privacy Pass in Rust
+# Freebird
 
-Freebird is an **experimental, unreleased** implementation of publicly verifiable Privacy Pass tokens. Do not deploy it as a production authorization system.
+Freebird lets a service check that a visitor is allowed in without learning who the visitor is or linking their visits together.
 
-Freebird uses RFC 9578 token type `0x0002`, which uses RSA-2048 blind signatures with the RFC 9474 SHA-384/PSS deterministic-message variant.
-An Origin verifies tokens with the Issuer's public key and does not receive the signing key.
-RFC 9577 defines the HTTP headers for challenges and redemption. Freebird limits issuance through a nonstandard, one-use operator invitation.
+A visitor is first **admitted** in a way that you choose: an invitation from the operator, approval from your application (for a member, a subscriber, or a registered voter), or a solved proof-of-work puzzle. Admission buys a one-time **token**, which the visitor later spends to reach a protected page or API. The token is blinded while it is signed, so nobody can match a spent token to the admission that paid for it. That includes the server that signed it, your application, and both together.
 
-## Independent cryptographic review blocks release
+Freebird implements [Privacy Pass](https://www.rfc-editor.org/rfc/rfc9576), the IETF standard (RFC 9576, 9577, and 9578) that Apple's Private Access Tokens also use. It is written in Rust, runs behind nginx, and includes JavaScript packages for browsers and Node.js servers.
 
-GitHub release publishing is blocked pending independent review of the RSA backend and protocol integration, the sole release blocker.
-The RFC 9474 library is pinned to a compatibility fork that uses stable RustCrypto RSA. Bidirectional tests against pinned TypeScript and Go implementations passed locally.
-[SECURITY.md](SECURITY.md) records the dependency provenance and the limits of the test evidence.
+> **Freebird is experimental.** It has not had an independent security review and has no release. Do not use it to protect anything real yet. See [Project status](#project-status).
 
-The [deployment guide](docs/deployment.md) covers an experimental single-host setup with nginx terminating TLS for one loopback-only process per role.
-One config file drives both services and the nginx file. The `setup` command asks seven questions, writes that file, and initializes both roles, including the Origin's copy of the Issuer's public key.
-The [evaluation stack](docs/evaluation.md) runs the Issuer, Origin, nginx, and browser demo in local containers with one command. It is not a supported deployment.
-SQLite state is exclusive and crash-durable. The setup has no automatic failover. Restoring a backup requires invalidating old invitations or challenge contexts.
+## What you can build with it
 
-Offline key staging, public-key export, activation, and retirement support one local instance per role. The Issuer's directory lists a scheduled key with its RFC 9578 `not-before` time.
-An Origin started from the config file follows that directory: it installs each announced key before the key starts and retires the old key, without a restart. It can follow an Issuer on the same host or a remote Issuer over HTTPS.
-The Issuer also publishes the history of every key that has started signing, with a hash chain, so that auditors can verify old tokens offline after a rotation.
-On a host with both roles, `systemctl start freebird-rotate` performs a whole rotation, including a cold backup and key-history catalog, and an hourly timer finishes it.
-Freebird does not support HSMs, online Issuer rotation, multiple instances per role, or zeroization of superseded key memory.
+- **Anonymous ballots and polls.** Your application gives each eligible voter one code for a ballot. Each vote arrives with a token that cannot be traced to the voter who received the code.
+- **Members-only routes without tracking.** A forum, download, or form can admit only members while recording no member identity alongside each request.
+- **Abuse limits without accounts.** Give each visitor a few tokens per day or per solved puzzle. A client that runs out of tokens stops getting through.
+- **Metered access.** With anonymous credits, a user buys a balance and spends it route by route, and the spends cannot be linked to each other.
 
-Use this source checkout to test the protocol. The workspace crates have `publish = false`. The `freebird-crypto` and `freebird-common` crates on crates.io come from the earlier Freebird and do not implement this protocol.
+## How it works
 
-## One admission permits one signing attempt
+Four roles take part. The operator runs the Issuer and the Origin, and the application or operator decides who gets admitted:
 
-Run `provision-live` to provision invitations while the Issuer runs. [Application servers](docs/app-admission.md) can request one-use codes under a daily cap and use their own policy to decide which users receive them.
+| Role | What it does | Holds |
+| --- | --- | --- |
+| **Client** | The visitor's browser, using Freebird's JavaScript package. It obtains tokens and spends them. | Its own tokens |
+| **Admission** | The operator, your application server, or a puzzle hands out one-use **admission codes**. Privacy Pass calls this role the *Attester*. | Knowledge of who received each code |
+| **Issuer** | Spends one admission code and signs one blinded token. | The private signing key |
+| **Origin** | nginx calls it before each protected request. It checks the token with the Issuer's public key and records the token as spent. | Only the public key |
 
-The [integration guide](docs/integration.md) explains how to protect any application route through nginx, optionally bind tokens to one resource, and use the unpublished browser and server packages.
-The optional [browser demo](docs/demo.md) lets anyone solve an ALTCHA proof-of-work puzzle for one admission, then obtain and redeem a token in JavaScript.
-Browser access and the puzzle are separate settings, so a browser page can use invitations or app-admission codes without exposing a public puzzle.
-Proof-of-work raises the cost of collecting admissions but does not establish that a solver is a unique person.
+```text
+Browser                    nginx + Origin                  Issuer
+   |                              |                           |
+   | 1. GET /ballot/?ballot=42 -->|                           |
+   |<-- 401 + challenge ----------|                           |
+   |                              |                           |
+   | 2. get an admission code from your app,                  |
+   |    an invitation, or a solved puzzle                     |
+   |                              |                           |
+   | 3. blinded request + code ------------------------------>|
+   |<---------------------------------- blind signature ------|
+   |    (unblind it into a finished token)                    |
+   |                              |                           |
+   | 4. GET /ballot/?ballot=42    |                           |
+   |    + token ----------------->| check signature,          |
+   |                              | record token as spent     |
+   |<-- 200 from your app --------|                           |
+```
 
-Freebird implements generic batched issuance from draft-ietf-privacypass-batched-tokens-10 as an experimental option: one admission can buy up to `batch_size` tokens in one request.
-It also implements scoped tokens with public metadata from draft-ietf-privacypass-public-metadata-issuance-03 as an experimental option: an application can request a code for one scope, such as a ballot, and the resulting token works only at that scope. With the expiration extension, such tokens can carry an expiry and be obtained ahead of use.
-With the reverse flow, an application can refund a spent token, give several back in the same exchange, or hand out a standing token that the user later presents to the Issuer instead of an admission code.
-With anonymous credits, an admission buys a balance of credits that the user spends route by route without the spends being linkable.
-It does not support renewal or a non-consuming token-check endpoint.
-It does not provide a general-purpose browser client, published binaries or packages, a published container image, a Kubernetes manifest, or a production authorization deployment.
-The [roadmap](docs/roadmap.md) lists the Internet-Drafts that Freebird implements and plans to implement next.
+Your application never handles cryptography. nginx forwards a request to it only after the Origin has accepted the token. [Concepts and vocabulary](docs/concepts.md) explains each step and defines the terms that the other guides use.
 
-## Three crates separate parsing, signing, and serving
+### What the cryptography does not hide
 
-| Crate | Role |
+- **IP addresses and timing** can still link issuance to redemption, especially when one operator runs both servers.
+- **Scopes and expiry times are visible.** A token is anonymous only among tokens with the same label, so labels should be shared by many users.
+- **Proof-of-work does not prove a unique person.** It only makes collecting many tokens expensive.
+- **Your application knows who received each code.** It cannot learn where that code's token was spent.
+
+## Try it on your machine
+
+The evaluation stack runs the Issuer, the Origin, nginx, and the browser demo in local containers. It needs Docker and takes several minutes to build the first time:
+
+```sh
+compose="docker compose -f deploy/container/compose.yaml"
+$compose up --build -d
+$compose exec -T proxy cat /etc/letsencrypt/freebird-eval-ca.pem > freebird-eval-ca.pem
+```
+
+Import `freebird-eval-ca.pem` into a separate browser profile, then open `https://origin.localhost:8443/`. The page solves a puzzle, obtains a token, and spends it. The [evaluation guide](docs/evaluation.md) also covers app admission, key rotation, and cleanup.
+
+## Where to go next
+
+| If you want to | Read |
 | --- | --- |
-| `freebird-common` | This crate strictly parses RFC 9577/9578 type-2 wire data and HTTP headers. |
-| `freebird-crypto` | This crate adapts blind RSA for a fixed profile and tests it against independent RFC vectors. |
-| `freebird-privacy-pass-service` | This experimental service runs the Issuer and Origin on loopback and stores durable records of admission and spend. |
+| Learn the vocabulary and the privacy model | [Concepts](docs/concepts.md) |
+| Protect your application's routes | [Integration guide](docs/integration.md), then [app admission](docs/app-admission.md) |
+| Run it on a server | [Single-host deployment](docs/deployment.md), then [backup and recovery](docs/recovery.md) |
+| Run it from source and use the CLI directly | [Local runner](docs/quick-start.md) |
+| Read the exact wire formats and rules | [Protocol contract](docs/protocol/privacy-pass-phase1.md) |
+| Check the security posture before testing | [SECURITY.md](SECURITY.md) |
 
-The reference client tests obtain a challenge, submit one blinded request with an admission, finalize the token, and redeem it once.
-They exercise both Axum routers and live loopback HTTP, including rejection of reuse after replay or restart. The reference client is not a general-purpose SDK.
+The guides in [`docs/`](docs/index.md) also build into a documentation site with MkDocs.
+
+## Features
+
+The core follows published RFCs. The optional features follow IETF Internet-Drafts, which are still work in progress, so their wire formats may change.
+
+| Feature | What it lets you do | Based on |
+| --- | --- | --- |
+| **Publicly verifiable tokens** | Issue one token per admission and check it with a public key only. | RFC 9576, 9577, 9578 (token type `0x0002`); RFC 9474 blind RSA |
+| **Admission** | Choose who gets tokens: operator invitations, codes for your application server under a daily cap, or a proof-of-work puzzle. | Freebird-specific (`Freebird-Admission` header) |
+| **Key rotation** | Replace the Issuer's key on a schedule. Origins pick up new keys from the Issuer's directory without a restart. | RFC 9578 `not-before` |
+| **Key history** | Verify old tokens offline after a rotation, for example to audit a published voting record. | Freebird-specific |
+| **Batches** *(experimental)* | Buy several tokens with one admission. | draft-ietf-privacypass-batched-tokens-10 |
+| **Scoped tokens** *(experimental)* | Make a token valid for one resource, such as one ballot, and only for users that your application approved for it. | draft-ietf-privacypass-public-metadata-issuance-03 |
+| **Fetch-ahead tokens** *(experimental)* | Obtain a scoped token early and spend it before it expires. | draft-ietf-privacypass-expiration-extension-00 |
+| **Refunds** *(experimental)* | Let your application give a token back, or several, after serving a request. | draft-meunier-privacypass-reverse-flow-07 |
+| **Standing tokens** *(experimental)* | Let your application vouch for a well-behaved user, who then gets new tokens without a new code. | The reverse flow above |
+| **Anonymous credits** *(experimental)* | Let an admission buy a balance that the user spends route by route. | draft-schlesinger-privacypass-act-01 |
+
+The [roadmap](docs/roadmap.md) describes each draft in more detail and lists what is planned next.
+
+Freebird does not support HSMs, more than one instance of each server (and therefore failover or load balancing), privately verifiable tokens, token renewal, or checking a token without spending it.
+
+## Project status
+
+Freebird is experimental and unreleased. The only thing that blocks a release is an **independent security review** of the RSA blind-signature code and of how Freebird uses it. [SECURITY.md](SECURITY.md) lists everything that the review must cover and the limits of the current test evidence. Until then, the release workflow refuses to publish anything.
+
+The current evidence includes RFC test vectors, end-to-end tests through nginx, interoperability tests against independent TypeScript and Go implementations (see the [interop test plan](docs/protocol/interop-test-plan.md)), and parser fuzzing. None of these replaces a review.
+
+There are no published binaries, packages, or container images, so build from this checkout. Earlier versions of Freebird used a different, nonstandard token protocol and published `freebird-crypto` and `freebird-common` on crates.io. Those crates do not implement Privacy Pass and are not this code.
+
+## Repository layout
+
+| Path | Contents |
+| --- | --- |
+| `common/` | `freebird-common`: strict parsing of Privacy Pass wire formats and HTTP headers |
+| `crypto/` | `freebird-crypto`: adapters for blind RSA, partially blind RSA, and anonymous credits, tested against published vectors |
+| `privacy_pass_service/` | `freebird-privacy-pass-service`: the Issuer and Origin servers and the command-line tool |
+| `packages/` | JavaScript packages: the browser client, the Node.js server helper, and the WebAssembly credit client |
+| `demo/web/` | The browser demo page |
+| `deploy/` | The nginx template, systemd units, an example config file, and the evaluation containers |
+| `interop/` | Tests against independent TypeScript and Go implementations |
+| `fuzz/` | Parser fuzz targets |
+| `scripts/` | End-to-end tests and repository checks |
+| `docs/` | The documentation |
+
+## Development
+
+Build with a stable Rust toolchain. Never use nightly Rust, which compiles a dependency backend with a known arithmetic bug, as [SECURITY.md](SECURITY.md) explains. Node.js 26, the version that CI uses, works for every JavaScript part of the repository. The individual packages state lower minimums.
 
 Run these commands to test the workspace, check formatting, lint all targets, and check repository consistency:
 
@@ -62,9 +136,8 @@ cargo clippy --locked --workspace --all-targets -- -D warnings
 python3 scripts/ci-static-checks.py
 ```
 
-The [protocol contract](docs/protocol/privacy-pass-phase1.md) defines the implementation profile, and the [RFC fixture provenance](common/test-fixtures/privacy-pass/README.md) identifies the source of its test vectors.
-The [local runner guide](docs/quick-start.md) exercises the protocol over loopback, starting with `setup` and a config file.
+The end-to-end scripts in `scripts/` need extra tools, such as nginx, Chrome, Node.js, or Go.
 
-## Either the MIT or Apache-2.0 license applies
+## License
 
-Freebird is available under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE). Read [SECURITY.md](SECURITY.md) before testing or reporting a vulnerability.
+Freebird is available under the [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE) license. Read [SECURITY.md](SECURITY.md) before testing or reporting a vulnerability.

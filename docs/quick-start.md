@@ -297,9 +297,11 @@ tokens can be verified offline:
 curl -fsS http://127.0.0.1:8081/freebird/key-history
 ```
 
-The runner does not provide HSM support, online Issuer rotation,
-multi-instance operation, failover, or zeroization of memory that holds
-superseded keys. Release requires independent cryptographic review.
+The runner does not provide HSM support, multi-instance operation, failover,
+or zeroization of memory that holds superseded keys. To change keys while the
+Issuer serves, use the `-live` commands in the
+[deployment guide](deployment.md#rotate-without-stopping-the-issuer-when-the-origin-follows).
+Release requires independent cryptographic review.
 
 ## Unsupported schemas require a fresh state directory.
 
