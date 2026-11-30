@@ -45,8 +45,10 @@ or locked. With `app_admission = false`, the route stays off even if the
 store exists. Browser access does not affect this route. Startup does not
 create the store.
 
-Positional `serve-issuer` commands, used in local tests, serve the route
-exactly when the store exists.
+An Issuer started without a config file serves the route exactly when the
+store exists, as the
+[local runner](quick-start.md#serve-the-directory-and-challenge-over-loopback-http)
+explains.
 
 ## Set quotas and control which keys can request codes.
 

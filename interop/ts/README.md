@@ -19,10 +19,25 @@ environment variables.
 The harness creates output files exclusively with mode `0600`. Use a fresh
 directory for each run. Failed writes may leave partial artifacts, so discard
 the private output directory before retrying. The Go verifier uses the
-SPKI, challenge, and token artifacts for redemption. Harness A does not
-redeem tokens. The recovery tests use the private `request.bin` to verify
+SPKI, challenge, and token artifacts for redemption. In its default mode,
+Harness A does not redeem tokens. The recovery tests use the private `request.bin` to verify
 that the Issuer rejects invitations from before recovery even when the
 issuance request is valid.
+
+## A metadata mode checks scoped tokens end to end
+
+Append `--metadata SCOPE` to test scoped tokens (type `0xDA7A`) against an
+Issuer with `public_metadata = true`:
+
+```sh
+node interop/ts/issue.mjs ISSUER_LOOPBACK SCOPED_ORIGIN_URL INVITATION_FILE OUTPUT_DIR --metadata SCOPE
+```
+
+This mode uses the scoped code in `INVITATION_FILE` and checks issuance,
+redemption, and replay. Append `--expires E` after `--metadata SCOPE` to test
+a fetch-ahead token with expiry `E`. The harness then checks that two
+consecutive challenges are identical before it issues. The ordinary harness
+run does not enable this mode.
 
 ## The harness checks the hashes in the finalized token
 

@@ -30,7 +30,7 @@ Freebird implements Privacy Pass, the IETF standard published as RFC 9576, 9577,
 
 **Reference**
 
-- The [protocol contract](protocol/privacy-pass-phase1.md) defines the exact wire formats, state rules, and optional features.
+- The [protocol contract](protocol/contract.md) defines the exact wire formats, state rules, and optional features.
 - The [interoperability test plan](protocol/interop-test-plan.md) records the tests against independent implementations and their results.
 - The [roadmap](roadmap.md) lists the Internet-Drafts that Freebird implements and what may come next.
 - The [RFC fixture provenance](https://github.com/flammafex/freebird/blob/main/common/test-fixtures/privacy-pass/README.md) identifies the sources and hashes of the test vectors.

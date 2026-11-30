@@ -1,8 +1,11 @@
 # The Freebird server package requests admission codes
 
-This experimental Node.js ESM package requests Freebird admission codes for an
-application and has no dependencies. It requires **Node.js 20 or later**. Use
-it from a Git checkout because it is **private and unpublished**.
+This experimental Node.js ESM package runs on your application server. It
+requests Freebird admission codes for users that your application approves,
+verifies the Issuer's published key history and tokens offline, and handles
+the server side of the experimental reverse flow and anonymous credits. It
+has no dependencies and requires **Node.js 20 or later**. Use it from a Git
+checkout because it is **private and unpublished**.
 
 ## One request exchanges an application key for an admission code
 
@@ -39,6 +42,30 @@ settings.
 - Set **`allowInsecureLoopback`** to `true` to allow `http://127.0.0.1` for
   tests only. By default, the Issuer must use HTTPS.
 
+### Request a code for one scope (experimental)
+
+When the Issuer runs with `public_metadata = true`, pass `scope` to request a
+code that buys one scoped token (type `0xDA7A`) for that scope only:
+
+```js
+const { admission, scope, expires } = await requestAdmission({
+  issuer: 'https://issuer.example',
+  key: process.env.FREEBIRD_APP_KEY,
+  scope: 'ballot:42',
+});
+```
+
+- A **scope** is 1–128 visible ASCII characters. The function sends it in
+  `Freebird-Scope` and requires the response to name the same scope.
+- A **scoped call returns an object**, `{ admission, scope, expires? }`,
+  instead of a code string.
+- Set **`expires`** to a positive whole-hour Unix timestamp to send
+  `Freebird-Expires` when the Issuer sets `max_token_lifetime_hours`. The
+  response must include the same expiry. Without it, the Issuer may choose a
+  default and returns it as `expires`. The Issuer enforces its configured
+  lifetime window. Give the expiry to the user with the code, because the
+  browser package needs both.
+
 ## Errors distinguish rejected keys from busy Issuers
 
 Check the exported `FreebirdError` for `status` and `reason`. On `401`, the
@@ -68,39 +95,8 @@ but the advisory for its transitive `sjcl` dependency remains unresolved:
 
 ## Verify published key history and tokens offline
 
-### Experimental scoped admission and metadata tokens
-
-`requestAdmission({ issuer, key, scope, ...options })` accepts an optional
-scope of 1–128 visible ASCII bytes. It sends `Freebird-Scope` and requires
-the response's scope to match. **Breaking change (unpublished package):**
-scoped calls return `{ admission, scope, expires? }`, not a bare code.
-Unscoped calls still return a code string.
-
-`requestAdmission({ issuer, key, scope, expires?, …options })` optionally
-sends `Freebird-Expires` as a positive whole-hour Unix timestamp. When
-requested, the response must include the same expiry. If omitted, the
-Issuer may choose a default, returned as `expires`. The Issuer enforces
-its configured lifetime window.
-
-`verifyKeyHistory(doc, options)` accepts both type 2 and 0xDA7A (55930),
-ordered by activation time then token type. Returned keys include
-`tokenType`; `issuanceEnd` is the next activation in that same series.
-The chain binds each entry's own token type.
-
-`verifyTokenOffline(token, history, { at?, extensions? })` also verifies
-0xDA7A signatures. Supply the serialized Freebird scope Extensions as
-`Uint8Array` bytes or canonical padded base64url in `extensions`. It
-derives the metadata-dependent public exponent with HKDF-SHA384 and
-checks RSA-PSS/SHA-384 with a 48-byte salt over the prefixed message.
-Missing, malformed or changed extensions are rejected. These experimental
-tokens retain the verification and single-spend limitations below.
-
-It also accepts `[Expiration, Scope]` metadata with precision 3600 and a
-positive hourly expiry, returning `expires` alongside the key information.
-When `at` is supplied, `at >= expires` is rejected with no clock-skew grace.
-Expiring tokens use their signed expiry rather than the old key's
-300-second retirement grace as the upper time bound. Omitting `at` checks
-the signature and metadata structure, not whether the token has expired.
+An application that publishes spent tokens, such as a voting record, can let
+anyone check them later without asking the Issuer:
 
 ```js
 import {
@@ -121,8 +117,9 @@ It returns the parsed document, not a verified history.
 `verifyKeyHistory(doc, { issuerName, previousHead? })` validates the identity,
 public keys, hourly activation times, hash chain and head. Save the returned
 `head` and pass it as `previousHead` next time to require prefix continuity.
-It returns `{ head, keys }`; each key has a hexadecimal `keyId`, `spki` bytes,
-`notBefore`, and `issuanceEnd` (Unix seconds, or `null` for the final key).
+It returns `{ head, keys }`; each key has a hexadecimal `keyId`, its
+`tokenType`, `spki` bytes, `notBefore`, and `issuanceEnd` (Unix seconds, or
+`null` for the final key of its type).
 The hash chain is not an authenticated signature: obtain the initial history
 from a trusted Issuer and retain your checkpoint.
 
@@ -139,6 +136,27 @@ This proves that the Issuer signed the token with a published key. It does
 when it was redeemed, or prove single spending. Callers must enforce those
 properties and uniqueness themselves, for example by requiring every token
 or nullifier to appear only once in a public set.
+
+### Scoped and fetch-ahead tokens (experimental)
+
+The key history lists scoped-token keys (type `0xDA7A`, 55930 in JSON)
+alongside ordinary ones, ordered by start time and then token type. The hash
+chain covers each entry's own type, and `issuanceEnd` is the next start time
+among keys of the same type.
+
+`verifyTokenOffline(token, history, { at?, extensions? })` also verifies
+scoped tokens. Supply the token's serialized Freebird scope `Extensions` as
+`Uint8Array` bytes or canonical padded base64url in `extensions`. It derives
+the scope-specific public exponent with HKDF-SHA384 and checks RSA-PSS/SHA-384
+with a 48-byte salt over the prefixed message. Missing, malformed, or changed
+extensions are rejected.
+
+A fetch-ahead token carries `[Expiration, Scope]` extensions, with precision
+3600 and a positive hourly expiry, and the result includes `expires`. When
+`at` is supplied, `at >= expires` is rejected with no clock-skew grace. The
+signed expiry, not the old key's 300-second grace, is the upper time bound.
+Omitting `at` checks the signature and extension structure, not whether the
+token has expired. Scoped tokens have the same limits as ordinary tokens.
 
 ## Refund or return tokens after serving a request (reverse flow, experimental)
 
@@ -194,12 +212,14 @@ if (spend) {
 ```
 
 - **Idempotent:** settling again with the same `used` returns the same value. A different amount
-  is refused with 409. An amount above the charge is refused with 400, and an unknown spend with 404.
+  is refused with 409. An amount above the charge is refused with 400, a key for another
+  application with 403, and an unknown spend with 404.
 - **Charging:** settlement does not count against the daily cap, because the credits are the payment.
 - **Errors:** `settleCredit` throws a `FreebirdError` with stage `credit` and the HTTP status.
-- **Trust:** the spend ID is a secret. Whoever holds it can settle the spend, and settling with
-  `used` equal to the charge returns nothing to the client. The Issuer does not check which app
-  received the spend, so forward the spend ID only to the route that spent it.
+- **Trust:** the Issuer accepts a settlement only with the key of the application that nginx
+  names in `Freebird-Credit-App` on the route, and refuses any other key with 403. Treat the
+  spend ID as a secret anyway: settling with `used` equal to the charge returns nothing to the
+  client.
 
 ## The tests run without a dependency install
 

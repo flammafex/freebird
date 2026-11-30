@@ -1,74 +1,6 @@
-# The Freebird browser package obtains and redeems type-2 tokens
+# The Freebird browser package obtains and spends tokens
 
-## Scoped tokens with public metadata (experimental)
-
-### Fetch ahead with an expiration
-
-`obtainToken(challengeHeader, { …, expires? })` accepts a positive whole-hour
-Unix timestamp. An admission callback may instead return
-`{ admission, expires }`; if both supply an expiry, they must match.
-The client prepends Expiration (precision 3600) to the suggested scope.
-It rejects malformed or stale explicit expiry options before invoking the
-admission callback. Local validation allows five minutes of clock skew
-(`E > localNow - 300`); this does not extend the Origin's strict `now < E`
-acceptance window. Callback-provided expiry is validated after the callback.
-
-`fetchToken(url, { issuer, admission, expires?, …options })` GETs a scoped
-route for its challenge and returns `{ token, extensions, expires? }`
-without redeeming it. Store that result securely. Later, either use
-`authorizationHeader(result)` or
-`fetchWithToken(url, { issuer, token: result, …options })`. Providing `token`
-presents it directly, without obtaining a new admission or token.
-The stored object can be serialized and restored, but the token itself is
-still **single-use**, not reusable across successful redemptions.
-
-For the live metadata harness, append `--expires E` after `--metadata SCOPE`.
-It checks two consecutive challenges are identical before issuing.
-
-`obtainToken(challengeHeader, options)` now dispatches on token type. For
-0xDA7A it validates exactly one Freebird scope extension and uses
-`ClientWithMetadata` in PSS mode. The return value is
-`{ token, extensions }`, both canonical padded base64url strings; type-2
-calls still return a token string. Pass either result to
-`authorizationHeader(result)`. `fetchWithToken(url, options)` handles both
-forms automatically, including the `extensions` authorization parameter.
-Directory keys are checked against the matching token-type series and
-future keys are not usable. The admission code must authorize that scope.
-HTTP 400/403 surface as issuance errors with the HTTP status; codes and
-tokens are never logged. `obtainTokens` rejects metadata batching with a
-`FreebirdError` before requesting admission.
-
-The optional live interoperability command is:
-`node interop/ts/issue.mjs ISSUER_LOOPBACK SCOPED_ORIGIN_URL INVITATION_FILE OUTPUT_DIR --metadata SCOPE`.
-This metadata-only mode uses the scoped code in `INVITATION_FILE` and checks
-issuance, redemption and replay. It is not enabled by the ordinary harness.
-
-## Obtain several tokens with one admission
-
-`obtainTokens(challengeHeader, { issuer, admission, count, ...options })`
-uses the same challenge validation, transport settings and admission callback
-as `obtainToken`. Set `count` to an integer from 2 to 64; the Issuer must
-explicitly enable batching with a sufficient `batch_size`.
-
-```js
-import { obtainTokens, authorizationHeader } from './src/index.mjs';
-const tokens = await obtainTokens(challengeHeader, {
-  issuer: 'https://issuer.example', admission: code, count: 4,
-});
-// Present each token at most once, using authorizationHeader(tokens[i]).
-```
-
-This experimental API implements draft-ietf-privacypass-batched-tokens-10
-Section 7 QUIC-varint framing, with independent type-2 blinding states.
-One admission buys the whole batch. The result is an array of padded
-base64url tokens in request order, omitting refused (absent) entries.
-It does not retry issuance or redeem automatically. Keep tokens and codes
-out of logs and URLs; do not reuse an admission after a network failure.
-The pinned privacypass-ts 0.9.0 generic batch API is wire-compatible for
-type 2: the interop harness tests four-token issuance, finalization and
-individual redemption/replay.
-
-This experimental ESM package obtains and redeems Freebird Privacy Pass type-2
+This experimental ESM package obtains and redeems Freebird Privacy Pass
 tokens in a secure browser context with Web Crypto and Fetch. Use the package
 from a Git checkout because it is **private and unpublished**.
 
@@ -78,59 +10,10 @@ to resolve it to one copy. The repository's [demo build](../../demo/web/README.m
 uses esbuild with its own `node_modules` to resolve the dependency for imports
 from the checkout.
 
-## Get tokens back when you redeem one (reverse flow, experimental)
-
-`fetchWithReverse(url, { issuer, admission, reverse: { count }, ...options })` works like
-`fetchWithToken`, and also sends a `PrivacyPass-Reverse` request with the token
-(draft-meunier-privacypass-reverse-flow-07, HTTP transport -http-00). It resolves to
-`{ response, tokens }`. If the application decides to refund the token, or to give
-several back, `tokens` holds the new ones; otherwise it is empty.
-
-```js
-import { fetchWithReverse } from './src/index.mjs';
-const { response, tokens } = await fetchWithReverse('https://app.example/api', {
-  issuer: 'https://issuer.example', admission: () => getCode(), reverse: { count: 1 },
-});
-// Present tokens[0] later with `fetchWithReverse(url, { token: tokens[0], challenge, ... })`.
-```
-
-- `count` is 1 to 64 for ordinary tokens and exactly 1 for a scoped token, which keeps the
-  redeemed token's scope and expiry.
-- Each new token binds the same challenge as the token that was redeemed. A refunded
-  ordinary token is therefore usable only while that challenge is accepted, about an hour.
-  A fetch-ahead scoped token's refund lasts until it expires.
-- To present a stored token, pass `token` and the `challenge` header it was obtained for.
-- A malformed reply throws a `FreebirdError` with stage `reverse`. The request is not retried.
-
-### Standing tokens: vouch for a client once, and spend it later (experimental)
-
-An application can hand out a **standing token** instead of a refund. The client asks for it with
-`fetchWithReverse(url, { issuer, admission, reverse: { standing: '<app-name>' } })`. The client
-fetches `<issuer>/freebird/standing/<app-name>`, checks that challenge exactly as it checks an
-Origin's (the 0xDA7A series, the issuer name, and the key), and sends a standing request as its
-`PrivacyPass-Reverse` request. The application forwards it with `reverseIssue` as usual.
-`tokens` then holds at most one `{ token, extensions }` with the `standing:<app-name>` scope.
-`reverse.standing` excludes `count` (it must be 1 or unset), and it may not be combined with
-`expires`. The admission code redeems the origin token. The standing token needs no admission.
-
-To spend a standing token, pass it as `standing` instead of `admission` to `obtainToken`,
-`obtainTokens` or `fetchWithToken`. The client validates it before sending and then sends
-`Authorization: PrivateToken token="…", extensions="…"` instead of `Freebird-Admission`.
-Each standing token buys what one code buys: one type-2 token, or a batch of up to the Issuer's
-`batch_size` with `obtainTokens`. A reuse fails with an `issuance` error and status 403.
-Exactly one of `admission` and `standing` must be given. Otherwise the call throws a `TypeError`
-before any request. A standing token cannot buy a scoped (0xDA7A) token.
-
-```js
-const { tokens: [standing] } = await fetchWithReverse(url, {
-  issuer: 'https://issuer.example', admission: () => getCode(),
-  reverse: { standing: 'my-app' },
-});
-// Later, instead of an admission code:
-const token = await obtainToken(challengeHeader, { issuer: 'https://issuer.example', standing });
-```
-
-Keep standing tokens as private as admission codes: a holder can buy tokens once for each one.
+The sections below start with the ordinary flow: obtaining one token and
+retrying a protected request with it. Later sections cover the experimental
+options that an Issuer can enable: scoped tokens, batches, the reverse flow,
+standing tokens, and anonymous credits.
 
 ## One call obtains a token and retries a challenged request
 
@@ -232,6 +115,128 @@ The pinned peer's transitive `sjcl` dependency is affected by
 concerns elliptic-curve point validation. The client uses only the peer's
 public-verification RSA path, but the dependency finding remains unresolved.
 
+## Scoped tokens with public metadata (experimental)
+
+When the Issuer runs with `public_metadata = true`, a scoped route challenges
+for token type `0xDA7A`. The token functions handle it without extra options:
+
+- **`obtainToken(challengeHeader, options)`** chooses the token type from the
+  challenge. For `0xDA7A`, it requires exactly one Freebird scope extension
+  and uses `ClientWithMetadata` in PSS mode. It returns
+  `{ token, extensions }`, both canonical padded base64url strings, where an
+  ordinary token is returned as a string. Pass either form to
+  `authorizationHeader(result)`.
+- **`fetchWithToken(url, options)`** handles both forms, including the
+  `extensions` authorization parameter.
+- **Directory keys** are checked against the series that matches the token
+  type, and keys that have not started yet are not usable.
+- **The admission code must authorize that scope.** HTTP 400 and 403 surface
+  as issuance errors with the HTTP status. Codes and tokens are never logged.
+- **`obtainTokens`** refuses scoped batches with a `FreebirdError` before it
+  requests admission.
+
+### Fetch ahead with an expiration
+
+When the Issuer also sets `max_token_lifetime_hours`, scoped tokens carry an
+expiry, so a page can obtain one early and present it later.
+
+`obtainToken(challengeHeader, { …, expires? })` accepts a positive whole-hour
+Unix timestamp. An admission callback may instead return
+`{ admission, expires }`; if both supply an expiry, they must match.
+The client prepends Expiration (precision 3600) to the suggested scope.
+It rejects malformed or stale explicit expiry options before invoking the
+admission callback. Local validation allows five minutes of clock skew
+(`E > localNow - 300`); this does not extend the Origin's strict `now < E`
+acceptance window. Callback-provided expiry is validated after the callback.
+
+`fetchToken(url, { issuer, admission, expires?, …options })` GETs a scoped
+route for its challenge and returns `{ token, extensions, expires? }`
+without redeeming it. Store that result securely. Later, either use
+`authorizationHeader(result)` or
+`fetchWithToken(url, { issuer, token: result, …options })`. Providing `token`
+presents it directly, without obtaining a new admission or token.
+The stored object can be serialized and restored, but the token itself is
+still **single-use**, not reusable across successful redemptions.
+
+## Obtain several tokens with one admission (experimental)
+
+`obtainTokens(challengeHeader, { issuer, admission, count, ...options })`
+uses the same challenge validation, transport settings and admission callback
+as `obtainToken`. Set `count` to an integer from 2 to 64; the Issuer must
+explicitly enable batching with a sufficient `batch_size`.
+
+```js
+import { obtainTokens, authorizationHeader } from './src/index.mjs';
+const tokens = await obtainTokens(challengeHeader, {
+  issuer: 'https://issuer.example', admission: code, count: 4,
+});
+// Present each token at most once, using authorizationHeader(tokens[i]).
+```
+
+This experimental API implements draft-ietf-privacypass-batched-tokens-10
+Section 7 QUIC-varint framing, with independent type-2 blinding states.
+One admission buys the whole batch. The result is an array of padded
+base64url tokens in request order, omitting refused (absent) entries.
+It does not retry issuance or redeem automatically. Keep tokens and codes
+out of logs and URLs; do not reuse an admission after a network failure.
+The pinned privacypass-ts 0.9.0 generic batch API is wire-compatible for
+type 2: the interop harness tests four-token issuance, finalization and
+individual redemption/replay.
+
+## Get tokens back when you redeem one (reverse flow, experimental)
+
+`fetchWithReverse(url, { issuer, admission, reverse: { count }, ...options })` works like
+`fetchWithToken`, and also sends a `PrivacyPass-Reverse` request with the token
+(draft-meunier-privacypass-reverse-flow-07, HTTP transport -http-00). It resolves to
+`{ response, tokens }`. If the application decides to refund the token, or to give
+several back, `tokens` holds the new ones; otherwise it is empty.
+
+```js
+import { fetchWithReverse } from './src/index.mjs';
+const { response, tokens } = await fetchWithReverse('https://app.example/api', {
+  issuer: 'https://issuer.example', admission: () => getCode(), reverse: { count: 1 },
+});
+// Present tokens[0] later with `fetchWithReverse(url, { token: tokens[0], challenge, ... })`.
+```
+
+- `count` is 1 to 64 for ordinary tokens and exactly 1 for a scoped token, which keeps the
+  redeemed token's scope and expiry.
+- Each new token binds the same challenge as the token that was redeemed. A refunded
+  ordinary token is therefore usable only while that challenge is accepted, about an hour.
+  A fetch-ahead scoped token's refund lasts until it expires.
+- To present a stored token, pass `token` and the `challenge` header it was obtained for.
+- A malformed reply throws a `FreebirdError` with stage `reverse`. The request is not retried.
+
+### Standing tokens: vouch for a client once, and spend it later (experimental)
+
+An application can hand out a **standing token** instead of a refund. The client asks for it with
+`fetchWithReverse(url, { issuer, admission, reverse: { standing: '<app-name>' } })`. The client
+fetches `<issuer>/freebird/standing/<app-name>`, checks that challenge exactly as it checks an
+Origin's (the 0xDA7A series, the issuer name, and the key), and sends a standing request as its
+`PrivacyPass-Reverse` request. The application forwards it with `reverseIssue` as usual.
+`tokens` then holds at most one `{ token, extensions }` with the `standing:<app-name>` scope.
+`reverse.standing` excludes `count` (it must be 1 or unset), and it may not be combined with
+`expires`. The admission code redeems the origin token. The standing token needs no admission.
+
+To spend a standing token, pass it as `standing` instead of `admission` to `obtainToken`,
+`obtainTokens` or `fetchWithToken`. The client validates it before sending and then sends
+`Authorization: PrivateToken token="…", extensions="…"` instead of `Freebird-Admission`.
+Each standing token buys what one code buys: one type-2 token, or a batch of up to the Issuer's
+`batch_size` with `obtainTokens`. A reuse fails with an `issuance` error and status 403.
+Exactly one of `admission` and `standing` must be given. Otherwise the call throws a `TypeError`
+before any request. A standing token cannot buy a scoped (0xDA7A) token.
+
+```js
+const { tokens: [standing] } = await fetchWithReverse(url, {
+  issuer: 'https://issuer.example', admission: () => getCode(),
+  reverse: { standing: 'my-app' },
+});
+// Later, instead of an admission code:
+const token = await obtainToken(challengeHeader, { issuer: 'https://issuer.example', standing });
+```
+
+Keep standing tokens as private as admission codes: a holder can buy tokens once for each one.
+
 ## Anonymous credits: spend credits from a wallet (experimental, unaudited)
 
 Anonymous credits (token type `0xE5AD`, from `draft-schlesinger-privacypass-act-01`) let a user
@@ -283,3 +288,7 @@ tests and tests with mocked `fetch` require no dependency install. The
 blind-RSA flow tests reuse the peer from the demo's pinned dependency install.
 They skip with an explanation if the peer is unavailable. You do not need to
 install dependencies in this package.
+
+The interoperability harness in [`interop/ts`](../../interop/ts/README.md)
+runs the pinned peer directly against a live Issuer and Origin, including
+scoped and fetch-ahead tokens.

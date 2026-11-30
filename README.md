@@ -74,7 +74,7 @@ Import `freebird-eval-ca.pem` into a separate browser profile, then open `https:
 | Protect your application's routes | [Integration guide](docs/integration.md), then [app admission](docs/app-admission.md) |
 | Run it on a server | [Single-host deployment](docs/deployment.md), then [backup and recovery](docs/recovery.md) |
 | Run it from source and use the CLI directly | [Local runner](docs/quick-start.md) |
-| Read the exact wire formats and rules | [Protocol contract](docs/protocol/privacy-pass-phase1.md) |
+| Read the exact wire formats and rules | [Protocol contract](docs/protocol/contract.md) |
 | Check the security posture before testing | [SECURITY.md](SECURITY.md) |
 
 The guides in [`docs/`](docs/index.md) also build into a documentation site with MkDocs.

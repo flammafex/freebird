@@ -80,9 +80,10 @@ synchronizes it and its parent directory. It does not overwrite a file.
 
 ## Serve the directory and challenge over loopback HTTP.
 
-Start the Issuer and Origin on separate loopback HTTP addresses. The HTTPS
-request URL identifies the Issuer externally. It does not change where the
-runner listens.
+Without a config file, `serve-issuer` and `serve-origin` take the state
+directory, public names, and loopback listener as arguments. Start the Issuer
+and Origin on separate loopback HTTP addresses. The HTTPS request URL
+identifies the Issuer externally. It does not change where the runner listens.
 
 Start the Issuer and check its directory:
 
@@ -99,11 +100,18 @@ $bin serve-origin /path/to/new-origin-state issuer.example origin.example 127.0.
 curl -i http://127.0.0.1:8082/private-token/protected
 ```
 
-`serve-origin` loads keys from the Origin store. It does not accept a public
-key argument such as `<spki.der>` in
-`serve-origin <dir> <issuer> <origin> <spki.der> <bind>`. Startup is refused
-if the clock is behind the high-water mark or if there is no key to advertise
-at startup.
+`serve-origin` loads its keys from the Origin state. Startup is refused if the
+clock is behind the high-water mark or if there is no key to advertise at
+startup. An Origin started with arguments does not follow the Issuer's
+directory. Start it with `--config` to follow the Issuer.
+
+Started with arguments, the Issuer enables optional admission routes from the
+state that exists instead of from config switches. The puzzle routes exist
+exactly when `init-issuer-pow` has created `pow-key` or `pow.sqlite`. The
+app-admission route exists exactly when `init-issuer-app-admission` has
+created `app-clients.sqlite`. An optional final argument after the listener
+sets the browser origin, which enables CORS for that page only. Batches, the
+reverse flow, standing tokens, and anonymous credits need a config file.
 
 The protected route returns an RFC 9577 `PrivateToken` challenge. Run the
 reference client tests in `privacy_pass_service/tests/` to exercise the
@@ -303,14 +311,6 @@ Issuer serves, use the `-live` commands in the
 [deployment guide](deployment.md#rotate-without-stopping-the-issuer-when-the-origin-follows).
 Release requires independent cryptographic review.
 
-## Unsupported schemas require a fresh state directory.
-
-Initialize a fresh state directory if startup refuses an unsupported schema.
-Older experimental state such as the Issuer's `signing.pk8`, a schema-v1 key
-store, or a schema-v1 or schema-v2 Origin store is refused. The error states that migration is unavailable
-and that you must initialize fresh state. The existing file is not changed
-or reset.
-
 ## Test issuance, redemption, and replay on loopback.
 
 Use the experimental loopback client for local tests only. It is not a
@@ -321,37 +321,14 @@ requests only to the specified numeric loopback base addresses. It disables
 proxies and redirects, limits response sizes, and does not print the
 invitation or token.
 
-In terminal 1, create fresh state and an invitation, then start the Issuer:
+Run the client with the Issuer and Origin base addresses and the invitation
+on standard input, as in the
+[first section](#create-both-roles-from-one-config-file). It works the same
+way against servers started with `--config` or with arguments:
 
 ```sh
-cargo build --locked -p freebird-privacy-pass-service
-bin="$PWD/target/debug/freebird-privacy-pass-service"
-umask 077
-demo="$(mktemp -d)"
-printf 'Demo directory for terminal 2: %s\n' "$demo"
-$bin init-issuer "$demo/issuer"
-$bin provision "$demo/issuer" > "$demo/invitation"
-key_id="$($bin issuer-key-status "$demo/issuer" | awk '$1=="active"{print $2}')"
-$bin export-issuer-spki "$demo/issuer" "$key_id" "$demo/genesis-spki.der"
-$bin init-origin "$demo/origin" "$demo/genesis-spki.der" "$key_id"
-$bin serve-issuer "$demo/issuer" issuer.example \
-  https://issuer.example/private-token/issue 127.0.0.1:8081
-```
-
-In terminal 2, use the same repository directory and set `demo` to the
-path printed in terminal 1. Start the Origin and wait for its listening
-message before running the client:
-
-```sh
-umask 077
-demo="/path/printed/by/terminal-1"
-bin="$PWD/target/debug/freebird-privacy-pass-service"
-"$bin" serve-origin "$demo/origin" issuer.example origin.example 127.0.0.1:8082 &
-origin_pid=$!
 cargo run --locked -p freebird-privacy-pass-service --example loopback_client -- \
-  http://127.0.0.1:8081 http://127.0.0.1:8082 < "$demo/invitation"
-kill "$origin_pid"
-rm "$demo/invitation"
+  http://127.0.0.1:8081 http://127.0.0.1:8082 < "$trial/invitation"
 ```
 
 Check for `issuance: 200; redemption: 200; replay: 401; invitation retry: 403`.
@@ -366,5 +343,5 @@ servers are stopped.
 
 Use the opt-in HTTPS mode with a pinned CA to test the
 [local TLS proxy](deployment.md). The
-[protocol contract](protocol/privacy-pass-phase1.md) specifies the binary
+[protocol contract](protocol/contract.md) specifies the binary
 formats, admission policy, challenge windows, and release requirements.

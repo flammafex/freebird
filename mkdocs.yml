@@ -1,5 +1,5 @@
 site_name: Freebird (experimental)
-site_description: Unreleased Privacy Pass development documentation
+site_description: Privacy Pass tokens for your own services, experimental and unreleased
 docs_dir: docs
 site_dir: site
 theme:
@@ -7,13 +7,16 @@ theme:
 nav:
   - Home: index.md
   - Concepts and vocabulary: concepts.md
-  - Local runner: quick-start.md
-  - Single-host deployment: deployment.md
-  - Container evaluation: evaluation.md
-  - Backup and recovery: recovery.md
-  - Browser demo and PoW: demo.md
-  - App-server admission: app-admission.md
-  - Integrating an application: integration.md
-  - Roadmap: roadmap.md
-  - Protocol contract: protocol/privacy-pass-phase1.md
-  - Interop test plan: protocol/interop-test-plan.md
+  - Try it in containers: evaluation.md
+  - Use in an application:
+      - Integrating an application: integration.md
+      - App-server admission: app-admission.md
+      - Browser demo and proof-of-work: demo.md
+  - Run Freebird:
+      - Single-host deployment: deployment.md
+      - Backup and recovery: recovery.md
+      - Local runner from source: quick-start.md
+  - Reference:
+      - Protocol contract: protocol/contract.md
+      - Interop test plan: protocol/interop-test-plan.md
+      - Roadmap: roadmap.md

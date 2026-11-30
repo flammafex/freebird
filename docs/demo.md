@@ -82,9 +82,10 @@ static page on the Origin host. The demo needs both switches:
    CORS headers that the Issuer checks. Run `nginx -t`, reload nginx, and
    start the Issuer.
 
-Positional `serve-issuer` commands, used in local tests, follow the puzzle
-state instead of the file: the puzzle routes exist exactly when `pow-key` or
-`pow.sqlite` exists. The sixth argument sets only the browser origin.
+An Issuer started without a config file enables the puzzle from its state
+instead, as the
+[local runner](quick-start.md#serve-the-directory-and-challenge-over-loopback-http)
+explains.
 
 The page keeps the invitation and token in memory only. It uses no cookies
 or browser storage and sends no requests to third parties.

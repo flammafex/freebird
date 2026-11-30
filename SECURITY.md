@@ -99,7 +99,7 @@ Freebird does not support HSM-backed keys, multiple instances per role, or zeroi
 
 ## Tests meet the other release gates
 
-The [phase-one contract](docs/protocol/privacy-pass-phase1.md) defines the release gates. Release, container, and package publishing are disabled.
+The [protocol contract](docs/protocol/contract.md) defines the release gates. Release, container, and package publishing are disabled.
 
 On 2026-11-17, the first local libFuzzer campaign met the parser-fuzzing gate by running each of the seven targets in `fuzz/` for 120 seconds without AddressSanitizer.
 The targets cover wire codecs, challenges, the `Authorization` header, SPKI, and PKCS#8. The campaign ran about 520 million executions with no panics, round-trip mismatches, or saved failures.
