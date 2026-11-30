@@ -156,28 +156,26 @@ Both key stores use `secure_delete=ON`. Issuer retirement attempts `wal_checkpoi
 This best-effort cleanup does not guarantee destruction of journal copies, backups, snapshots, or process memory. Freebird does not guarantee zeroization.
 Freebird also does not support HSMs or multiple instances per role.
 
-## Tests verify the protocol, and independent review gates release
+## Tests check each protocol rule
 
 `common/src/privacy_pass/` contains serialization and shared types. `crypto/` contains the narrow adapter for the RFC 9474 primitive.
 `common/test-fixtures/privacy-pass/` contains verbatim vectors from RFC 9577 Appendix A and RFC 9578 Appendix A.2 with source URLs, hashes, and the RFC's license notice for code extraction.
-Derive expected values independently of the code under test. Verify exact SPKI bytes, RFC vectors, and dependency advisories before pinning the primitive version and lockfile.
-The repository's `SECURITY.md` records the Git-pinned fork, stable RSA backend, and review limits.
+Expected values come from sources independent of the code under test. Exact SPKI bytes, RFC vectors, and dependency advisories are verified before the primitive version and lockfile are pinned.
 
-The end-to-end implementation must meet these criteria:
+The tests check these properties:
 
 1. **Independent RFC vectors** pass, and negative tests reject invalid encodings and signatures.
 2. **The Rust reference client** receives a real HTTP challenge, requests exactly one blind signature with one-use admission, finalizes the token, and redeems it once.
    Tests verify rejection of replay, wrong Origin, challenge, key, or type, trailing bytes, and store outage. The signer limits concurrency.
-3. **Durable one-use state** prevents invitation and token reuse under concurrency and after restart. Test commit failure, exclusive store ownership, crash recovery, and same-hour clock rollback.
-   Test `now == acceptance_deadline`, irreversible closure after restart and retirement of spend records, and the operator-run procedure that invalidates restored credentials.
+3. **Durable one-use state** prevents invitation and token reuse under concurrency and after restart. Tests cover commit failure, exclusive store ownership, crash recovery, and same-hour clock rollback.
+   They also cover `now == acceptance_deadline`, irreversible closure after restart and retirement of spend records, and the operator-run procedure that invalidates restored credentials.
    These tests establish local acceptance policy, not a token expiration field.
-4. **Public-key verification** requires an Origin with no path to a private key, environment fallback, or mounted signing secret. Every issuance and token-check route must enforce the applicable admission or redemption rule.
+4. **Public-key verification** requires an Origin with no path to a private key, environment fallback, or mounted signing secret. Every issuance and token-check route enforces the applicable admission or redemption rule.
    Tests cover offline staged-key activation with the Origin first, agreement between the roles on key status, refused operations, collisions in truncated key IDs, and retirement of superseded keys.
    Live Origin changes repeat the offline refusal table without changing the store or schedule. The follower refuses malformed directories and keys with too little notice, and installs announced keys over loopback and HTTPS.
    The rotation drill checks Issuer retirement at `S`, Origin refusal at `S+419` and success at `S+420`, rejection of retired tokens and IDs, and a second full rotation.
-5. **Release materials and checks** must describe and exercise only the Privacy Pass flow. Verify the packages, CLI, CI, deployment files, and public documentation before tagging any release. Do not deploy intermediate commits.
 
-Independent security review of the selected RSA backend and protocol integration, including timing and fault defenses, is the sole release blocker. Passing the end-to-end checks does not establish production readiness.
+The [security policy](https://github.com/flammafex/freebird/blob/main/SECURITY.md) lists the release gates and their evidence, records the Git-pinned fork and stable RSA backend, and states the limits of the tests. Independent security review is the only open gate. Passing these tests does not establish production readiness.
 
 Freebird implements token type `0x0002` and, as an experimental option, type `0xDA7A` (below). It excludes type `0x0001` by design: those tokens are privately verifiable, so an Origin would need the Issuer's private key, which breaks the rule that Origins hold only public keys and rules out Origins on other hosts.
 The contract also excludes tokens that name no Origin or several Origins, a token check that does not spend the token, and HSM guarantees.

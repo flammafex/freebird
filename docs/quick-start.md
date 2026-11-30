@@ -344,4 +344,5 @@ servers are stopped.
 Use the opt-in HTTPS mode with a pinned CA to test the
 [local TLS proxy](deployment.md). The
 [protocol contract](protocol/contract.md) specifies the binary
-formats, admission policy, challenge windows, and release requirements.
+formats, admission policy, challenge windows, and the rules that the tests
+check.
