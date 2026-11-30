@@ -18,7 +18,7 @@ from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
 ROOT = Path(__file__).resolve().parents[1]
-HOLD = "Privacy Pass release blocked: key rotation and independent RSA review incomplete"
+HOLD = "Privacy Pass release blocked: independent security review incomplete"
 
 
 def tracked_files() -> list[str]:
@@ -123,7 +123,7 @@ jobs:
   release-blocked:
     runs-on: ubuntu-latest
     steps:
-      - name: Fail closed pending independent review and rotation
+      - name: Fail closed pending independent security review
         run: |
           echo '""" + HOLD + """' >&2
           exit 1
