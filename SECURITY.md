@@ -154,10 +154,10 @@ Optional [admission for application servers](docs/app-admission.md) lets a serve
 The Issuer stores only the SHA-256 hash of the secret and commits quota use before provisioning. The application can identify which user received each code, but blinding keeps the code unlinkable to the redeemed token.
 Recovery revokes every application key. Application admission is not a release gate.
 
-## An nginx-set scope binds tokens to one resource
+## A scope set on loopback binds tokens to one resource
 
 The Origin combines the optional `Freebird-Scope` header and the hour in the HMAC that derives the redemption context under a separate domain label.
-The Origin rejects a token for a different scope. This binding relies on the Origin listening only on loopback and on nginx setting the header rather than forwarding a client-supplied value.
+The Origin rejects a token for a different scope. This binding relies on the Origin listening only on loopback, and on nginx, or an application on the same host that calls the Origin itself, setting the header rather than forwarding a client-supplied value.
 The [integration guide](docs/integration.md) specifies the nginx configuration.
 
 ## Recorded evidence supports the met gates

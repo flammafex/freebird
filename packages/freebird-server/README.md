@@ -2,8 +2,10 @@
 
 This experimental Node.js ESM package runs on your application server. It
 requests Freebird admission codes for users that your application approves,
-verifies the Issuer's published key history and tokens offline, and handles
-the server side of the experimental reverse flow and anonymous credits. It
+asks a co-located Origin to check and spend tokens that arrive in your own
+messages, verifies the Issuer's published key history and tokens offline, and
+handles the server side of the experimental reverse flow and anonymous
+credits. It
 has no dependencies and requires **Node.js 20 or later**. Use it from a Git
 checkout because it is **private and unpublished**.
 
@@ -92,6 +94,60 @@ separate [browser client](../freebird-client/README.md) uses
 `@cloudflare/privacypass-ts@0.9.0` as a peer. The client uses only the RSA path,
 but the advisory for its transitive `sjcl` dependency remains unresolved:
 [GHSA-2w8x-224x-785m](https://github.com/advisories/GHSA-2w8x-224x-785m).
+
+## Check and spend tokens that arrive in application messages
+
+Use these two functions when a token reaches your application outside an
+nginx-protected route, for example in a WebSocket message, a peer-to-peer
+message, or a command-line tool, or when you must validate a request before
+its token is spent. The application must run on the same host as the Origin.
+The [integration guide](../../docs/integration.md#check-tokens-in-application-code-when-nginx-cannot)
+explains the pattern and its trust requirements.
+
+```js
+import { fetchChallenge, redeemToken } from './packages/freebird-server/src/index.mjs';
+
+const origin = 'http://127.0.0.1:8082';
+const challenge = await fetchChallenge({ origin, scope: 'ballot:42' });
+// Send `challenge` to the client. It returns authorizationHeader(token) in its message.
+const accepted = await redeemToken({ origin, authorization, scope: 'ballot:42' });
+```
+
+`fetchChallenge({ origin, scope?, fetch?, timeout? })` asks the Origin's
+`GET /private-token/protected` route for a challenge and resolves to the
+`WWW-Authenticate` value, which the client passes to `obtainToken`. With
+`scope`, it sends `Freebird-Scope`, and the challenge is for that scope.
+
+`redeemToken({ origin, authorization, scope?, fetch?, timeout? })` sends the
+client's `PrivateToken token="…"` value, with `extensions="…"` for a scoped
+token, to the same route:
+
+- It resolves to **`true`** only when the Origin verified and spent the token.
+- It resolves to **`false`** when the Origin refused the token: invalid,
+  already spent, expired, or for another scope.
+- It **throws** a `FreebirdError` with stage `redemption` for everything
+  else: 400 for a malformed or repeated scope, 429 when the Origin is busy,
+  503 when its store is unavailable, any other status, a network failure, or
+  a timeout. `status` and `retryAfter` are set when available. Never treat
+  an error as acceptance.
+
+Both functions validate their input before any request and throw `TypeError`
+for invalid input:
+
+- Set **`origin`** to the Origin's loopback listener: `http://` with a numeric
+  `127.x.y.z` or `[::1]` host, an optional port, and no path, query, or
+  credentials.
+- Set **`scope`**, when you use one, to 1–128 visible ASCII characters. Derive
+  it from your own server state, never from client input, because the Origin
+  trusts the header from loopback.
+- Pass **`authorization`** exactly as the client sent it. It must start with
+  `PrivateToken`, contain no control characters, and be at most 8,192
+  characters long.
+
+`fetchChallenge` throws a `FreebirdError` with stage `challenge` on any
+response other than a 401 with a `PrivateToken` challenge. Neither function
+retries. Set `timeout` in whole milliseconds; the default is 10 seconds.
+Errors never contain the token, the `Authorization` value, or the scope.
 
 ## Verify published key history and tokens offline
 

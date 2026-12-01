@@ -148,11 +148,15 @@ def main():
             code42, code43 = admission("ballot:42"), admission("ballot:43")
             admission("has space", 400)
             print("public metadata admission: passed", flush=True)
+
+            def write_code(path, code):
+                fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                with os.fdopen(fd, "w") as stream:
+                    stream.write(code + "\n")
+
             phase = "interop"
             code_file = tmp / "code"
-            fd = os.open(code_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-            with os.fdopen(fd, "w") as stream:
-                stream.write(code42 + "\n")
+            write_code(code_file, code42)
             output_dir = tmp / "interop"
             output_dir.mkdir(mode=0o700)
             output = run(["node", root / "interop/ts/issue.mjs",
@@ -163,13 +167,23 @@ def main():
                     b"public metadata: redemption 200; replay 401\n", "interop status mismatch")
             print("public metadata interop: passed", flush=True)
 
+            phase = "app redemption"
+            scoped_code, unscoped_code = tmp / "app-scoped-code", tmp / "app-unscoped-code"
+            scope = "ballot:44"
+            write_code(scoped_code, admission(scope))
+            invitation = run([binary, "provision-live", issuer])
+            require(re.fullmatch(rb"[A-Za-z0-9_-]{43}\n", invitation) is not None,
+                    "invalid invitation output")
+            secrets.append(invitation[:-1])
+            write_code(unscoped_code, invitation[:-1].decode())
+            output = run(["node", root / "interop/ts/app-redeem.mjs",
+                          f"http://127.0.0.1:{issuer_port}", f"http://127.0.0.1:{origin_port}",
+                          scoped_code, scope, unscoped_code])
+            require(output == b"app redemption: scoped wrong-scope false; redeemed true; replay false\n"
+                    b"app redemption: unscoped redeemed true; replay false\n", "app redemption status mismatch")
+            print("app redemption: passed", flush=True)
+
             phase = "go interop"
-
-            def write_code(path, code):
-                fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-                with os.fdopen(fd, "w") as stream:
-                    stream.write(code + "\n")
-
             go_code = tmp / "go-code"
             write_code(go_code, admission("ballot:42"))
             output = run(["go", "run", ".", "metadata", f"http://127.0.0.1:{issuer_port}",

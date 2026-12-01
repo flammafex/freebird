@@ -168,6 +168,66 @@ puzzle stays off unless `pow = true`, so the page can use app-admission codes
 alone. Allow `connect-src` to the Issuer in the page's Content Security
 Policy. The [browser demo](demo.md) uses the same package.
 
+## Check tokens in application code when nginx cannot.
+
+Some tokens never pass through an nginx-protected route: a vote cast from a
+command-line tool, a token inside a WebSocket or peer-to-peer message, or a
+request that the application must validate before the token is spent. An
+application on the same host as the Origin can ask the Origin directly with
+two helpers from the server package:
+
+```js
+import { fetchChallenge, redeemToken }
+  from '../path/to/freebird/packages/freebird-server/src/index.mjs';
+
+const ORIGIN = 'http://127.0.0.1:8082';   // The Origin's loopback listener.
+
+// 1. Give the client a challenge for the resource.
+const challenge = await fetchChallenge({ origin: ORIGIN, scope: 'ballot:42' });
+
+// 2. The client obtains a token for that challenge and sends
+//    authorizationHeader(token) back in its own message.
+
+// 3. Validate the rest of the message first, then spend the token.
+if (!(await redeemToken({ origin: ORIGIN, authorization, scope: 'ballot:42' }))) {
+  // Refuse the message: the token is invalid, already spent, or for another scope.
+}
+```
+
+On the client, pass the challenge to `obtainToken(challenge, { issuer,
+admission })` from the browser package, and send the value of
+`authorizationHeader(token)` with the message. The browser package's test
+suite runs in Node.js, so a command-line tool can use the same functions.
+
+Treat the results strictly:
+
+- **`true`** means that the Origin verified the token and recorded it as
+  spent.
+- **`false`** means that the Origin refused it. The client needs a new token.
+- **An error** means anything else: a busy Origin (429), an unavailable
+  store (503), a malformed scope (400), a network failure, or a timeout.
+  Never count an error as acceptance. `redeemToken` does not retry. As with
+  nginx, a lost response can spend the token.
+
+The helpers connect only to numeric loopback addresses, because the Origin
+listens only on loopback. An application on another host runs its own
+Origin that [follows the Issuer](deployment.md#run-an-origin-for-a-remote-issuer).
+
+The application now chooses the scope instead of nginx, and the Origin trusts
+the `Freebird-Scope` header because it arrives over loopback. Derive the
+scope from server state, such as the ballot that the message is for, and
+never copy client-supplied text into it. Allow only valid identifiers,
+because on routes without fetch-ahead tokens each distinct scope creates
+challenge records for the hour. Keep the Origin's port closed to the network,
+and use a single-tenant host, as the
+[deployment guide](deployment.md) requires.
+
+This pattern has two advantages over nginx. The application can reject a
+malformed or late request before the token is spent, and it keeps the token,
+which it can publish and others can
+[verify offline](#verify-old-tokens-offline-from-the-published-key-history).
+For ordinary HTTP routes, nginx remains the simpler choice.
+
 ## Obtain several tokens for one admission code.
 
 When the Issuer sets `batch_size` above 1, `obtainTokens` in the browser

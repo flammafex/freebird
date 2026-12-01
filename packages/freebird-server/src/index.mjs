@@ -15,7 +15,7 @@ export class FreebirdError extends Error {
    *
    * @param {string} message Supply fixed text that contains no sensitive data.
    * @param {{
-   *   stage?: 'admission' | 'reverse' | 'credit',
+   *   stage?: 'admission' | 'reverse' | 'credit' | 'challenge' | 'redemption',
    *   status?: number,
    *   retryAfter?: number,
    *   reason?: 'network' | 'timeout' | 'protocol' | 'http',
@@ -30,6 +30,106 @@ export class FreebirdError extends Error {
     this.retryAfter = retryAfter;
     this.reason = reason;
   }
+}
+
+/**
+ * Get the Origin's `WWW-Authenticate` value without presenting a token.
+ *
+ * @param {{
+ *   origin: string,
+ *   scope?: string,
+ *   fetch?: typeof fetch,
+ *   timeout?: number,
+ * }} options
+ *   Set `origin` to a numeric loopback HTTP origin. The timeout is in milliseconds.
+ * @returns {Promise<string>}
+ */
+export async function fetchChallenge(options = {}) {
+  const response = await requestProtected('challenge', options);
+  const { status } = response;
+  const challenge = status === 401 ? response.headers.get('www-authenticate') : undefined;
+  if (typeof challenge !== 'string' || !/^PrivateToken /i.test(challenge) || /[\r\n]/.test(challenge)) {
+    throw new FreebirdError('Invalid challenge response.', { stage: 'challenge', status, reason: 'protocol' });
+  }
+  return challenge;
+}
+
+/**
+ * Ask the loopback Origin to verify and spend a token. A thrown error is not acceptance
+ * and may mean the result is unknown. The request is never retried.
+ *
+ * @param {{
+ *   origin: string,
+ *   authorization: string,
+ *   scope?: string,
+ *   fetch?: typeof fetch,
+ *   timeout?: number,
+ * }} options
+ *   Supply the client's complete `PrivateToken` Authorization value and the scope, if any.
+ *   Set `origin` to a numeric loopback HTTP origin. The timeout is in milliseconds.
+ * @returns {Promise<boolean>} `true` if the token was spent; `false` if the Origin refused it.
+ */
+export async function redeemToken(options = {}) {
+  const response = await requestProtected('redemption', options);
+  return response.status === 200;
+}
+
+function loopbackOrigin(value) {
+  // Check the spelling before URL normalization can turn unusual IPv4 forms or paths
+  // into an otherwise acceptable loopback URL.
+  if (typeof value === 'string'
+      && /^http:\/\/(?:127(?:\.(?:0|[1-9]\d{0,2})){3}|\[::1\])(?::[0-9]+)?\/?$/i.test(value)) {
+    try {
+      return new URL(value).origin;
+    } catch {
+      // Invalid octet or port; do not expose the URL parser's error details.
+    }
+  }
+  throw new TypeError('The Origin must be a numeric loopback HTTP origin.');
+}
+
+async function requestProtected(stage, {
+  origin, scope, authorization, fetch: fetchImpl = globalThis.fetch, timeout = TIMEOUT_MS,
+}) {
+  const url = new URL('/private-token/protected', loopbackOrigin(origin));
+  if (scope !== undefined && (typeof scope !== 'string' || !/^[\x21-\x7e]{1,128}$/.test(scope))) {
+    throw new TypeError('The scope must be 1–128 visible ASCII bytes.');
+  }
+  if (stage === 'redemption' && (typeof authorization !== 'string' || authorization.length > 8192
+      || !/^PrivateToken\s+/i.test(authorization) || /[^\x20-\x7e]/.test(authorization))) {
+    throw new TypeError('authorization must be the client\'s PrivateToken Authorization value.');
+  }
+  if (typeof fetchImpl !== 'function') throw new TypeError('fetch must be a function.');
+  // Node timers cannot represent delays above the signed 32-bit limit.
+  if (!Number.isInteger(timeout) || timeout < 1 || timeout > 2_147_483_647) {
+    throw new TypeError('timeout must be a positive supported number of whole milliseconds.');
+  }
+  const signal = AbortSignal.timeout(timeout);
+
+  let response;
+  try {
+    response = await fetchImpl(url, {
+      method: 'GET',
+      headers: { Accept: '*/*',
+        ...(scope === undefined ? {} : { 'Freebird-Scope': scope }),
+        ...(stage === 'redemption' ? { Authorization: authorization } : {}) },
+      redirect: 'error',
+      signal,
+    });
+  } catch (error) {
+    // Keep only the failure category so that sensitive request details stay out of the error.
+    const reason = signal.aborted || error?.name === 'TimeoutError' ? 'timeout' : 'network';
+    throw new FreebirdError(`The ${stage} request failed (${reason}).`, { stage, reason });
+  }
+
+  await discard(response);
+  const { status } = response;
+  if (status === 200 || status === 401) return response;
+  const retryAfter = status === 429 || status === 503
+    ? parseRetryAfter(response.headers.get('retry-after')) : undefined;
+  throw new FreebirdError(`The ${stage} request was refused.`, {
+    stage, status, retryAfter, reason: 'http',
+  });
 }
 
 /**

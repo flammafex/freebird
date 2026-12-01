@@ -133,6 +133,8 @@ Freebird stores no user accounts and receives no end-user identities. Any knowle
 
 - **Offline and live commands**: Most maintenance commands open a state directory directly and require its server to be stopped. Commands ending in `-live`, such as `provision-live` and `rotate-live`, make the same changes through the running Issuer's **control socket**. That socket is a Unix socket in the Issuer's state directory, and only the Issuer's service user can connect to it.
 
+- **Checking tokens from application code**: Normally nginx asks the Origin to check a token before a request reaches your application. An application on the same host can also ask the Origin itself, with `redeemToken` from the server package. This suits tokens that arrive outside an nginx-protected route, such as in a command-line tool or a WebSocket message. See [integration](integration.md#check-tokens-in-application-code-when-nginx-cannot).
+
 - **Lifetime lock**: An exclusive lock that a server holds on its state directory while it runs. An offline command fails with `already owned` if the server is still running.
 
 - **High-water mark**: The latest time that a role has recorded. If the system clock falls behind it, the role refuses to serve until the clock catches up. A clock change therefore cannot reopen a challenge that has closed.

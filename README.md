@@ -45,7 +45,7 @@ Browser                    nginx + Origin                  Issuer
    |<-- 200 from your app --------|                           |
 ```
 
-Your application never handles cryptography. nginx forwards a request to it only after the Origin has accepted the token. [Concepts and vocabulary](docs/concepts.md) explains each step and defines the terms that the other guides use.
+Your application never handles cryptography. nginx forwards a request to it only after the Origin has accepted the token. When a token arrives outside an HTTP route, such as in a WebSocket message or a command-line tool, your application can ask the Origin to check it instead. [Concepts and vocabulary](docs/concepts.md) explains each step and defines the terms that the other guides use.
 
 ### What the cryptography does not hide
 
