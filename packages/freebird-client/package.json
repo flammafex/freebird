@@ -8,7 +8,8 @@
   "sideEffects": false,
   "main": "./src/index.mjs",
   "exports": {
-    ".": "./src/index.mjs"
+    ".": "./src/index.mjs",
+    "./node": "./src/node-store.mjs"
   },
   "files": [
     "src",

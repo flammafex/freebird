@@ -7,7 +7,7 @@ import {
   checkChallenge, checkDirectory, parsePrivateTokenChallenge,
 } from '../../../packages/freebird-client/src/protocol.mjs';
 import {
-  accessMessage, batchSizeFromMeta, issuerBaseURL, statusMessage, TokenStore,
+  accessMessage, batchSizeFromMeta, issuerBaseURL, statusMessage,
 } from '../src/helpers.mjs';
 
 const key = 'AAECAw==';
@@ -173,22 +173,6 @@ test('batch meta: 1 to 64 are accepted; a missing or malformed value means batch
   assert.equal(batchSizeFromMeta('1'), 1);
   assert.equal(batchSizeFromMeta('4'), 4);
   assert.equal(batchSizeFromMeta('64'), 64);
-});
-
-test('token store: takes tokens in order, once, and never shares the caller array', () => {
-  const store = new TokenStore();
-  assert.equal(store.size, 0);
-  assert.equal(store.take(), undefined);
-  const batch = ['a', 'b', 'c'];
-  store.add(batch);
-  batch.push('mutated');
-  assert.equal(store.size, 3);
-  assert.deepEqual([store.take(), store.take(), store.take()], ['a', 'b', 'c']);
-  assert.equal(store.take(), undefined);
-  store.add(['d', 'e']);
-  store.clear();
-  assert.equal(store.size, 0);
-  assert.equal(store.take(), undefined);
 });
 
 test('access status: unchanged with batching off, and counts the stored tokens with it on', () => {

@@ -35,9 +35,9 @@ const blind = peer.available ? await blindKeys() : undefined;
 
 // A mock Issuer directory and issuance endpoint plus a protected route that verifies each token once
 // and, if `refund` allows, signs the client's reverse request.
-function world({ refund = () => true, reverseHeader } = {}) {
-  const challenge = blind.origin.createTokenChallenge('issuer.example', new Uint8Array(32));
-  const challengeHeader = `PrivateToken challenge="${b64url(challenge.serialize())}", token-key="${b64url(blind.spki)}"`;
+function world({ refund = () => true, reverseHeader, context = 0 } = {}) {
+  const challenge = new pp.TokenChallenge(2, 'issuer.example', new Uint8Array(32).fill(context), ['origin.example']);
+  const challengeHeader = `PrivateToken challenge="${b64url(challenge.serialize())}", token-key="${b64url(blind.spki)}", max-age=300`;
   const log = { reverse: [], spent: new Set() };
   const fetch = async (input, init = {}) => {
     const url = new URL(input);
@@ -116,6 +116,38 @@ test('one redemption can return several tokens in a generic batch', { skip }, as
   }
 });
 
+test('store-backed reverse returns only the count, keeps its bound challenge and preserves the deadline', { skip }, async () => {
+  const w = world();
+  const store = new freebird.MemoryTokenStore();
+  const options = { issuer: ISSUER, fetch: w.fetch, store };
+  const receipt = Math.floor(Date.now() / 1000) - 100;
+  const original = await freebird.obtainToken(w.challengeHeader, { ...options, admission: code() });
+  await assert.rejects(freebird.fetchWithReverse(PROTECTED, {
+    ...options, token: original, challenge: w.challengeHeader,
+  }), { stage: 'challenge' });
+  const first = await freebird.fetchWithReverse(PROTECTED, {
+    ...options, token: original, challenge: w.challengeHeader, challengeReceivedAt: receipt,
+  });
+  assert.deepEqual(Object.keys(first).sort(), ['response', 'stored']);
+  assert.equal(first.stored, 1);
+  const match = { issuer: ISSUER, origin: new URL(PROTECTED).origin, scope: undefined };
+  assert.deepEqual(await store.list(), [{ ...match, kind: 'refund', notAfter: receipt + 270 }]);
+  const taken = await store.take({ ...match, kinds: ['refund'] });
+  assert.equal(taken.challenge, w.challengeHeader);
+  const newerChallenge = world({ context: 1 });
+  assert.notEqual(newerChallenge.challengeHeader, taken.challenge);
+  await assert.rejects(freebird.fetchWithReverse(PROTECTED, {
+    ...options, token: taken, challenge: newerChallenge.challengeHeader,
+  }), { stage: 'challenge', message: 'The token is bound to another challenge.' });
+  const again = await freebird.fetchWithReverse(PROTECTED, { ...options, token: taken });
+  assert.equal(again.stored, 1);
+  assert.equal((await store.list())[0].notAfter, taken.notAfter);
+
+  const response = await freebird.fetchWithToken(PROTECTED, { ...options, fetch: newerChallenge.fetch });
+  assert.equal(response.status, 200); // Do not require the current challenge bytes to match.
+  assert.equal(await store.count(), 0);
+});
+
 test('no reverse header means no tokens, and a malformed one is an error', { skip }, async () => {
   const declined = world({ refund: () => false });
   const { response, tokens } = await freebird.fetchWithReverse(PROTECTED, {
@@ -123,6 +155,11 @@ test('no reverse header means no tokens, and a malformed one is an error', { ski
   });
   assert.equal(response.status, 200);
   assert.deepEqual(tokens, []);
+  const stored = await freebird.fetchWithReverse(PROTECTED, {
+    issuer: ISSUER, admission: code(), fetch: declined.fetch, store: new freebird.MemoryTokenStore(),
+  });
+  assert.deepEqual(Object.keys(stored).sort(), ['response', 'stored']);
+  assert.equal(stored.stored, 0);
   for (const reverseHeader of ['"not base64!"', `"${b64url(new Uint8Array(10))}"`]) {
     const bad = world({ reverseHeader });
     await assert.rejects(freebird.fetchWithReverse(PROTECTED, {
@@ -190,6 +227,17 @@ test('a scoped token is exchanged for one token with identical extensions', { sk
   const origin = new pp.publicVerif.OriginWithMetadata(mode, pp.Extensions.deserialize(Uint8Array.from(extensions)),
     ['origin.example']);
   assert.ok(await origin.verify(token, publicKey));
+  const store = new freebird.MemoryTokenStore();
+  const expires = (Math.floor(Date.now() / 3_600_000) + 2) * 3600;
+  const stored = await freebird.fetchWithReverse(PROTECTED, { ...options, expires, store });
+  assert.equal(stored.stored, 1);
+  const match = { issuer: ISSUER, origin: new URL(PROTECTED).origin, scope: 'ballot:42' };
+  assert.deepEqual(await store.list(), [{ ...match, kind: 'refund', notAfter: expires }]);
+  const expiring = await store.take({ ...match, kinds: ['refund'] });
+  assert.equal(expiring.challenge, challengeHeader);
+  const renewed = await freebird.fetchWithReverse(PROTECTED, { ...options, token: expiring, store });
+  assert.equal(renewed.stored, 1);
+  assert.equal((await store.list())[0].notAfter, expires);
   await assert.rejects(freebird.fetchWithReverse(PROTECTED, { ...options, admission: code(), reverse: { count: 2 } }),
     error => error.stage === 'reverse');
 });

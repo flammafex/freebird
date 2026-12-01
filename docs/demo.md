@@ -92,7 +92,7 @@ or browser storage and sends no requests to third parties.
 
 ### One puzzle can buy several tokens.
 
-With `batch_size` above 1, `render-nginx` tells the page how many tokens one admission buys. The page then turns each solved puzzle into that many tokens, keeps the unused ones in memory only, and redeems the next one on each click. It asks for a new puzzle when they run out. A page reload discards the unused tokens.
+With `batch_size` above 1, `render-nginx` tells the page how many tokens one admission buys. The page then turns each solved puzzle into that many tokens, keeps the unused ones in the browser package's `MemoryTokenStore`, in memory only, and redeems the next one on each click. It asks for a new puzzle when they run out. A page reload discards the unused tokens.
 
 ### A puzzle can be bound to a scope.
 

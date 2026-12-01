@@ -4,12 +4,13 @@ import { FreebirdError, protocolError } from './errors.mjs';
 import { decodePaddedBase64url, encodePaddedBase64url, equalBytes } from './encoding.mjs';
 import { publicVerif, TokenChallenge, Extensions } from './privacypass.mjs';
 import {
-  authorizationHeader, checkChallenge, isAdmissionCode,
+  authorizationExtensions, authorizationHeader, checkChallenge, isAdmissionCode,
   parsePrivateTokenChallenge, scopeFromExtensions, expirationExtensions, validateExpiry,
 } from './protocol.mjs';
 import { configure, discard, readBytes, refusal, send } from './transport.mjs';
 import { loadDirectory, protectedURL, requestInit } from './request.mjs';
 import { encodeBatchRequests, parseBatchResponse } from './batch.mjs';
+import { refundMatches, tokenKeyId } from './token-store.mjs';
 
 const TOKEN_REQUEST_LENGTH = 259;
 const TOKEN_RESPONSE_LENGTH = 256;
@@ -25,18 +26,21 @@ export { authorizationHeader };
  *
  * Rejecting an unverified challenge prevents the client from solving a proof or spending a code for it.
  * Pass `admission` as a code or as a function that returns a code, or pass `standing` as a standing
- * token instead; exactly one of them is required. The function is called at most once.
+ * token instead; exactly one of them is required if no token is taken from `store`.
+ * The function is called at most once.
  * Type 2 returns padded base64url; metadata returns { token, extensions } in that encoding.
  */
 export async function obtainToken(challengeHeader, options = {}) {
-  return (await obtain(challengeHeader, options, false))[0];
+  return (await obtain(challengeHeader, options, { lookup: true }))[0];
 }
 
 export async function obtainTokens(challengeHeader, options = {}) {
   if (!Number.isInteger(options.count) || options.count < 2 || options.count > 64) {
     throw new TypeError('count must be an integer from 2 to 64.');
   }
-  return obtain(challengeHeader, options, true);
+  return obtain(challengeHeader, options, {
+    batch: true, save: true, receivedAt: options.challengeReceivedAt ?? Date.now() / 1000,
+  });
 }
 
 // Exactly one way to spend: an admission code (a string, or a function that returns one), or a
@@ -71,22 +75,41 @@ function standingAuthorization(standing) {
   return authorizationHeader(standing);
 }
 
-async function obtain(challengeHeader, options, batch) {
+async function obtain(challengeHeader, options, { batch, lookup, save, target, receivedAt } = {}) {
   const config = configure(options);
-  const spend = spendMethod(options);
+  const store = options.store;
+  let spend = store === undefined || !lookup ? spendMethod(options) : undefined;
   const { admission } = options;
-  const { bytes, spki, extensions: suggested } = parsePrivateTokenChallenge(challengeHeader);
+  const { bytes, spki, extensions: suggested, maxAge } = parsePrivateTokenChallenge(challengeHeader);
   let extensions = suggested;
   const challenge = parseChallenge(bytes);
   if (batch && extensions) {
     throw protocolError('issuance', 'Batching metadata tokens is not supported.');
   }
-  if (spend.standing !== undefined && extensions) {
-    throw protocolError('issuance', 'A standing token buys only type-2 tokens.');
-  }
   if (options.expires !== undefined) {
     validateExpiry(options.expires);
     if (!extensions) throw protocolError('admission', 'Expiry requires a scoped metadata token.');
+  }
+  let match;
+  if (store !== undefined && (lookup || save)) {
+    match = storeMatch(config, challenge, suggested, target);
+    if (lookup && match !== null) {
+      for (;;) {
+        const entry = await store.take(match);
+        if (entry === null) break;
+        if (entry.kind === 'refund' && !refundMatches(entry.challenge, match)) continue;
+        notify(config, 'challenged');
+        return [presentable(entry)];
+      }
+    }
+    if (save && match === null) {
+      throw protocolError('challenge', 'Token storage requires a named Origin.');
+    }
+    if (save && batch) hourlyDeadline(maxAge, receivedAt);
+  }
+  spend ??= spendMethod(options);
+  if (spend.standing !== undefined && extensions) {
+    throw protocolError('issuance', 'A standing token buys only type-2 tokens.');
   }
 
   const directory = await loadDirectory(config);
@@ -108,6 +131,7 @@ async function obtain(challengeHeader, options, batch) {
       if (!extensions) throw protocolError('admission', 'Expiry requires a scoped metadata token.');
       extensions = expirationExtensions(extensions, expires);
     }
+    if (store !== undefined && save && expires === undefined) hourlyDeadline(maxAge, receivedAt);
     if (!isAdmissionCode(code)) throw protocolError('admission', 'The admission code is malformed.');
     notify(config, 'admitted');
   }
@@ -148,8 +172,14 @@ async function obtain(challengeHeader, options, batch) {
   }
   const responses = batch ? parseBatchResponse(responseBytes, clients.length) : [responseBytes];
   const tokens = await finalizeTokens('issuance', clients, responses, extensions, expires);
+  let result = tokens;
+  if (store !== undefined && save) {
+    const summary = await saveTokens(store, tokens, match, suggested ? 'scoped' : 'ordinary',
+      expires ?? hourlyDeadline(maxAge, receivedAt));
+    result = batch ? tokens.length : [summary];
+  }
   notify(config, 'issued');
-  return tokens;
+  return result;
 }
 
 function makeClients(extensions, count) {
@@ -198,7 +228,7 @@ export async function fetchWithToken(url, options = {}) {
     const challenge = first.headers.get('WWW-Authenticate');
     await discard(first);
 
-    token = await obtainToken(challenge, options);
+    [token] = await obtain(challenge, options, { lookup: true, target });
   }
   const headers = new Headers(init.headers);
   headers.set('Authorization', authorizationHeader(token));
@@ -215,7 +245,7 @@ export async function fetchWithToken(url, options = {}) {
 /**
  * Like `fetchWithToken`, but also asks the application for new tokens in the same exchange
  * (draft-meunier-privacypass-reverse-flow-07 over the `PrivacyPass-Reverse` header, -http-00).
- * Resolves to `{ response, tokens }`. `tokens` is empty when the application gives nothing back.
+ * Resolves to `{ response, tokens }`, or `{ response, stored }` with a store (a count, not credentials).
  *
  * Options add `reverse: { count }`: 1 to 64 new type-2 tokens, or exactly 1 for a scoped token,
  * which keeps the redeemed token's scope and expiry. A stored `token` also needs the
@@ -245,16 +275,22 @@ export async function fetchWithReverse(url, options = {}) {
   }
   let token = options.token;
   let challengeHeader = options.challenge;
+  const store = options.store;
+  let receivedAt = options.challengeReceivedAt;
+  if (store !== undefined && challengeHeader === undefined) challengeHeader = token?.challenge;
   if (token !== undefined && typeof challengeHeader !== 'string') {
     throw new TypeError('A stored token needs the challenge header it was obtained for.');
   }
   if (token === undefined) {
     const first = await send('access', target, init, config);
-    if (first.status !== 401) return { response: first, tokens: [] };
+    if (first.status !== 401) {
+      return store === undefined ? { response: first, tokens: [] } : { response: first, stored: 0 };
+    }
+    receivedAt = Date.now() / 1000;
     challengeHeader = first.headers.get('WWW-Authenticate');
     await discard(first);
   }
-  const { bytes, spki } = parsePrivateTokenChallenge(challengeHeader);
+  const { bytes, spki, extensions: suggested, maxAge } = parsePrivateTokenChallenge(challengeHeader);
   const challenge = parseChallenge(bytes);
   // Check the exchange before spending an admission code on a token that cannot use it.
   if (challenge.tokenType === 55930 && count !== 1) {
@@ -263,10 +299,39 @@ export async function fetchWithReverse(url, options = {}) {
   // A standing challenge is checked before any admission code is spent, like the Origin's.
   const standingExchange = standing === undefined ? undefined
     : await fetchStandingChallenge(config, standing, await loadDirectory(config));
-  token ??= await obtainToken(challengeHeader, options);
-  const extensions = typeof token === 'object' ? decodePaddedBase64url(token.extensions) : undefined;
+  let match;
+  let refundDeadline;
+  const supplied = token !== undefined;
+  if (store !== undefined && standing === undefined) {
+    match = storeMatch(config, challenge, suggested, target);
+    if (match === null || !refundMatches(challengeHeader, match)) {
+      throw protocolError('challenge', 'A stored refund requires a challenge naming the Origin.');
+    }
+    // A supplied hourly token is already bound to an earlier challenge. Do not restart its clock.
+    if (supplied) {
+      const expiry = token?.extensions === undefined ? undefined
+        : authorizationExtensions(decodePaddedBase64url(token.extensions)).expires;
+      refundDeadline = expiry ?? token?.notAfter;
+      if (refundDeadline !== undefined && (!Number.isSafeInteger(refundDeadline) || refundDeadline < 0)) {
+        throw protocolError('challenge', 'The stored token deadline is invalid.');
+      }
+    }
+    if (refundDeadline === undefined && (supplied || challenge.tokenType === 2)) {
+      refundDeadline = hourlyDeadline(maxAge, receivedAt);
+    }
+  }
+  if (token === undefined) [token] = await obtain(challengeHeader, options);
+  const extensions = typeof token === 'object' && (store === undefined || token.extensions !== undefined)
+    ? decodePaddedBase64url(token.extensions) : undefined;
   if ((challenge.tokenType === 55930) !== Boolean(extensions)) {
     throw protocolError('reverse', 'The token does not match the challenge type.');
+  }
+  if (store !== undefined && standing === undefined && supplied) {
+    const serialized = decodePaddedBase64url(typeof token === 'string' ? token : token.token);
+    const digest = new Uint8Array(await globalThis.crypto.subtle.digest('SHA-256', bytes));
+    if (!equalBytes(digest, serialized.subarray(34, 66))) {
+      throw protocolError('challenge', 'The token is bound to another challenge.');
+    }
   }
   checkChallenge(challenge, spki, await loadDirectory(config));
   // The reverse request is the standing request for the standing challenge, or else a refund for
@@ -288,11 +353,13 @@ export async function fetchWithReverse(url, options = {}) {
     });
   }
   const header = response.headers.get('PrivacyPass-Reverse');
-  if (header === null) return { response, tokens: [] };
-  const match = /^"?([A-Za-z0-9_-]+={0,2})"?$/.exec(header.trim());
+  if (header === null) {
+    return store === undefined ? { response, tokens: [] } : { response, stored: 0 };
+  }
+  const encoded = /^"?([A-Za-z0-9_-]+={0,2})"?$/.exec(header.trim());
   let responseBytes;
   try {
-    responseBytes = decodePaddedBase64url(match[1]);
+    responseBytes = decodePaddedBase64url(encoded?.[1]);
   } catch {
     throw protocolError('reverse', 'Malformed PrivacyPass-Reverse response.');
   }
@@ -301,11 +368,22 @@ export async function fetchWithReverse(url, options = {}) {
   }
   const responses = exchange.count > 1 ? parseBatchResponse(responseBytes, exchange.count) : [responseBytes];
   // A standing token has no expiry of its own, so it never inherits the redeemed token's.
-  const expires = standing === undefined && typeof token === 'object' ? token.expires : undefined;
-  return {
-    response,
-    tokens: await finalizeTokens('reverse', clients, responses, exchange.extensions, expires),
-  };
+  let expires;
+  if (standing === undefined && typeof token === 'object') {
+    expires = store === undefined ? token.expires : extensions && authorizationExtensions(extensions).expires;
+  }
+  const tokens = await finalizeTokens('reverse', clients, responses, exchange.extensions, expires);
+  if (store !== undefined) {
+    if (tokens.length > 0 && standing === undefined) {
+      await saveTokens(store, tokens, match, 'refund',
+        expires ?? refundDeadline ?? hourlyDeadline(maxAge, receivedAt), challengeHeader);
+    } else if (tokens.length > 0) {
+      await saveTokens(store, tokens,
+        { issuer: config.origin, origin: config.origin, scope: `standing:${standing}` }, 'standing', null);
+    }
+    return { response, stored: tokens.length };
+  }
+  return { response, tokens };
 }
 
 // The standing challenge for `app`: a scoped 0xDA7A challenge with a `standing:<app>` scope and
@@ -332,8 +410,9 @@ async function fetchStandingChallenge(config, app, directory) {
 export async function fetchToken(url, options = {}) {
   const config = configure(options);
   if (options.expires !== undefined) validateExpiry(options.expires);
-  const response = await send('access', protectedURL(url, config.allowInsecureLoopback),
-    { method: 'GET' }, config);
+  const target = protectedURL(url, config.allowInsecureLoopback);
+  const response = await send('access', target, { method: 'GET' }, config);
+  const receivedAt = Date.now() / 1000;
   const header = response.headers.get('WWW-Authenticate');
   const status = response.status;
   await discard(response);
@@ -341,7 +420,69 @@ export async function fetchToken(url, options = {}) {
   if (!parsePrivateTokenChallenge(header).extensions) {
     throw protocolError('challenge', 'Fetch-ahead requires a scoped metadata token.');
   }
-  return obtainToken(header, options);
+  return (await obtain(header, options, { save: true, target, receivedAt }))[0];
+}
+
+function storeMatch(config, challenge, extensions, target) {
+  const issuer = new URL(config.origin);
+  if (challenge.issuerName !== issuer.host) {
+    throw protocolError('challenge', 'The challenge names a different Issuer.');
+  }
+  const hosts = challenge.originInfo;
+  if (!hosts?.length) return null;
+  if (target && !hosts.includes(target.host)) {
+    throw protocolError('challenge', 'The challenge names another Origin.');
+  }
+  if (!target) {
+    if (hosts.length !== 1) return null;
+    // The wire challenge names a host, not a scheme. Prefer HTTPS except for a loopback
+    // Issuer serving a loopback Origin over explicitly enabled plain HTTP.
+    const scheme = issuer.protocol === 'http:' && /^127\.0\.0\.1(?::\d+)?$/.test(hosts[0])
+      ? 'http:' : 'https:';
+    try {
+      target = protectedURL(`${scheme}//${hosts[0]}`, config.allowInsecureLoopback);
+    } catch {
+      throw protocolError('challenge', 'The challenge names an invalid Origin.');
+    }
+    if (target.host !== hosts[0]) throw protocolError('challenge', 'The challenge names an invalid Origin.');
+  }
+  return {
+    issuer: issuer.origin,
+    origin: target.origin,
+    scope: extensions === undefined ? undefined : scopeFromExtensions(extensions),
+    kinds: [extensions ? 'scoped' : 'ordinary', 'refund'],
+  };
+}
+
+function hourlyDeadline(maxAge, receivedAt) {
+  const deadline = Math.floor(receivedAt) + maxAge - 30;
+  if (!Number.isFinite(receivedAt) || receivedAt < 0 || receivedAt > Date.now() / 1000
+      || !Number.isSafeInteger(maxAge)
+      || !Number.isSafeInteger(deadline) || deadline < 0) {
+    throw protocolError('challenge', 'Token storage requires a valid max-age and challenge receipt time.');
+  }
+  return deadline;
+}
+
+function presentable({ token, extensions }) {
+  if (extensions === undefined) return token;
+  const { expires } = authorizationExtensions(decodePaddedBase64url(extensions));
+  return { token, extensions, ...(expires === undefined ? {} : { expires }) };
+}
+
+async function saveTokens(store, tokens, { issuer, origin, scope }, kind, notAfter, challenge) {
+  const summary = { kind, issuer, origin, scope, notAfter };
+  for (const value of tokens) {
+    const token = typeof value === 'string' ? value : value.token;
+    const extensions = typeof value === 'string' ? undefined : value.extensions;
+    await store.put({
+      ...summary, token,
+      ...(extensions === undefined ? {} : { extensions }),
+      ...(challenge === undefined ? {} : { challenge }),
+      ...(kind === 'standing' ? { keyId: tokenKeyId(token) } : {}),
+    });
+  }
+  return summary;
 }
 
 function notify(config, stage) {
@@ -377,4 +518,3 @@ async function tokenRequestBytes(client, challenge, spki, extensionLength = 0) {
   if (body.length !== TOKEN_REQUEST_LENGTH + extensionLength) throw protocolError('issuance', 'Invalid token request length.');
   return body;
 }
-

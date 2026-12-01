@@ -168,6 +168,39 @@ async function main(debuggingPort, origin, issuer, batchArg = '1') {
       && document.querySelector('#start-button')?.disabled === false`, 'page ready', 15_000);
     check(await evaluate('isSecureContext && Boolean(crypto.subtle)'), 'not a secure context');
     if (batch === 1) {
+      check(await evaluate(`(async () => {
+        const { IndexedDBTokenStore, saveWallet, loadWallet, CreditWallet } =
+          await import('/assets/token-store-test.js');
+        const name = 'freebird-store-e2e';
+        const a = new IndexedDBTokenStore({ name });
+        const b = new IndexedDBTokenStore({ name });
+        const match = { issuer: ${JSON.stringify(issuer)}, origin: location.origin, kinds: ['ordinary'] };
+        const entry = (nonce, notAfter) => {
+          const bytes = new Uint8Array(354);
+          bytes[1] = 2;
+          bytes[2] = nonce;
+          const token = btoa(String.fromCharCode(...bytes)).replaceAll('+', '-').replaceAll('/', '_');
+          return { kind: 'ordinary', issuer: match.issuer, origin: match.origin, token, notAfter };
+        };
+        const now = Math.floor(Date.now() / 1000);
+        const live = entry(1, now + 600);
+        await a.put(live);
+        await b.put(entry(2, now - 1));
+        await saveWallet(a, new CreditWallet());
+        const summaries = await b.list();
+        const wallet = await loadWallet(b);
+        const count = await b.count(match);
+        const both = await Promise.all([a.take(match), b.take(match)]);
+        const remaining = await a.list(); // The expired entry was discarded during take.
+        await b.clear();
+        return summaries.length === 2
+          && summaries.every(summary => Object.keys(summary).sort().join() === 'issuer,kind,notAfter,origin,scope')
+          && wallet instanceof CreditWallet && count === 1
+          && both.filter(value => value?.token === live.token).length === 1
+          && both.filter(value => value === null).length === 1
+          && remaining.length === 0 && await loadWallet(a) === null;
+      })()`), 'IndexedDB token store checks failed');
+      console.log('browser IndexedDB store: passed');
       await evaluate("document.querySelector('#start-button').click()");
       await waitFor(`document.querySelector('#flow-status')?.textContent === 'Access granted (200).'
         && document.querySelector('#step-access')?.dataset.state === 'complete'

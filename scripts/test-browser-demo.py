@@ -68,7 +68,7 @@ def main():
                 "browser CSP/security violations observed", "unexpected browser resource errors",
                 "TLS document not observed", "strict document CSP missing",
                 "document security headers missing", "request outside Issuer/Origin boundary observed",
-                "redemption/replay statuses differ",
+                "redemption/replay statuses differ", "IndexedDB token store checks failed",
                 "batch issuance count differs", "batch empty-store label differs",
                 "batch new-puzzle count differs", "invalid batch size",
                 "browser/driver operation failed (diagnostics suppressed)",
@@ -137,6 +137,12 @@ def main():
                         "demo batch meta template changed")
                 demo = tmp / "demo"
                 shutil.copytree(web / "dist", demo)
+                if batch_size == 1:
+                    # Serve a test-only same-origin bundle; the production demo uses only memory.
+                    run([web / "node_modules/.bin/esbuild", "test/token-store-browser.mjs",
+                         "--bundle", "--platform=browser", "--format=esm",
+                         f"--outfile={demo / 'assets/token-store-test.js'}"],
+                        "IndexedDB test bundle", cwd=web)
                 config = (root / "deploy/nginx/freebird.conf").read_text()
 
                 def replace(old, new, count):
@@ -266,6 +272,7 @@ def main():
                     allowed = {
                         b"browser demo access: 200", b"browser demo replay: 401",
                         b"browser demo console/CSP: passed", b"browser demo network boundary: passed",
+                        b"browser IndexedDB store: passed",
                     }
                 else:
                     allowed = {

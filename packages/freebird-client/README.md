@@ -107,7 +107,7 @@ one core.
 
 Check the exported `FreebirdError` for `stage` and `reason`, and for `status`
 when available. The `stage` can be `directory`, `challenge`, `admission`,
-`issuance`, or `access`. The `reason` can be `http`, `protocol`, `network`,
+`issuance`, `access`, or `storage`. The `reason` can be `http`, `protocol`, `network`,
 `timeout`, or `aborted`. HTTP status codes distinguish the following cases.
 
 | Status | Meaning |
@@ -131,9 +131,11 @@ trusted origins.
   [server package](../freebird-server/README.md). Give the browser only an
   admission code. One code authorizes one issuance, and each token can be
   redeemed once. If issuance fails, do not assume that the code is still usable.
-- Keep **keys, admission codes, and tokens** out of logs. Keep admission codes
-  and tokens out of URLs, analytics, and browser storage. Use secure, configured
-  Issuer and protected origins. Do not derive them from untrusted input.
+- Keep **keys, admission codes, and tokens** out of logs, URLs, and analytics.
+  Keep tokens in memory unless a user needs them across sessions, and then keep
+  them only in a [token store](#keep-tokens-for-later-in-a-token-store). Use
+  secure, configured Issuer and protected origins. Do not derive them from
+  untrusted input.
 - Set **`browser_origin`** in the Issuer's config file to the page's origin.
   The Issuer then allows the `Content-Type` and `Freebird-Admission` request
   headers from that origin only. This does not turn on the proof-of-work
@@ -144,6 +146,92 @@ The pinned peer's transitive `sjcl` dependency is affected by
 [GHSA-2w8x-224x-785m](https://github.com/advisories/GHSA-2w8x-224x-785m), which
 concerns elliptic-curve point validation. The client uses only the peer's
 public-verification RSA path, but the dependency finding remains unresolved.
+
+## Keep tokens for later in a token store
+
+Some tokens are obtained now and spent later: fetch-ahead scoped tokens,
+standing tokens, refunded tokens, and the rest of a batch. A token store holds
+them between the two steps, so that no app has to write its own storage. The
+package provides three stores with the same interface:
+
+| Store | Where | Keeps tokens |
+| --- | --- | --- |
+| `MemoryTokenStore()` | Browsers and Node.js | Until the page or process ends. Use it unless a user needs tokens across sessions. |
+| `IndexedDBTokenStore({ name })` | Browsers | Across sessions, in the page origin's IndexedDB database `name`. |
+| `FileTokenStore({ path })` from `freebird-client/node` | Node.js | Across runs, in one file. |
+
+```js
+import { IndexedDBTokenStore, fetchToken, fetchWithToken } from './packages/freebird-client/src/index.mjs';
+
+const store = new IndexedDBTokenStore({ name: 'freebird-tokens' });
+const options = { issuer: 'https://issuer.example', admission: code, store };
+// Now: obtain a fetch-ahead token. With `store`, only a summary comes back.
+await fetchToken('https://app.example/ballot/?ballot=42', options);
+// Later, perhaps in another session: the stored token is taken and presented.
+const response = await fetchWithToken('https://app.example/ballot/?ballot=42', {
+  ...options, init: { method: 'POST', body: vote },
+});
+```
+
+Every store has these asynchronous methods:
+
+- **`put(entry)`** checks and stores one entry.
+- **`take({ issuer, origin, scope, kinds })`** removes and returns the matching
+  entry that expires first, or `null`. It removes the entry *before* you
+  present the token, because a presented token may be spent even if the
+  response is lost. Without `scope`, only unscoped entries match. Expired
+  entries that it finds are discarded.
+- **`list()`** and **`count(match?)`** report kinds, Issuers, Origins, scopes,
+  and validity, never token values. **`prune()`** removes expired entries, and
+  **`clear()`** removes everything.
+
+Each entry records its kind (`ordinary`, `scoped`, `standing`, or `refund`),
+its Issuer and Origin, its scope, and an absolute `notAfter` time:
+
+- An **ordinary** token is valid until its challenge's deadline, computed from
+  the challenge's `max-age` when it was received, minus 30 seconds.
+- A **fetch-ahead** scoped token is valid until its expiry.
+- A **refund** keeps the deadline of the token that it replaced, and its entry
+  keeps the challenge that it was bound to. When you present a token outside
+  the store with `fetchWithReverse`, pass `challengeReceivedAt` (Unix seconds)
+  so that a refund cannot outlive the original challenge.
+- A **standing** token has no expiry. It is stored with the Issuer as its
+  Origin, because it is spent at the Issuer, under the scope
+  `standing:<app-name>`. When it is taken, the store checks the Issuer's key
+  history and discards the token if the Issuer no longer accepts its key. If
+  the history cannot be fetched, the store returns the token and lets the
+  Issuer decide. Pass `fetch`, `timeout`, or `allowInsecureLoopback` to the
+  store's constructor to control that request.
+
+The token functions accept the store as the `store` option. Without it, they
+behave exactly as before:
+
+- **`fetchWithToken`** and **`obtainToken`** take a matching entry before they
+  ask for an admission code. If the Origin refuses a stored token,
+  `fetchWithToken` throws its usual `access` error and does not spend an
+  admission code in the same call.
+- **`fetchToken`**, **`obtainTokens`**, and **`fetchWithReverse`** put their
+  tokens into the store. The store then owns them, so these calls return no
+  token values: `fetchToken` returns the entry's summary, `obtainTokens` the
+  number of tokens stored, and `fetchWithReverse` `{ response, stored }`.
+
+`saveWallet(store, wallet)` and `loadWallet(store)` keep one `CreditWallet` in
+the same store. `loadWallet` returns `null` when none is saved.
+
+`FileTokenStore` keeps a versioned file with mode `0600` in a directory with
+mode `0700`. It creates the directory if needed and refuses an existing one
+with other permissions. It replaces the file atomically
+and uses a lock file so that two processes never take the same token, and it
+recovers a lock left by a process that has exited. A corrupt file or an
+unknown version is an error, never silently replaced. In browsers, one
+IndexedDB transaction per `take` keeps two tabs from taking the same token.
+Store failures throw a `FreebirdError` with stage `storage`.
+
+Stored tokens are bearer secrets, and the stores do not encrypt them. Any
+script that runs on your page can read the page's IndexedDB, and a stored
+scope such as `ballot:42` can reveal what a user takes part in. Use a strict
+Content Security Policy, keep nothing that identifies the user next to the
+tokens, and do not sync a store across devices.
 
 ## Scoped tokens with public metadata (experimental)
 
@@ -181,12 +269,14 @@ acceptance window. Callback-provided expiry is validated after the callback.
 
 `fetchToken(url, { issuer, admission, expires?, …options })` GETs a scoped
 route for its challenge and returns `{ token, extensions, expires? }`
-without redeeming it. Store that result securely. Later, either use
-`authorizationHeader(result)` or
+without redeeming it. Later, either use `authorizationHeader(result)` or
 `fetchWithToken(url, { issuer, token: result, …options })`. Providing `token`
-presents it directly, without obtaining a new admission or token.
-The stored object can be serialized and restored, but the token itself is
-still **single-use**, not reusable across successful redemptions.
+presents it directly, without obtaining a new admission or token. The result
+can be serialized and restored, but the token itself is still **single-use**,
+not reusable across successful redemptions. To keep it across sessions, pass a
+[token store](#keep-tokens-for-later-in-a-token-store) as `store` instead;
+`fetchToken` then returns only a summary, and `fetchWithToken` with the same
+`store` takes and presents the token later.
 
 ## Obtain several tokens with one admission (experimental)
 
@@ -202,6 +292,10 @@ const tokens = await obtainTokens(challengeHeader, {
 });
 // Present each token at most once, using authorizationHeader(tokens[i]).
 ```
+
+With a [token store](#keep-tokens-for-later-in-a-token-store) as `store`,
+`obtainTokens` puts every token into the store and resolves to the number
+stored, and `fetchWithToken` with the same store spends them one by one.
 
 This experimental API implements draft-ietf-privacypass-batched-tokens-10
 Section 7 QUIC-varint framing, with independent type-2 blinding states.
@@ -235,6 +329,8 @@ const { response, tokens } = await fetchWithReverse('https://app.example/api', {
   ordinary token is therefore usable only while that challenge is accepted, about an hour.
   A fetch-ahead scoped token's refund lasts until it expires.
 - To present a stored token, pass `token` and the `challenge` header it was obtained for.
+- With a [token store](#keep-tokens-for-later-in-a-token-store) as `store`, returned refund and
+  standing tokens go into the store, and the call resolves to `{ response, stored }`.
 - A malformed reply throws a `FreebirdError` with stage `reverse`. The request is not retried.
 
 ### Standing tokens: vouch for a client once, and spend it later (experimental)
@@ -265,6 +361,11 @@ const { tokens: [standing] } = await fetchWithReverse(url, {
 const token = await obtainToken(challengeHeader, { issuer: 'https://issuer.example', standing });
 ```
 
+With a [token store](#keep-tokens-for-later-in-a-token-store), `fetchWithReverse` stores the
+standing token under the Issuer's origin. Take it with
+`store.take({ issuer, origin: issuer, scope: 'standing:<app-name>', kinds: ['standing'] })` and pass
+the entry as `standing`.
+
 Keep standing tokens as private as admission codes: a holder can buy tokens once for each one.
 
 ## Anonymous credits: spend credits from a wallet (experimental, unaudited)
@@ -278,16 +379,19 @@ first, as its README describes, then load it with the bundler's WebAssembly supp
 
 ```js
 import * as wasm from './freebird-credit-wasm/pkg/freebird_credit_wasm.js';
-import { CreditWallet, fetchWithCredits, collectRefunds } from './packages/freebird-client/src/index.mjs';
+import {
+  CreditWallet, fetchWithCredits, collectRefunds, IndexedDBTokenStore, loadWallet, saveWallet,
+} from './packages/freebird-client/src/index.mjs';
 
-// The wallet is the app's to store. It holds secrets, so protect it like a session.
-const wallet = CreditWallet.fromJSON(localStorage.getItem('credits') ?? '{}');
+// The wallet holds secrets, so protect it like a session. A token store can keep it.
+const store = new IndexedDBTokenStore({ name: 'freebird-tokens' });
+const wallet = (await loadWallet(store)) ?? new CreditWallet();
 try {
   const { response, refund } = await fetchWithCredits('https://origin.example/ballot', {
     issuer: 'https://issuer.example', wallet, wasm, admission: () => admissionCodeFor(user),
   });
 } finally {
-  localStorage.setItem('credits', JSON.stringify(wallet));
+  await saveWallet(store, wallet);
 }
 ```
 

@@ -80,11 +80,13 @@ export function parsePrivateTokenChallenge(header) {
   }
   // `cost` is the credits that an anonymous-credit challenge asks for (type 0xE5AD).
   const cost = parameters.has('cost') ? Number(parameters.get('cost')) : undefined;
+  const maxAge = parameters.has('max-age') ? Number(parameters.get('max-age')) : undefined;
   return {
     bytes,
     spki: decodeOr('challenge', parameters.get('token-key'), 'Malformed PrivateToken token key.'),
     ...(extensions ? { extensions } : {}),
     ...(cost === undefined ? {} : { cost }),
+    ...(maxAge === undefined ? {} : { maxAge }),
   };
 }
 
@@ -120,7 +122,7 @@ export function expirationExtensions(scope, expires, now = Date.now() / 1000) {
   return bytes;
 }
 
-function checkAuthorizationExtensions(bytes) {
+export function authorizationExtensions(bytes) {
   if (bytes.length >= 27 && bytes[2] === 0 && bytes[3] === 1) {
     const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
     const expires = view.getBigUint64(14);
@@ -132,8 +134,9 @@ function checkAuthorizationExtensions(bytes) {
     const scope = new Uint8Array(bytes.length - 20);
     new DataView(scope.buffer).setUint16(0, scope.length - 2);
     scope.set(bytes.subarray(22), 2);
-    scopeFromExtensions(scope);
-  } else scopeFromExtensions(bytes);
+    return { scope: scopeFromExtensions(scope), expires: Number(expires) };
+  }
+  return { scope: scopeFromExtensions(bytes) };
 }
 
 // `tokenKeys` and `metadataKeys` list their own series' usable keys at `now` (Unix seconds).
@@ -217,7 +220,7 @@ export function authorizationHeader(token) {
   }
   if (bytes.length !== 354) throw new TypeError('The token must be a 354-byte type-2 token.');
   if (bytes[0] === 0xda && bytes[1] === 0x7a) {
-    checkAuthorizationExtensions(decodePaddedBase64url(extensions));
+    authorizationExtensions(decodePaddedBase64url(extensions));
     return `PrivateToken token="${token}", extensions="${extensions}"`;
   }
   return `PrivateToken token="${token}"`;

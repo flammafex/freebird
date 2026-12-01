@@ -106,8 +106,9 @@ after becoming eligible. This also separates the time a user obtains a
 token from the time they use it, which makes the two harder to
 correlate. The application sets the expiry when it requests the code, as
 described in [app admission](app-admission.md#set-when-a-scoped-token-expires).
-The browser package's fetch-ahead helper obtains a token that the page
-stores and presents later.
+The browser package's fetch-ahead helper obtains the token, and one of its
+[token stores](https://github.com/flammafex/freebird/blob/main/packages/freebird-client/README.md#keep-tokens-for-later-in-a-token-store)
+keeps it until the page presents it, in memory or across sessions.
 
 ## The application server requests an admission code for one user.
 

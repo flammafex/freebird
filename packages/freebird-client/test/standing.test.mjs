@@ -163,6 +163,22 @@ test('standing challenge is checked, then a standing request is the reverse requ
     Uint8Array.from(token)), meta.publicKey));
 });
 
+test('store-backed standing exchange returns only the count and stores the token key ID', { skip }, async () => {
+  const w = world();
+  const store = new freebird.MemoryTokenStore({ fetch: async () => new Response(null, { status: 503 }) });
+  const result = await freebird.fetchWithReverse(PROTECTED, {
+    issuer: ISSUER, admission: code(), fetch: w.fetch, reverse: { standing: 'pool' }, store,
+  });
+  assert.deepEqual(Object.keys(result).sort(), ['response', 'stored']);
+  assert.equal(result.stored, 1);
+  const match = { issuer: ISSUER, origin: ISSUER, scope: 'standing:pool' };
+  assert.deepEqual(await store.list(), [{ ...match, kind: 'standing', notAfter: null }]);
+  const standing = await store.take({ ...match, kinds: ['standing'] });
+  assert.equal(standing.keyId, createHash('sha256').update(metaSpki).digest('hex'));
+  assert.equal(await store.count(), 0);
+  assert.equal(typeof await freebird.obtainToken(w.originHeader, { issuer: ISSUER, standing, fetch: w.fetch }), 'string');
+});
+
 test('a standing challenge naming another issuer, an unknown key, or another scope stops before redemption', { skip }, async () => {
   for (const options of [
     { challengeIssuer: 'other.example' },

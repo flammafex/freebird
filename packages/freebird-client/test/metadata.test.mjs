@@ -89,10 +89,22 @@ test('scoped obtainToken and fetchWithToken use metadata blinding and authorizat
   assert.equal(explicit.expires, expires);
   assert.equal(explicit.extensions, padded(expirationExtensions(extensions, expires)));
   let admissions = 0;
+  const store = new client.MemoryTokenStore();
+  const summary = await client.fetchToken('https://origin.example/scoped', {
+    ...options, store, admission: async () => { admissions++; return { admission: 'A'.repeat(43), expires }; },
+  });
+  assert.deepEqual(summary, {
+    kind: 'scoped', issuer: options.issuer, origin: 'https://origin.example', scope: 'ballot:42', notAfter: expires,
+  });
+  assert.deepEqual(await store.list(), [summary]);
+  assert.equal((await client.fetchWithToken('https://origin.example/scoped', { issuer: options.issuer, fetch, store })).status, 200);
+  assert.equal(await store.count(), 0);
+  assert.equal(admissions, 1);
+  spent = false;
   const stored = await client.fetchToken('https://origin.example/scoped', {
     ...options, admission: async () => { admissions++; return { admission: 'A'.repeat(43), expires }; },
   });
-  assert.equal(admissions, 1);
+  assert.equal(admissions, 2);
   assert.equal(stored.expires, expires);
   assert.equal(spent, false);
   assert.equal(client.authorizationHeader(stored), client.authorizationHeader(JSON.parse(JSON.stringify(stored))));

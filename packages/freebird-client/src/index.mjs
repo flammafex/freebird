@@ -7,3 +7,4 @@ export {
 export { admissionFromPow, admissionFromPuzzle } from './admission.mjs';
 export { CreditWallet, obtainCredential, fetchWithCredits, collectRefunds } from './credit.mjs';
 export { FreebirdError } from './errors.mjs';
+export { MemoryTokenStore, IndexedDBTokenStore, saveWallet, loadWallet } from './token-store.mjs';

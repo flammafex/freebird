@@ -18,6 +18,7 @@ const { FreebirdError } = freebird ?? {};
 const ISSUER_ORIGIN = 'https://issuer.example:8443';
 const ISSUER_NAME = 'issuer.example:8443';
 const ORIGIN_URL = 'https://origin.example/private-token/protected';
+const STORE_MATCH = { issuer: ISSUER_ORIGIN, origin: new URL(ORIGIN_URL).origin };
 const DIRECTORY_URL = `${ISSUER_ORIGIN}/.well-known/private-token-issuer-directory`;
 const ISSUE_URL = `${ISSUER_ORIGIN}/private-token/issue`;
 const PSS = pp?.publicVerif.BlindRSAMode.PSS;
@@ -57,10 +58,10 @@ function world(options = {}) {
   const valid = new Set(options.admissions ?? []);
   const challengeBytes = (options.tokenType === 1
     ? new pp.TokenChallenge(1, options.challengeIssuer ?? ISSUER_NAME, new Uint8Array(32))
-    : origin.createTokenChallenge(options.challengeIssuer ?? ISSUER_NAME, new Uint8Array(32)))
+    : new pp.TokenChallenge(2, options.challengeIssuer ?? ISSUER_NAME, new Uint8Array(32), ['origin.example']))
     .serialize();
   const challengeHeader = `PrivateToken challenge="${b64url(challengeBytes)}", `
-    + `token-key="${b64url(options.tokenKey ?? spki)}"`;
+    + `token-key="${b64url(options.tokenKey ?? spki)}", max-age=300`;
   const directory = {
     'issuer-request-uri': options.requestUri ?? ISSUE_URL,
     'token-keys': [{ 'token-type': 2, 'token-key': b64url(spki) }],
@@ -183,6 +184,50 @@ test('fetchWithToken: a 401 after the token is a typed access error, with exactl
   assert.equal(w.log.issuances, 1);
   assert.equal(w.log.redemptions, 1);
   assert.equal(w.log.requests.filter(r => r.url === ORIGIN_URL).length, 2);
+});
+
+test('store-backed batch returns only the count; obtainToken takes one and fetchWithToken takes another', { skip }, async () => {
+  const w = world();
+  const store = new freebird.MemoryTokenStore();
+  const challengeReceivedAt = Math.floor(Date.now() / 1000) - 20;
+  const options = { issuer: ISSUER_ORIGIN, fetch: w.fetch, store };
+  assert.equal(await freebird.obtainTokens(w.challengeHeader, {
+    ...options, admission: newCode(), count: 2, challengeReceivedAt,
+  }), 2);
+  assert.deepEqual(await store.list(), Array.from({ length: 2 }, () => ({
+    ...STORE_MATCH, kind: 'ordinary', scope: undefined, notAfter: challengeReceivedAt + 270,
+  })));
+
+  const taken = await freebird.obtainToken(w.challengeHeader, options);
+  assert.equal(typeof taken, 'string');
+  assert.equal(await store.count(), 1);
+  const response = await freebird.fetchWithToken(ORIGIN_URL, options);
+  assert.equal(response.status, 200);
+  assert.equal(w.log.verified, 1);
+  assert.equal(await store.count(), 0);
+  assert.equal(w.log.requests.filter(r => r.url === ISSUE_URL).length, 1);
+});
+
+test('refused stored token produces an access error without requesting admission; a miss still issues', { skip }, async () => {
+  const code = newCode();
+  const refusals = world({ admissions: [code], alwaysRefuse: true });
+  const store = new freebird.MemoryTokenStore();
+  const options = { issuer: ISSUER_ORIGIN, fetch: refusals.fetch, store };
+  await freebird.obtainTokens(refusals.challengeHeader, { ...options, admission: code, count: 2 });
+  let admissions = 0;
+  const admission = () => { admissions++; return code; };
+  await assert.rejects(freebird.fetchWithToken(ORIGIN_URL, { ...options, admission }), {
+    name: 'FreebirdError', stage: 'access', status: 401,
+  });
+  assert.equal(admissions, 0);
+  assert.equal(await store.count(), 1);
+  assert.equal(refusals.log.requests.filter(r => r.url === ISSUE_URL).length, 1);
+
+  await store.clear();
+  const working = world({ admissions: [code] });
+  assert.equal((await freebird.fetchWithToken(ORIGIN_URL, { ...options, fetch: working.fetch, admission })).status, 200);
+  assert.equal(admissions, 1);
+  assert.equal(await store.count(), 0);
 });
 
 test('fetchWithToken: a reused admission is refused by the Issuer (403) and never retried', { skip }, async () => {

@@ -1,9 +1,9 @@
 import 'altcha/external';
 import {
-  admissionFromPow, authorizationHeader, FreebirdError, obtainToken, obtainTokens,
+  admissionFromPow, authorizationHeader, FreebirdError, MemoryTokenStore, obtainToken, obtainTokens,
 } from '../../../packages/freebird-client/src/index.mjs';
 import {
-  accessMessage, batchSizeFromMeta, issuerBaseURL, statusMessage, TokenStore,
+  accessMessage, batchSizeFromMeta, issuerBaseURL, statusMessage,
 } from './helpers.mjs';
 
 const networkError = 'Network request failed or timed out. Check HTTPS, Issuer CORS and CSP, then start again.';
@@ -21,7 +21,7 @@ let replayToken; // Keep the spent token in memory for the optional replay.
 let busy = false;
 // Tokens from one puzzle beyond the first, kept in memory only. The Issuer sets the batch size.
 const batchSize = batchSizeFromMeta(document.querySelector('meta[name="freebird-batch"]')?.content);
-const store = new TokenStore();
+let store = new MemoryTokenStore();
 
 class DemoError extends Error {}
 
@@ -174,12 +174,13 @@ async function redeem(token) {
   replayToken = token;
 }
 
-function finishAccess() {
-  progress('access', accessMessage(batchSize, store.size));
+async function finishAccess(tokens, match) {
+  const left = await tokens.count(match);
+  progress('access', accessMessage(batchSize, left));
   busy = false;
   replayButton.disabled = false;
   startButton.disabled = false;
-  startButton.textContent = store.size > 0 ? 'Use next token' : 'Start again';
+  startButton.textContent = left > 0 ? 'Use next token' : 'Start again';
 }
 
 async function start() {
@@ -190,12 +191,15 @@ async function start() {
   replayButton.disabled = true;
   errorBox.hidden = true;
   removeWidget();
-  if (store.size > 0) {
+  const tokens = store;
+  const match = { issuer: issuer.origin, origin: protectedURL.origin, kinds: ['ordinary'] };
+  const stored = await tokens.take(match);
+  if (stored !== null) {
     // A token from the puzzle already solved: no proof, admission, or challenge is needed.
     setStep('access', 'active');
     status.textContent = 'Requesting the protected page with a stored token…';
-    await redeem(store.take());
-    finishAccess();
+    await redeem(stored.token);
+    await finishAccess(tokens, match);
     return;
   }
   for (const step of document.querySelectorAll('#flow-steps li')) step.dataset.state = 'waiting';
@@ -204,20 +208,26 @@ async function start() {
 
   const originResponse = await request(protectedURL);
   expectStatus(originResponse, 401, 'Origin challenge');
+  const challengeReceivedAt = Date.now() / 1000;
   const challengeHeader = originResponse.headers.get('WWW-Authenticate');
   await originResponse.body?.cancel();
   // Pass `solveForAdmission` as a callback so that the browser solves a proof only after
   // the challenge and directory are validated. One solved proof buys `batchSize` tokens.
   const options = { issuer: issuer.origin, admission: solveForAdmission };
-  const tokens = batchSize > 1
-    ? await obtainTokens(challengeHeader, { ...options, count: batchSize })
-    : [await obtainToken(challengeHeader, options)];
-  if (tokens.length === 0) throw new DemoError('No token was issued. Start again.');
-  const [first, ...rest] = tokens;
-  store.add(rest);
+  let first;
+  if (batchSize > 1) {
+    const count = await obtainTokens(challengeHeader, {
+      ...options, count: batchSize, store: tokens, challengeReceivedAt,
+    });
+    if (count === 0) throw new DemoError('No token was issued. Start again.');
+    first = (await tokens.take(match))?.token;
+    if (first === undefined) throw new DemoError(statusMessage('Access', 401));
+  } else {
+    first = await obtainToken(challengeHeader, options);
+  }
   progress('token', 'Token obtained. Requesting the protected page…', 'access');
   await redeem(first);
-  finishAccess();
+  await finishAccess(tokens, match);
 }
 
 async function tryReplay() {
@@ -251,7 +261,9 @@ replayButton.addEventListener('click', () => tryReplay().catch(fail));
 // Clear the token on `pagehide` so that it is not retained if the page enters the back-forward cache.
 window.addEventListener('pagehide', () => {
   replayToken = undefined;
-  store.clear();
+  const oldStore = store;
+  store = new MemoryTokenStore();
+  void oldStore.clear();
   startButton.textContent = 'Start again';
   replayButton.disabled = true;
 });
