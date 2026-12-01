@@ -24,16 +24,18 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
+    fmt,
     fs::{self, File, OpenOptions},
     io::{Read, Write},
     os::unix::fs::{OpenOptionsExt, PermissionsExt},
     path::Path,
     sync::{Arc, Mutex},
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tokio::sync::Semaphore;
 
 const EXPIRY_SECONDS: i64 = 300;
+const HOUR_SECONDS: i64 = 3600;
 // This cost targets one to five seconds in a laptop browser at an average of 256 trials.
 // Each trial runs 20,000 iterations of PBKDF2 with SHA-256. Solve time depends on device
 // speed, worker count, and how many trials it takes to find a match.
@@ -48,6 +50,73 @@ fn now() -> Result<i64> {
         .duration_since(UNIX_EPOCH)?
         .as_secs()
         .try_into()?)
+}
+
+enum ProofOutcome {
+    Accepted { expires_at: i64 },
+    Refused,
+}
+
+#[derive(Default)]
+struct HourStats {
+    start: i64,
+    buckets: [u64; 5],
+    refused: u64,
+}
+
+fn solve_bucket(at: i64, expires_at: i64) -> usize {
+    let issued_at = expires_at.saturating_sub(EXPIRY_SECONDS);
+    match at.saturating_sub(issued_at).clamp(0, EXPIRY_SECONDS) {
+        0 => 0,
+        1 => 1,
+        2..=5 => 2,
+        6..=30 => 3,
+        31..=EXPIRY_SECONDS => 4,
+        _ => unreachable!("solve time is clamped to the challenge lifetime"),
+    }
+}
+
+impl HourStats {
+    fn update(&mut self, at: i64, outcome: Option<ProofOutcome>) -> Option<Self> {
+        let start = at.div_euclid(HOUR_SECONDS) * HOUR_SECONDS;
+        // If the wall clock moves backwards, don't reopen a completed hour.
+        if start < self.start {
+            return None;
+        }
+        let mut completed = None;
+        if start > self.start {
+            let previous = std::mem::replace(
+                self,
+                Self {
+                    start,
+                    ..Self::default()
+                },
+            );
+            if previous.refused != 0 || previous.buckets != [0; 5] {
+                completed = Some(previous);
+            }
+        }
+        match outcome {
+            Some(ProofOutcome::Accepted { expires_at }) => {
+                self.buckets[solve_bucket(at, expires_at)] += 1
+            }
+            Some(ProofOutcome::Refused) => self.refused += 1,
+            None => {}
+        }
+        completed
+    }
+}
+
+impl fmt::Display for HourStats {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let [a, b, c, d, e] = self.buckets;
+        let accepted = a + b + c + d + e;
+        write!(
+            out,
+            "pow stats: hour {} accepted {accepted} (0s {a}, 1s {b}, 2-5s {c}, 6-30s {d}, 31-300s {e}) refused {}",
+            self.start, self.refused
+        )
+    }
 }
 
 fn random_key() -> Result<[u8; 32]> {
@@ -222,6 +291,7 @@ pub struct Pow {
     admission: Arc<AdmissionStore>,
     workers: Arc<Semaphore>,
     scoped: ScopedPolicy,
+    stats: Mutex<HourStats>,
     _lock: File,
 }
 
@@ -231,6 +301,7 @@ pub(crate) struct Redeemed {
     code: String,
     scope: Option<Vec<u8>>,
     expires: Option<u64>,
+    challenge_expires_at: i64,
 }
 
 impl Redeemed {
@@ -283,6 +354,7 @@ impl Pow {
             admission,
             workers: Arc::new(Semaphore::new(VERIFY_CAPACITY)),
             scoped: ScopedPolicy::default(),
+            stats: Mutex::default(),
             _lock: lock,
         })
     }
@@ -291,6 +363,28 @@ impl Pow {
     pub fn with_scoped_policy(mut self, policy: ScopedPolicy) -> Self {
         self.scoped = policy;
         self
+    }
+
+    fn update_stats(&self, outcome: Option<ProofOutcome>) {
+        let completed = {
+            let Ok(mut stats) = self.stats.lock() else {
+                return;
+            };
+            // Sample the clock under the lock so concurrent responses and flushes use the same order.
+            now().ok().and_then(|at| stats.update(at, outcome))
+        };
+        if let Some(hour) = completed {
+            eprintln!("{hour}");
+        }
+    }
+
+    pub async fn flush_stats(&self) {
+        let mut interval = tokio::time::interval(Duration::from_secs(60));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            interval.tick().await;
+            self.update_stats(None);
+        }
     }
 
     /// A scoped challenge binds its scope into the signed parameters under `data`. The client
@@ -396,6 +490,7 @@ impl Pow {
                     code,
                     scope: None,
                     expires: None,
+                    challenge_expires_at: expires_at,
                 })
             }
             Some(scope) => {
@@ -411,6 +506,7 @@ impl Pow {
                     code,
                     scope: Some(scope),
                     expires,
+                    challenge_expires_at: expires_at,
                 })
             }
         }
@@ -472,13 +568,23 @@ async fn admission(State(pow): State<Arc<Pow>>, request: Request) -> Response {
         Err(_) => return no_store(StatusCode::TOO_MANY_REQUESTS),
     };
     // Move the permit into the blocking job so that cancelling the request cannot free it before the job ends.
+    let worker = pow.clone();
     match tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        pow.redeem(&submission.payload)
+        worker.redeem(&submission.payload)
     })
     .await
     {
-        Ok(Ok(redeemed)) => no_store(Json(redeemed.reply())),
+        Ok(Ok(redeemed)) => {
+            pow.update_stats(Some(ProofOutcome::Accepted {
+                expires_at: redeemed.challenge_expires_at,
+            }));
+            no_store(Json(redeemed.reply()))
+        }
+        Ok(Err(StatusCode::FORBIDDEN)) => {
+            pow.update_stats(Some(ProofOutcome::Refused));
+            no_store(StatusCode::FORBIDDEN)
+        }
         Ok(Err(status)) => no_store(status),
         Err(_) => no_store(StatusCode::SERVICE_UNAVAILABLE),
     }
@@ -496,6 +602,60 @@ mod tests {
     };
     use std::os::unix::fs::symlink;
     use tower::Service;
+
+    #[test]
+    fn solve_time_buckets_cover_boundaries_and_clamp() {
+        let issued_at = 7200;
+        for (seconds, bucket) in [
+            (-1, 0),
+            (0, 0),
+            (1, 1),
+            (2, 2),
+            (5, 2),
+            (6, 3),
+            (30, 3),
+            (31, 4),
+            (300, 4),
+            (301, 4),
+        ] {
+            assert_eq!(
+                solve_bucket(issued_at + seconds, issued_at + EXPIRY_SECONDS),
+                bucket
+            );
+        }
+    }
+
+    #[test]
+    fn stats_report_only_hourly_counts_once_on_event_or_quiet_rollover() {
+        let mut stats = HourStats::default();
+        assert!(stats.update(3600, None).is_none()); // Empty hour.
+        for seconds in [0, 1, 2, 5, 6, 31] {
+            assert!(stats
+                .update(
+                    7200 + seconds,
+                    Some(ProofOutcome::Accepted {
+                        expires_at: 7200 + EXPIRY_SECONDS,
+                    })
+                )
+                .is_none());
+        }
+        for _ in 0..2 {
+            assert!(stats.update(10_799, Some(ProofOutcome::Refused)).is_none());
+        }
+        let completed = stats.update(10_800, Some(ProofOutcome::Refused)).unwrap();
+        assert_eq!(
+            completed.to_string(),
+            "pow stats: hour 7200 accepted 6 (0s 1, 1s 1, 2-5s 2, 6-30s 1, 31-300s 1) refused 2"
+        );
+        assert!(stats.update(10_800, None).is_none());
+        let completed = stats.update(14_400, None).unwrap();
+        assert_eq!(
+            completed.to_string(),
+            "pow stats: hour 10800 accepted 0 (0s 0, 1s 0, 2-5s 0, 6-30s 0, 31-300s 0) refused 1"
+        );
+        assert!(stats.update(10_800, Some(ProofOutcome::Refused)).is_none());
+        assert!(stats.update(18_000, None).is_none());
+    }
 
     fn fixture() -> (tempfile::TempDir, Arc<Pow>) {
         fixture_with(ScopedPolicy::default())
@@ -994,12 +1154,14 @@ mod tests {
             code: "c".to_owned(),
             scope: None,
             expires: None,
+            challenge_expires_at: 1,
         };
         assert_eq!(plain.reply(), serde_json::json!({ "admission": "c" }));
         let open = Redeemed {
             code: "c".to_owned(),
             scope: Some(b"ballot:42".to_vec()),
             expires: None,
+            challenge_expires_at: 1,
         };
         assert_eq!(
             open.reply(),
@@ -1009,6 +1171,7 @@ mod tests {
             code: "c".to_owned(),
             scope: Some(b"ballot:42".to_vec()),
             expires: Some(7200),
+            challenge_expires_at: 1,
         };
         assert_eq!(
             capped.reply(),

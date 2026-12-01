@@ -76,14 +76,30 @@ export async function refusal(stage, response) {
 }
 
 export async function readText(stage, response, limit) {
-  let text;
+  let reader;
+  let size = 0;
+  let text = '';
   try {
-    text = await response.text();
+    reader = response.body?.getReader();
+    if (!reader) return '';
+    const decoder = new TextDecoder();
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) return text + decoder.decode();
+      size += value.byteLength;
+      if (size > limit) {
+        // Do not wait for the other side to acknowledge cancellation.
+        void reader.cancel().catch(() => {});
+        break;
+      }
+      text += decoder.decode(value, { stream: true });
+    }
   } catch {
     throw new FreebirdError(`The ${stage} response could not be read.`, { stage, reason: 'network' });
+  } finally {
+    reader?.releaseLock();
   }
-  if (text.length > limit) throw protocolError(stage, `The ${stage} response is too large.`);
-  return text;
+  throw protocolError(stage, `The ${stage} response is too large.`);
 }
 
 export async function readBytes(stage, response, limit) {

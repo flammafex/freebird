@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { randomBytes } from 'node:crypto';
-import { admissionFromPow } from '../src/admission.mjs';
+import { admissionFromPow, admissionFromPuzzle } from '../src/admission.mjs';
 import { FreebirdError } from '../src/errors.mjs';
 import { configure, send } from '../src/transport.mjs';
 
@@ -194,5 +194,176 @@ test('admissionFromPow with a scope: a malformed scope option is refused before 
 test('admissionFromPow without a scope: an unscoped payload still returns the code string', async () => {
   const { calls, fetch } = recorder(Response.json({ admission: code }));
   assert.equal(await admissionFromPow(ISSUER, solvedPayload(undefined), { fetch }), code);
+  assert.equal(calls.length, 1);
+});
+
+const scope = 'ballot:42';
+const puzzle = data => ({
+  parameters: {
+    algorithm: 'PBKDF2/SHA-256', nonce: 'aabb', salt: 'ccdd', keyPrefix: '00',
+    cost: 20_000, keyLength: 32, expiresAt: 1_800_000_000,
+    ...(data === undefined ? {} : { data }),
+  },
+  signature: 'ab'.repeat(32),
+});
+const solution = { counter: 0, derivedKey: '0023', time: 10.2 };
+const solve = async () => solution;
+
+test('admissionFromPuzzle: GET then POST sends standard base64 JSON in widget format', async () => {
+  const challenge = puzzle();
+  const { calls, fetch } = recorder((_url, init) => init.method === 'GET'
+    ? Response.json({ ...challenge, ignoredByWidget: true }) : Response.json({ admission: code }));
+  const result = await admissionFromPuzzle({
+    issuer: ISSUER, fetch, solve: async (received, { signal }) => {
+      assert.deepEqual(received, challenge);
+      assert.ok(signal instanceof AbortSignal);
+      received.parameters.salt = 'changed';
+      return solution;
+    },
+  });
+  assert.equal(result, code);
+  assert.deepEqual(calls.map(({ url, init }) => [url, init.method]), [
+    [`${ISSUER}/freebird/pow/challenge`, 'GET'], [`${ISSUER}/freebird/pow/admission`, 'POST'],
+  ]);
+  assert.deepEqual(calls[0].init.headers, { Accept: 'application/json' });
+  const expected = Buffer.from(JSON.stringify({ challenge, solution }), 'utf8').toString('base64');
+  assert.equal(calls[1].init.body, JSON.stringify({ payload: expected }));
+});
+
+test('admissionFromPuzzle: sends the requested scope on GET and returns a scoped code', async () => {
+  for (const expires of [undefined, 7200]) {
+    const admission = { admission: code, scope, ...(expires === undefined ? {} : { expires }) };
+    const { calls, fetch } = recorder((_url, init) => init.method === 'GET'
+      ? Response.json(puzzle({ scope })) : Response.json(admission));
+    assert.deepEqual(await admissionFromPuzzle({ issuer: ISSUER, solve, scope, fetch }), admission);
+    assert.deepEqual(calls[0].init.headers, { Accept: 'application/json', 'Freebird-Scope': scope });
+    assert.equal(calls[1].init.headers['Freebird-Scope'], undefined);
+  }
+  const { calls, fetch } = recorder(Response.json(puzzle()));
+  await assert.rejects(admissionFromPuzzle({ issuer: ISSUER, solve, scope: 'bad scope', fetch }), TypeError);
+  assert.equal(calls.length, 0);
+});
+
+test('admissionFromPuzzle: preserves GET and POST refusals without exposing credentials', async () => {
+  for (const method of ['GET', 'POST']) {
+    for (const status of [403, 429, 404]) {
+      let secretPayload;
+      const { calls, fetch } = recorder((_url, init) => {
+        if (init.method !== method) return Response.json(puzzle());
+        secretPayload = init.body ? JSON.parse(init.body).payload : 'secret-payload';
+        return new Response(`${code} ${secretPayload}`, { status, headers: { 'Retry-After': '42' } });
+      });
+      await assert.rejects(admissionFromPuzzle({ issuer: ISSUER, solve, fetch }), error => {
+        assert.ok(error instanceof FreebirdError);
+        assert.equal(error.stage, 'admission');
+        assert.equal(error.reason, 'http');
+        assert.equal(error.status, status);
+        assert.equal(error.retryAfter, status === 429 ? 42 : undefined);
+        assert.ok(!error.message.includes(code) && !error.message.includes(secretPayload));
+        return true;
+      });
+      assert.equal(calls.length, method === 'GET' ? 1 : 2);
+    }
+  }
+});
+
+test('admissionFromPuzzle: refuses malformed or mismatched challenges before calling the solver', async () => {
+  const { parameters } = puzzle({ scope });
+  const badBodies = [
+    'not json', 'null', '{}', 'x'.repeat(8193),
+    JSON.stringify({ ...puzzle({ scope }), signature: null }),
+    ...['algorithm', 'nonce', 'salt', 'keyPrefix', 'cost', 'keyLength', 'expiresAt']
+      .map(key => JSON.stringify({ ...puzzle(), parameters: { ...parameters, [key]: null } })),
+    ...[undefined, null, ['ballot:42'], { scope: 'ballot:43' }, { scope, extra: true }]
+      .map(data => JSON.stringify(puzzle(data))),
+  ];
+  for (const body of badBodies) {
+    const { calls, fetch } = recorder(new Response(body));
+    let solveCalls = 0;
+    await assert.rejects(admissionFromPuzzle({
+      issuer: ISSUER, scope, fetch, solve: () => { solveCalls += 1; return solution; },
+    }), { name: 'FreebirdError', stage: 'admission', reason: 'protocol' });
+    assert.equal(calls.length, 1);
+    assert.equal(solveCalls, 0);
+  }
+});
+
+test('admissionFromPuzzle: cuts off an oversized challenge stream without waiting for EOF', { timeout: 1000 }, async () => {
+  let cancelled = false;
+  const stream = new ReadableStream({
+    start(controller) {
+      controller.enqueue(new Uint8Array(4096));
+      controller.enqueue(new Uint8Array(4097));
+    },
+    cancel() { cancelled = true; },
+  });
+  const { fetch } = recorder(new Response(stream));
+  await assert.rejects(admissionFromPuzzle({ issuer: ISSUER, fetch, solve }), {
+    name: 'FreebirdError', stage: 'admission', reason: 'protocol',
+  });
+  assert.ok(cancelled);
+});
+
+test('admissionFromPuzzle: null, invalid solutions and solver exceptions never cause a POST', async () => {
+  const secret = `secret-payload-${code}`;
+  for (const fakeSolver of [
+    async () => null,
+    async () => { throw new Error(secret); },
+    async () => ({ ...solution, counter: -1 }),
+    async () => ({ ...solution, counter: 0.5 }),
+    async () => ({ ...solution, counter: Number.MAX_SAFE_INTEGER + 1 }),
+    async () => ({ ...solution, derivedKey: secret }),
+  ]) {
+    const { calls, fetch } = recorder(Response.json(puzzle()));
+    await assert.rejects(admissionFromPuzzle({ issuer: ISSUER, fetch, solve: fakeSolver }), error => {
+      assert.ok(error instanceof FreebirdError);
+      assert.equal(error.stage, 'admission');
+      assert.equal(error.reason, 'protocol');
+      assert.ok(!error.message.includes(code) && !error.message.includes(secret));
+      return true;
+    });
+    assert.equal(calls.length, 1);
+  }
+});
+
+test('admissionFromPuzzle: abort stops waiting for the solver and ignores a late solution', { timeout: 1000 }, async () => {
+  const controller = new AbortController();
+  const { calls, fetch } = recorder(Response.json(puzzle()));
+  let finish;
+  let solverSignal;
+  await assert.rejects(admissionFromPuzzle({
+    issuer: ISSUER, fetch, signal: controller.signal, solve: (_challenge, { signal }) => {
+      solverSignal = signal;
+      controller.abort(code);
+      return new Promise(resolve => { finish = resolve; });
+    },
+  }), { name: 'FreebirdError', stage: 'admission', reason: 'aborted', message: 'The admission puzzle failed (aborted).' });
+  assert.ok(solverSignal.aborted);
+  finish(solution);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(calls.length, 1);
+});
+
+test('admissionFromPuzzle: timeout releases a stalled GET, solver, or POST', { timeout: 1000 }, async () => {
+  for (const stallAt of ['GET', 'solver', 'POST']) {
+    const stalled = new Promise(() => {});
+    const { calls, fetch } = recorder((_url, init) => init.method === stallAt
+      ? stalled : Response.json(puzzle()));
+    await assert.rejects(admissionFromPuzzle({
+      issuer: ISSUER, timeout: 20, fetch, solve: stallAt === 'solver' ? () => stalled : solve,
+    }), { name: 'FreebirdError', stage: 'admission', reason: 'timeout' });
+    assert.deepEqual(calls.map(({ init }) => init.method), stallAt === 'POST' ? ['GET', 'POST'] : ['GET']);
+    assert.ok(calls.every(({ init }) => init.signal.aborted));
+  }
+});
+
+test('admissionFromPuzzle: a synchronous solver cannot submit a solution after the deadline', async () => {
+  const { calls, fetch } = recorder(Response.json(puzzle()));
+  await assert.rejects(admissionFromPuzzle({
+    issuer: ISSUER, timeout: 30, fetch, solve: () => {
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 60);
+      return solution;
+    },
+  }), { name: 'FreebirdError', stage: 'admission', reason: 'timeout' });
   assert.equal(calls.length, 1);
 });

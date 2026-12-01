@@ -14,6 +14,46 @@ import tempfile
 import time
 
 
+HEADLESS_SOLVE = r"""
+import { pbkdf2, solveChallenge } from 'altcha/lib';
+import { admissionFromPuzzle } from '../../packages/freebird-client/src/admission.mjs';
+
+async function solve(challenge, { signal }) {
+  const controller = new AbortController();
+  const abort = () => controller.abort();
+  if (signal.aborted) abort();
+  signal.addEventListener('abort', abort, { once: true });
+  try {
+    return await solveChallenge({ challenge, controller, deriveKey: pbkdf2.deriveKey });
+  } finally {
+    signal.removeEventListener('abort', abort);
+  }
+}
+
+const results = [];
+try {
+  const issuer = `http://127.0.0.1:${process.argv[2]}`;
+  for (const scope of [undefined, process.argv[3]]) {
+    const entry = {};
+    results.push(entry);
+    entry.result = await admissionFromPuzzle({
+      issuer, solve, scope, allowInsecureLoopback: true, timeout: 90_000,
+      fetch(url, init) {
+        if (init.method === 'POST') entry.payload = JSON.parse(init.body).payload;
+        return globalThis.fetch(url, init);
+      },
+    });
+  }
+} catch {
+  process.stderr.write('Headless ALTCHA admission failed.\n');
+  process.exitCode = 1;
+} finally {
+  // Captured privately by Python, which checks that none of these secrets appeared in diagnostics.
+  process.stdout.write(JSON.stringify(results));
+}
+"""
+
+
 def require(condition, message):
     if not condition:
         raise RuntimeError(message)
@@ -27,16 +67,24 @@ def port():
 
 def main():
     root = Path(__file__).resolve().parents[1]
+    web = root / "demo/web"
+    altcha = web / "node_modules/altcha"
+    require((altcha / "dist/lib/index.js").is_file()
+            and (altcha / "package.json").is_file()
+            and json.loads((altcha / "package.json").read_bytes()).get("version") == "3.6.0",
+            "PoW test needs ALTCHA 3.6.0; run `npm ci --ignore-scripts` in demo/web first.")
     binary = root / "target/debug/freebird-privacy-pass-service"
     allowed = "https://origin.example"
     diagnostics, secrets = [], []
     child = None
     phase = "build"
 
-    def run(command, succeeds=True, input_bytes=None, timeout=300):
-        result = subprocess.run(list(map(str, command)), cwd=root, input=input_bytes,
+    def run(command, succeeds=True, input_bytes=None, timeout=300, cwd=root, capture_stdout=None):
+        result = subprocess.run(list(map(str, command)), cwd=cwd, input=input_bytes,
                                 capture_output=True, timeout=timeout)
         diagnostics.append(result.stderr)
+        if capture_stdout is not None:
+            capture_stdout(result.stdout)
         require((result.returncode == 0) == succeeds, "unexpected command status")
         if not succeeds:
             require(not result.stdout, "failed command emitted stdout")
@@ -192,7 +240,8 @@ def main():
             status, headers, document = request(number, "GET", paths[2])
             require(status == 200 and headers.get("access-control-allow-origin") == allowed,
                     "directory response")
-            spki = base64.urlsafe_b64decode(json.loads(document)["token-keys"][0]["token-key"])
+            keys = json.loads(document)["token-keys"]
+            spki = base64.urlsafe_b64decode(next(key for key in keys if key["token-type"] == 2)["token-key"])
             # Use the selected key ID to reach admission and check the code.
             # The Issuer returns `422` for a mismatched key before it checks the code.
             body = b"\x00\x02" + hashlib.sha256(spki).digest()[-1:] + bytes(256)
@@ -210,13 +259,14 @@ def main():
             require(status == 200 and "access-control-allow-origin" not in headers, "other origin CORS")
             require(child.poll() is None, "issuer stopped serving")
             phase = "scoped challenge and admission"
+            scope = "ballot:42"
             # The scope travels in a header because nginx's puzzle location refuses query strings.
             status, headers, scoped_bytes = request(number, "GET", paths[0],
-                                                    headers={"Freebird-Scope": "ballot:42"})
+                                                     headers={"Freebird-Scope": scope})
             require(status == 200 and headers.get("cache-control") == "no-store", "scoped challenge")
             require(headers.get("access-control-allow-origin") == allowed, "scoped challenge CORS")
             scoped_challenge = json.loads(scoped_bytes)
-            require(scoped_challenge["parameters"].get("data") == {"scope": "ballot:42"},
+            require(scoped_challenge["parameters"].get("data") == {"scope": scope},
                     "scoped challenge does not bind its scope")
             require(request(number, "GET", paths[0],
                             headers={"Freebird-Scope": "bad scope"})[0] == 400,
@@ -230,18 +280,56 @@ def main():
                                                 headers={"Content-Type": "application/json"})
             require(status == 200 and headers.get("cache-control") == "no-store", "scoped admission")
             value = json.loads(response)
-            require(value.get("scope") == "ballot:42" and "expires" not in value,
+            require(value.get("scope") == scope and "expires" not in value,
                     "scoped admission reply")
             scoped_code = value["admission"]
             secrets.append(scoped_code.encode())
             require(request(number, "POST", paths[1], scoped_submission,
                             headers={"Content-Type": "application/json"})[0] == 403,
                     "scoped replay accepted")
-            # A scoped code buys only its scope, so unscoped issuance refuses it.
-            require(request(number, "POST", paths[3], body,
-                            headers={"Content-Type": "application/private-token-request",
-                                     "Freebird-Admission": scoped_code})[0] == 403,
-                    "scoped admission accepted without its scope")
+            metadata = next(key for key in keys if key["token-type"] == 55930)
+            key_id = hashlib.sha256(base64.urlsafe_b64decode(metadata["token-key"])).digest()[-1:]
+            scope_bytes = scope.encode()
+            # Type 0xda7a needs a valid blinded representative and the encoded scope extension.
+            extended_body = (b"\xda\x7a" + key_id + b"\x00" + os.urandom(255)
+                             + (4 + len(scope_bytes)).to_bytes(2, "big") + b"\xfb\x01"
+                             + len(scope_bytes).to_bytes(2, "big") + scope_bytes)
+
+            def check_scoped_issuance(code):
+                headers = {**issue_headers, "Freebird-Admission": code}
+                require(request(number, "POST", paths[3], body, headers=headers)[0] == 403,
+                        "scoped admission accepted without its scope")
+                status, _, signature = request(number, "POST", paths[3], extended_body, headers=headers)
+                require(status == 200 and len(signature) == 256, "scoped PoW admission did not pass issuance")
+                require(request(number, "POST", paths[3], extended_body, headers=headers)[0] == 403,
+                        "scoped admission reusable")
+
+            check_scoped_issuance(scoped_code)
+
+            phase = "headless ALTCHA admission and issuance"
+            headless = []
+
+            def capture_headless(output):
+                for entry in json.loads(output or b"[]"):
+                    if "payload" in entry:
+                        secrets.append(entry["payload"].encode())
+                    result = entry.get("result")
+                    code = result.get("admission") if isinstance(result, dict) else result
+                    if isinstance(code, str):
+                        secrets.append(code.encode())
+                    headless.append(result)
+
+            run(["node", "--input-type=module", "-", number, scope], cwd=web,
+                input_bytes=HEADLESS_SOLVE.encode(), capture_stdout=capture_headless)
+            require(len(headless) == 2 and isinstance(headless[0], str)
+                    and isinstance(headless[1], dict) and headless[1].get("scope") == scope
+                    and "expires" not in headless[1], "unexpected headless admission results")
+            headless_headers = {**issue_headers, "Freebird-Admission": headless[0]}
+            require(request(number, "POST", paths[3], body, headers=headless_headers)[0] in (200, 500),
+                    "headless PoW admission did not pass admission check")
+            require(request(number, "POST", paths[3], body, headers=headless_headers)[0] == 403,
+                    "headless admission reusable")
+            check_scoped_issuance(headless[1]["admission"])
             require(child.poll() is None, "issuer stopped serving")
             phase = "without browser origin"
             stop()
@@ -264,6 +352,7 @@ def main():
                     captured += log.read_bytes()
             require(not any(secret in captured for secret in secrets),
                     "PoW test failed: sensitive diagnostics detected; contents suppressed")
+    print("PoW headless ALTCHA: unscoped and scoped admission passed issuance.")
     print("PoW: ALTCHA solved; admission accepted once; replay refused; "
           "scoped puzzle admitted once for its scope; single-origin CORS; "
           "puzzle routes absent without state; "

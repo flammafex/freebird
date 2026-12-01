@@ -73,6 +73,36 @@ implementation other than the platform `fetch`. For tests, set
 accept `onStage(stage)` and pass it the credential-free names `challenged`,
 `admitted`, and `issued`.
 
+### Solve the puzzle without the widget
+
+`admissionFromPuzzle({ issuer, solve, scope?, signal?, ...options })` obtains
+an admission code through the Issuer's proof-of-work puzzle in a program
+without a page, such as a command-line tool or a Node.js service. It fetches a
+challenge from `/freebird/pow/challenge`, calls your `solve(challenge,
+{ signal })`, and exchanges the solution through `admissionFromPow`. It returns
+a code, or `{ admission, scope, expires? }` when you pass `scope`.
+
+The package does not include a solver, so it adds no dependency. The headless
+library in the pinned `altcha` 3.6.0 package, which the demo also uses, works
+in Node.js 20 or later and in browsers:
+
+```js
+import { solveChallenge, pbkdf2 } from 'altcha/lib';
+import { admissionFromPuzzle } from './packages/freebird-client/src/index.mjs';
+
+const code = await admissionFromPuzzle({
+  issuer: 'https://issuer.example',
+  solve: challenge => solveChallenge({ challenge, deriveKey: pbkdf2.deriveKey }),
+});
+```
+
+One `timeout` covers the whole exchange, including solving. The default is 30
+seconds; raise it for slow devices. `signal` aborts the call at any point,
+and a solver that ignores the signal no longer holds up the call. A solver that
+returns nothing, throws, or finishes after the deadline produces an error, and
+no proof is sent. Errors use stage `admission`. Solving takes a few seconds on
+one core.
+
 ## Errors identify the failed stage and reason
 
 Check the exported `FreebirdError` for `stage` and `reason`, and for `status`

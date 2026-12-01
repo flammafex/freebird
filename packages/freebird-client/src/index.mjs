@@ -4,6 +4,6 @@
 export {
   fetchWithToken, fetchWithReverse, fetchToken, obtainToken, obtainTokens, authorizationHeader,
 } from './token.mjs';
-export { admissionFromPow } from './admission.mjs';
+export { admissionFromPow, admissionFromPuzzle } from './admission.mjs';
 export { CreditWallet, obtainCredential, fetchWithCredits, collectRefunds } from './credit.mjs';
 export { FreebirdError } from './errors.mjs';

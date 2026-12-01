@@ -712,7 +712,7 @@ async fn serve_issuer(run: IssuerRun<'_>) -> Result<()> {
     // The control socket keeps its own handle, so that live key changes reach the running Issuer.
     let live_issuer = issuer.clone();
     // Browser access and the puzzle are independent; either can be on without the other.
-    let router = issuer::router_with(issuer, pow, run.browser);
+    let router = issuer::router_with(issuer, pow.clone(), run.browser);
     // Merge the application route after browser CORS so that server-to-server replies have no CORS headers.
     let router = issuer::with_app_admission(router, app);
     let router = match reverse {
@@ -724,14 +724,19 @@ async fn serve_issuer(run: IssuerRun<'_>) -> Result<()> {
         None => router,
     };
     let control = ControlListener::bind(dir).map_err(|_| "cannot bind issuer control socket")?;
-    tokio::select! {
+    let stats_task = pow.map(|pow| tokio::spawn(async move { pow.flush_stats().await }));
+    let result = tokio::select! {
         result = serve(router, run.bind) => result,
         result = control.serve(store, clients, app_admission::ScopedPolicy::new(
             metadata_on,
             run.max_token_lifetime_hours,
         ), Some(live_issuer)) =>
             result.map_err(|_| "issuer control server failed"),
+    };
+    if let Some(task) = stats_task {
+        task.abort();
     }
+    result
 }
 
 /// Serves the Origin. With a follower, it also follows the Issuer's directory, installing

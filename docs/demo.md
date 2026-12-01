@@ -98,6 +98,24 @@ With `batch_size` above 1, `render-nginx` tells the page how many tokens one adm
 
 With `public_metadata = true`, a client can ask for a puzzle for one scope by sending a `Freebird-Scope` header with the challenge request, and `admissionFromPow` with `{ scope }` returns a code for that scope. The scope is signed into the puzzle, so the client cannot change it after solving. A scoped puzzle proves only the work done, not that the solver is eligible for the scope.
 
+### Programs outside a browser can solve the puzzle.
+
+A command-line tool or a Node.js service can obtain an admission code through the puzzle with `admissionFromPuzzle` from the [browser package](https://github.com/flammafex/freebird/blob/main/packages/freebird-client/README.md). It fetches a challenge, calls a solver that you supply, and exchanges the solution for a code. The headless solver in the pinned `altcha` package works in Node.js 20 or later as well as in browsers. Solving takes a few seconds on one core.
+
+This adds no new capability for attackers: the puzzle's algorithm is public, and anyone could already solve it outside a browser.
+
+## The Issuer counts how fast puzzles are solved.
+
+Proof-of-work only raises the cost of collecting admissions, and graphics cards solve this puzzle far faster than browsers do. To show whether that is happening, the Issuer logs one line for each UTC hour in which it accepted or refused any proof:
+
+```text
+pow stats: hour 1764547200 accepted 42 (0s 3, 1s 6, 2-5s 25, 6-30s 7, 31-300s 1) refused 2
+```
+
+`hour` is the Unix time at which the hour started. Each accepted proof is counted by the whole seconds between the challenge's issue and its redemption, which include the user's waiting and network time. `refused` counts proofs refused with 403: invalid, expired, or reused proofs, and scoped proofs that the Issuer cannot accept. Requests refused because the Issuer is busy are not counted. The Issuer keeps only these counters: no addresses, scopes, challenge IDs, or times for individual proofs. It writes the line within about a minute after the hour ends, and a restart loses the counts for the current hour.
+
+Read the counts as a pattern, not as individual events. A browser sometimes finds a solution in its first few trials, so a few solves in under two seconds are normal. A sustained rise in the share of solves counted at 0 or 1 seconds, together with more solves overall, suggests automated solving on fast hardware. At that point, consider the levers in the [roadmap](roadmap.md), such as a memory-hard puzzle, and cheaper ones first: keep `batch_size` at 1 for puzzle admissions, scope puzzles, or prefer [app admission](app-admission.md).
+
 ## Recovery invalidates outstanding puzzles.
 
 Back up `pow-key` and `pow.sqlite` with the Issuer state directory. During
