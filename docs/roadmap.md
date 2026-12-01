@@ -44,12 +44,13 @@ The Issuer's directory announces each scheduled key with its RFC 9578 `not-befor
 Freebird builds only from source until the independent review passes. After the review, the plan is to publish release binaries with checksums, a container image, and the browser and server packages.
 The release workflow and CI checks block every form of publishing until then. The evaluation stack in `deploy/container/` builds its image locally and is not a release artifact.
 
-## Application demand would justify other admission models
+## Exchange between Issuers is planned
 
-Freebird does not plan to implement these models unless an application needs them:
+An Issuer will be able to accept a token from another Issuer that it trusts, in place of an admission code, and issue its own tokens, a batch, or a credit credential in exchange. Origins keep trusting one Issuer, so they never learn which community a user came from. Sources are managed like applications, with a daily cap, a rate, an output kind, and an optional key cutoff for each, and the Issuer publishes its trust list with a hash chain. Clout's federation between communities and Rendezvous's federation between servers motivate the feature. The [design proposal](design/issuer-exchange.md) describes it and lists the acceptance checklist for implementation.
 
-- **Issuer-to-issuer admission** would let one Issuer act as an Origin for another Issuer's tokens and exchange each token for one local admission. An application that trusts another community can usually request codes on its behalf.
-- **Trust in multiple Issuers** would let one Origin accept tokens from more than one Issuer. A single Issuer can serve many independent applications.
+## Application demand would justify trust in multiple Issuers
+
+**Trust in multiple Issuers** would let one Origin accept tokens from more than one Issuer. RFC 9576 Section 6.2 warns that each additional Issuer leaks information about the Client to the Origin, and exchange between Issuers covers the applications that motivated the idea. Freebird does not plan to implement it unless an application needs several large, equivalent Issuers.
 
 ## Two proposals have no implementation commitment
 

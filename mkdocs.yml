@@ -20,3 +20,4 @@ nav:
       - Protocol contract: protocol/contract.md
       - Interop test plan: protocol/interop-test-plan.md
       - Roadmap: roadmap.md
+      - "Design: exchange between Issuers": design/issuer-exchange.md
