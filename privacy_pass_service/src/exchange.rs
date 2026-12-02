@@ -7,7 +7,7 @@ use crate::{
     key_history::{self, Entry},
 };
 use anyhow::{ensure, Result};
-use freebird_common::privacy_pass::{Token, TOKEN_TYPE};
+use freebird_common::privacy_pass::{extensions::valid_scope, Token, TOKEN_TYPE};
 use freebird_crypto::privacy_pass::PublicKey;
 use rusqlite::{
     params, Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior,
@@ -23,12 +23,15 @@ use std::{
 use tokio::sync::watch;
 
 mod follower;
+pub mod trust;
 
 const DB: &str = "exchange.sqlite";
 const LOCK: &str = "exchange.sqlite.lock";
-const VERSION: i64 = 2;
+const VERSION: i64 = 3;
 pub const V1_REFUSAL: &str =
     "exchange schema v1 unsupported; no migration — initialize fresh state";
+pub const V2_REFUSAL: &str =
+    "exchange schema v2 unsupported; no migration — initialize fresh state";
 const DAY: i64 = 86_400;
 const SPEND_GRACE: i64 = 120;
 pub const MAX_CA_BYTES: usize = 8 * 1024;
@@ -42,11 +45,13 @@ const SOURCES: &str = "CREATE TABLE sources (
     ca_pem BLOB CHECK(length(ca_pem) BETWEEN 1 AND 8192),
     daily_cap INTEGER NOT NULL CHECK(daily_cap BETWEEN 1 AND 100000),
     rate INTEGER NOT NULL CHECK(rate BETWEEN 1 AND 64),
-    output TEXT NOT NULL CHECK(output='ordinary'),
+    output TEXT NOT NULL CHECK(output IN ('ordinary','credit') OR (output GLOB 'scoped:*' AND length(output) BETWEEN 8 AND 135)),
+    expires INTEGER CHECK(expires IS NULL OR (expires>0 AND expires%3600=0 AND output GLOB 'scoped:*')),
     epoch BLOB NOT NULL CHECK(length(epoch)=32),
     active INTEGER NOT NULL CHECK(active IN (0,1)),
     notice_hours INTEGER CHECK(notice_hours BETWEEN 0 AND 720),
-    cutoff INTEGER CHECK(cutoff>=0)
+    cutoff INTEGER CHECK(cutoff>=0),
+    CHECK(output='ordinary' OR rate=1)
 ) STRICT";
 const KEYS: &str = "CREATE TABLE source_keys (
     source TEXT NOT NULL REFERENCES sources(name),
@@ -92,7 +97,16 @@ const USAGE: &str = "CREATE TABLE usage (
     used INTEGER NOT NULL CHECK(used BETWEEN 1 AND 100000),
     PRIMARY KEY(source,day)
 ) STRICT";
-const SCHEMA: [(&str, &str); 11] = [
+const VERSIONS: &str = "CREATE TABLE trust_versions (
+    version INTEGER PRIMARY KEY CHECK(version>0),
+    sources TEXT NOT NULL
+) STRICT";
+const IDENTITY: &str = "CREATE TABLE issuer_identity (
+    singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+    name TEXT NOT NULL,
+    notice_hours INTEGER NOT NULL CHECK(notice_hours BETWEEN 0 AND 720)
+) STRICT";
+const SCHEMA: [(&str, &str); 13] = [
     ("sources", SOURCES),
     ("source_keys", KEYS),
     ("source_key_lookup", KEY_INDEX),
@@ -104,6 +118,8 @@ const SCHEMA: [(&str, &str); 11] = [
     ("spends", SPENDS),
     ("spends_source_key", SPEND_INDEX),
     ("usage", USAGE),
+    ("trust_versions", VERSIONS),
+    ("issuer_identity", IDENTITY),
 ];
 
 pub struct Exchange {
@@ -123,8 +139,68 @@ pub struct SourceSettings {
     pub ca_pem: Option<Vec<u8>>,
     pub cap: i64,
     pub rate: usize,
+    pub output: Output,
+    pub expires: Option<i64>,
     pub notice_hours: Option<u16>,
     pub cutoff: Option<i64>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum Output {
+    #[default]
+    Ordinary,
+    Scoped(String),
+    Credit,
+}
+
+impl Output {
+    pub fn parse(text: &str) -> Option<Self> {
+        match text {
+            "ordinary" => Some(Self::Ordinary),
+            "credit" => Some(Self::Credit),
+            text => {
+                let scope = text.strip_prefix("scoped:")?;
+                valid_scope(scope.as_bytes()).then(|| Self::Scoped(scope.to_owned()))
+            }
+        }
+    }
+
+    pub fn valid_policy(&self, rate: usize, expires: Option<i64>) -> bool {
+        valid_rate(rate)
+            && match self {
+                Self::Ordinary => expires.is_none(),
+                Self::Scoped(scope) => {
+                    rate == 1
+                        && valid_scope(scope.as_bytes())
+                        && expires.is_none_or(|at| at > 0 && at % 3600 == 0)
+                }
+                Self::Credit => rate == 1 && expires.is_none(),
+            }
+    }
+
+    pub fn supported(
+        &self,
+        expires: Option<i64>,
+        metadata: bool,
+        lifetime: u64,
+        credit: bool,
+    ) -> bool {
+        match self {
+            Self::Ordinary => true,
+            Self::Scoped(_) => metadata && (expires.is_none() || lifetime > 0),
+            Self::Credit => credit,
+        }
+    }
+}
+
+impl std::fmt::Display for Output {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Ordinary => f.write_str("ordinary"),
+            Self::Scoped(scope) => write!(f, "scoped:{scope}"),
+            Self::Credit => f.write_str("credit"),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -134,6 +210,38 @@ pub struct SourceChanges {
     pub notice_hours: Option<u16>,
     /// None keeps the old cutoff; Some(None) clears it.
     pub cutoff: Option<Option<i64>>,
+    pub output: Option<Output>,
+    /// None keeps the expiry for a scoped output; Some(None) clears it.
+    pub expires: Option<Option<i64>>,
+}
+
+impl SourceChanges {
+    pub(crate) fn apply(&self, source: &mut SourceSettings) -> bool {
+        if self.cap.is_none()
+            && self.rate.is_none()
+            && self.notice_hours.is_none()
+            && self.cutoff.is_none()
+            && self.output.is_none()
+            && self.expires.is_none()
+        {
+            return false;
+        }
+        source.cap = self.cap.unwrap_or(source.cap);
+        source.rate = self.rate.unwrap_or(source.rate);
+        source.notice_hours = self.notice_hours.or(source.notice_hours);
+        source.cutoff = self.cutoff.unwrap_or(source.cutoff);
+        if let Some(output) = &self.output {
+            source.output = output.clone();
+        }
+        if matches!(source.output, Output::Scoped(_)) {
+            source.expires = self.expires.unwrap_or(source.expires);
+        } else if self.expires.is_some() {
+            return false;
+        } else {
+            source.expires = None;
+        }
+        source.valid()
+    }
 }
 
 pub struct SourceRow {
@@ -142,6 +250,8 @@ pub struct SourceRow {
     pub cap: i64,
     pub used: i64,
     pub rate: usize,
+    pub output: Output,
+    pub expires: Option<i64>,
     pub active: bool,
     pub notice_hours: Option<u16>,
     pub cutoff: Option<i64>,
@@ -219,6 +329,8 @@ pub(crate) struct SourceKey {
     pub issuer_name: String,
     pub epoch: [u8; 32],
     pub rate: usize,
+    pub output: Output,
+    pub expires: Option<i64>,
     pub public: PublicKey,
 }
 
@@ -227,6 +339,7 @@ pub(crate) enum Spend {
     Accepted,
     Forbidden,
     Rate,
+    Policy,
     Capped { retry_after: i64 },
 }
 
@@ -271,7 +384,7 @@ impl SourceSettings {
             && PublicName::parse(&self.issuer_name).is_ok()
             && valid_directory_url(&self.directory_url)
             && valid_cap(self.cap)
-            && valid_rate(self.rate)
+            && self.output.valid_policy(self.rate, self.expires)
             && self.notice_hours.is_none_or(valid_notice_hours)
             && self.cutoff.is_none_or(|at| at >= 0)
             && self.ca_pem.as_ref().is_none_or(|pem| {
@@ -304,6 +417,20 @@ impl SourceSettings {
             Ok(client) => self.history(&client).await.is_ok(),
             Err(_) => false,
         }
+    }
+
+    pub(crate) async fn amplification(&self, client: &Follower, issuer_name: &str) -> Result<bool> {
+        let body = client.fetch_exchange_sources().await?;
+        let versions = trust::verify(&body, &self.issuer_name, None)?;
+        Ok(versions.last().is_some_and(|version| {
+            version.sources.iter().any(|source| {
+                source.active && source.issuer_name == issuer_name && source.rate * self.rate > 1
+            })
+        }))
+    }
+
+    pub(crate) async fn check_amplification(&self, issuer_name: &str) -> Result<bool> {
+        self.amplification(&self.follower()?, issuer_name).await
     }
 
     /// Fetches bootstrap evidence in the operator's CLI, before sending it to the local socket.
@@ -359,6 +486,7 @@ fn configure(db: &Connection, initialize: bool) -> Result<()> {
 fn validate_schema(db: &Connection) -> Result<()> {
     let version: i64 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
     ensure!(version != 1, V1_REFUSAL);
+    ensure!(version != 2, V2_REFUSAL);
     let count: i64 = db.query_row(
         "SELECT count(*) FROM sqlite_schema WHERE sql IS NOT NULL",
         [],
@@ -423,9 +551,23 @@ fn checked_key(spki: &[u8], key_id: &[u8]) -> Result<PublicKey> {
     Ok(public)
 }
 
-type KeyRow = (String, String, [u8; 32], usize, Vec<u8>, [u8; 32]);
+type KeyRow = (
+    String,
+    String,
+    [u8; 32],
+    usize,
+    Vec<u8>,
+    [u8; 32],
+    Output,
+    Option<i64>,
+);
 
-const SETTINGS: &str = "name,issuer_name,directory_url,ca_pem,daily_cap,rate,notice_hours,cutoff";
+const SETTINGS: &str =
+    "name,issuer_name,directory_url,ca_pem,daily_cap,rate,notice_hours,cutoff,output,expires";
+
+fn read_output(row: &rusqlite::Row<'_>, col: usize) -> rusqlite::Result<Output> {
+    Output::parse(&row.get::<_, String>(col)?).ok_or(rusqlite::Error::InvalidQuery)
+}
 
 fn settings(row: &rusqlite::Row<'_>) -> rusqlite::Result<SourceSettings> {
     Ok(SourceSettings {
@@ -437,7 +579,19 @@ fn settings(row: &rusqlite::Row<'_>) -> rusqlite::Result<SourceSettings> {
         rate: usize::from(row.get::<_, u8>(5)?),
         notice_hours: row.get(6)?,
         cutoff: row.get(7)?,
+        output: read_output(row, 8)?,
+        expires: row.get(9)?,
     })
+}
+
+fn get_settings(db: &Connection, name: &str) -> Result<Option<SourceSettings>> {
+    Ok(db
+        .query_row(
+            &format!("SELECT {SETTINGS} FROM sources WHERE name=?1"),
+            [name],
+            settings,
+        )
+        .optional()?)
 }
 
 fn prune(tx: &Transaction<'_>, now: i64) -> Result<usize> {
@@ -459,15 +613,21 @@ fn source_key(row: &rusqlite::Row<'_>) -> rusqlite::Result<KeyRow> {
         usize::from(row.get::<_, u8>(3)?),
         row.get(4)?,
         row.get(5)?,
+        read_output(row, 6)?,
+        row.get(7)?,
     ))
 }
 
-fn decode_key((name, issuer_name, epoch, rate, spki, key_id): KeyRow) -> Result<SourceKey> {
+fn decode_key(
+    (name, issuer_name, epoch, rate, spki, key_id, output, expires): KeyRow,
+) -> Result<SourceKey> {
     Ok(SourceKey {
         name,
         issuer_name,
         epoch,
         rate,
+        output,
+        expires,
         public: checked_key(&spki, &key_id)?,
     })
 }
@@ -476,8 +636,9 @@ impl Exchange {
     pub(crate) fn start_followers(
         self: &std::sync::Arc<Self>,
         notice: u64,
+        issuer_name: String,
     ) -> tokio::task::JoinHandle<()> {
-        tokio::spawn(self.clone().follow_sources(notice))
+        tokio::spawn(self.clone().follow_sources(notice, issuer_name))
     }
 
     pub fn open(dir: &Path) -> Result<Self> {
@@ -504,6 +665,7 @@ impl Exchange {
                 let id: [u8; 32] = r.get(1)?;
                 checked_key(&spki, &id)?;
             }
+            trust::load(&tx)?;
         }
         tx.commit()?;
         Ok(Self {
@@ -580,13 +742,13 @@ impl Exchange {
             return Ok(None);
         }
         let changed = tx.execute(
-            "INSERT INTO sources(name,issuer_name,directory_url,ca_pem,daily_cap,rate,output,epoch,active,notice_hours,cutoff)
-             VALUES(?1,?2,?3,?4,?5,?6,'ordinary',?7,1,?8,?9)
+            "INSERT INTO sources(name,issuer_name,directory_url,ca_pem,daily_cap,rate,output,expires,epoch,active,notice_hours,cutoff)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,1,?10,?11)
              ON CONFLICT(name) DO UPDATE SET issuer_name=excluded.issuer_name,
              directory_url=excluded.directory_url,ca_pem=excluded.ca_pem,daily_cap=excluded.daily_cap,
              rate=excluded.rate,epoch=excluded.epoch,active=1,notice_hours=excluded.notice_hours,
-             cutoff=excluded.cutoff WHERE sources.active=0",
-            params![source.name, source.issuer_name, source.directory_url, source.ca_pem, source.cap, source.rate as u8, epoch, source.notice_hours, source.cutoff],
+              output=excluded.output,expires=excluded.expires,cutoff=excluded.cutoff WHERE sources.active=0",
+             params![source.name, source.issuer_name, source.directory_url, source.ca_pem, source.cap, source.rate as u8, source.output.to_string(), source.expires, epoch, source.notice_hours, source.cutoff],
         )?;
         if changed == 0 {
             return Ok(None);
@@ -607,65 +769,58 @@ impl Exchange {
             "DELETE FROM source_observations WHERE source=?1 AND (?3 OR key_id=?2)",
             params![source.name, id, !same_issuer],
         )?;
+        trust::append(&tx)?;
         tx.commit()?;
         self.changed.send_replace(());
         Ok(Some(id))
     }
 
     pub fn set(&self, name: &str, changes: &SourceChanges) -> Result<bool> {
-        let SourceChanges {
-            cap,
-            rate,
-            notice_hours,
-            cutoff,
-        } = *changes;
-        if !valid_name(name)
-            || (cap.is_none() && rate.is_none() && notice_hours.is_none() && cutoff.is_none())
-            || cap.is_some_and(|v| !valid_cap(v))
-            || rate.is_some_and(|v| !valid_rate(v))
-            || notice_hours.is_some_and(|v| !valid_notice_hours(v))
-            || cutoff.flatten().is_some_and(|at| at < 0)
-        {
+        if !valid_name(name) {
             return Ok(false);
         }
         let mut db = self.db()?;
         let tx = begin(&mut db)?;
-        let changed = tx.execute(
-            "UPDATE sources SET daily_cap=COALESCE(?2,daily_cap),rate=COALESCE(?3,rate),
-             notice_hours=COALESCE(?4,notice_hours),cutoff=CASE WHEN ?5 THEN ?6 ELSE cutoff END
+        let Some(mut source) = get_settings(&tx, name)? else {
+            return Ok(false);
+        };
+        if !changes.apply(&mut source) {
+            return Ok(false);
+        }
+        tx.execute(
+            "UPDATE sources SET daily_cap=?2,rate=?3,notice_hours=?4,cutoff=?5,output=?6,expires=?7
              WHERE name=?1",
             params![
                 name,
-                cap,
-                rate.map(|rate| rate as u8),
-                notice_hours,
-                cutoff.is_some(),
-                cutoff.flatten()
+                source.cap,
+                source.rate as u8,
+                source.notice_hours,
+                source.cutoff,
+                source.output.to_string(),
+                source.expires,
             ],
         )?;
+        trust::append(&tx)?;
         tx.commit()?;
-        if changed == 1 && (notice_hours.is_some() || cutoff.is_some()) {
+        if changes.notice_hours.is_some() || changes.cutoff.is_some() || changes.rate.is_some() {
             self.changed.send_replace(());
         }
-        Ok(changed == 1)
+        Ok(true)
     }
 
     pub fn settings(&self, name: &str) -> Result<Option<SourceSettings>> {
         let db = self.db()?;
         require_plain_schema(&db)?;
-        Ok(db
-            .query_row(
-                &format!("SELECT {SETTINGS} FROM sources WHERE name=?1"),
-                [name],
-                settings,
-            )
-            .optional()?)
+        get_settings(&db, name)
     }
 
     pub fn remove(&self, name: &str) -> Result<bool> {
         let mut db = self.db()?;
         let tx = begin(&mut db)?;
         let changed = tx.execute("UPDATE sources SET active=0 WHERE name=?1", [name])?;
+        if changed == 1 {
+            trust::append(&tx)?;
+        }
         tx.commit()?;
         self.changed.send_replace(());
         Ok(changed == 1)
@@ -675,7 +830,7 @@ impl Exchange {
         let db = self.db()?;
         require_plain_schema(&db)?;
         let mut statement = db.prepare(
-            "SELECT s.name,s.issuer_name,s.daily_cap,COALESCE(u.used,0),s.rate,s.active,s.notice_hours,s.cutoff
+            "SELECT s.name,s.issuer_name,s.daily_cap,COALESCE(u.used,0),s.rate,s.active,s.notice_hours,s.cutoff,s.output,s.expires
              FROM sources s LEFT JOIN usage u ON u.source=s.name AND u.day=?1 ORDER BY s.name",
         )?;
         let rows = statement.query_map([now.div_euclid(DAY)], |r| {
@@ -688,6 +843,8 @@ impl Exchange {
                 active: r.get(5)?,
                 notice_hours: r.get(6)?,
                 cutoff: r.get(7)?,
+                output: read_output(r, 8)?,
+                expires: r.get(9)?,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -700,7 +857,7 @@ impl Exchange {
         let db = self.db()?;
         require_plain_schema(&db)?;
         db.query_row(
-            "SELECT s.name,s.issuer_name,s.epoch,s.rate,k.spki,k.key_id
+            "SELECT s.name,s.issuer_name,s.epoch,s.rate,k.spki,k.key_id,s.output,s.expires
              FROM sources s JOIN source_keys k ON k.source=s.name
               WHERE s.name=?1 AND s.active=1 AND k.retired_at IS NULL AND k.usable_at<=?2
               AND k.starts_at<=?2 AND (s.cutoff IS NULL OR k.starts_at<s.cutoff)
@@ -718,7 +875,7 @@ impl Exchange {
         let db = self.db()?;
         require_plain_schema(&db)?;
         let mut statement = db.prepare(
-            "SELECT s.name,s.issuer_name,s.epoch,s.rate,k.spki,k.key_id
+            "SELECT s.name,s.issuer_name,s.epoch,s.rate,k.spki,k.key_id,s.output,s.expires
              FROM source_keys k JOIN sources s ON k.source=s.name
              WHERE k.key_id=?1 AND s.active=1 AND k.retired_at IS NULL AND k.usable_at<=?2
              AND k.starts_at<=?2 AND (s.cutoff IS NULL OR k.starts_at<s.cutoff)
@@ -752,10 +909,10 @@ impl Exchange {
         let mut db = self.db()?;
         let tx = begin(&mut db)?;
         // A source can change while signature verification runs. Re-check the precise epoch,
-        // key and current rate in the transaction that will make the spend durable.
-        let policy: Option<(i64, u8)> = tx
+        // key, output and current rate in the transaction that will make the spend durable.
+        let policy = tx
             .query_row(
-                "SELECT s.daily_cap,s.rate FROM sources s JOIN source_keys k ON k.source=s.name
+                "SELECT s.daily_cap,s.rate,s.output,s.expires FROM sources s JOIN source_keys k ON k.source=s.name
              WHERE s.name=?1 AND s.active=1 AND s.epoch=?2 AND k.key_id=?3
               AND k.retired_at IS NULL AND k.usable_at<=?4 AND k.starts_at<=?4
               AND (s.cutoff IS NULL OR k.starts_at<s.cutoff)
@@ -767,12 +924,15 @@ impl Exchange {
                     now,
                     retirement_threshold(now)
                 ],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, u8>(1)?, read_output(r, 2)?, r.get::<_, Option<i64>>(3)?)),
             )
             .optional()?;
-        let Some((cap, rate)) = policy else {
+        let Some((cap, rate, output, expires)) = policy else {
             return Ok(Spend::Forbidden);
         };
+        if output != source.output || expires != source.expires {
+            return Ok(Spend::Policy);
+        }
         if count == 0 || count > usize::from(rate) {
             return Ok(Spend::Rate);
         }
@@ -873,6 +1033,8 @@ pub(crate) mod tests {
             directory_url: "https://source.test/directory".into(),
             cap,
             rate,
+            output: Output::Ordinary,
+            expires: None,
             ca_pem: None,
             notice_hours: None,
             cutoff: None,
@@ -892,7 +1054,7 @@ pub(crate) mod tests {
         let store = Exchange::open(path).unwrap();
         assert!(Exchange::open(path).is_err());
         let db = store.db().unwrap();
-        let insert = "INSERT INTO sources VALUES(?1,'source.test','https://source.test/directory',NULL,?2,?3,'ordinary',?4,1,NULL,NULL)";
+        let insert = "INSERT INTO sources VALUES(?1,'source.test','https://source.test/directory',NULL,?2,?3,'ordinary',NULL,?4,1,NULL,NULL)";
         for (name, cap, rate, epoch) in [
             ("-alpha", 1, 1, 32),
             ("a\0b", 1, 1, 32),
@@ -918,12 +1080,15 @@ pub(crate) mod tests {
         drop(store);
         assert_eq!(Exchange::open(path).err().unwrap().to_string(), V1_REFUSAL);
         let db = Connection::open(path.join(DB)).unwrap();
-        db.execute_batch("PRAGMA user_version=2; CREATE VIEW unexpected AS SELECT * FROM sources")
+        db.execute_batch("PRAGMA user_version=2").unwrap();
+        assert_eq!(Exchange::open(path).err().unwrap().to_string(), V2_REFUSAL);
+        db.execute_batch("PRAGMA user_version=3; CREATE VIEW unexpected AS SELECT * FROM sources")
             .unwrap();
         assert!(Exchange::open(path).is_err());
         db.execute_batch("DROP VIEW unexpected").unwrap();
         let _tx = db.unchecked_transaction().unwrap();
-        db.execute("INSERT INTO sources VALUES('alpha','source.test','https://source.test/directory',NULL,1,1,'ordinary',zeroblob(32),1,NULL,NULL)", []).unwrap();
+        db.execute(insert, params!["alpha", 1, 1, [0u8; 32]])
+            .unwrap();
         assert!(
             Exchange::open(path).is_err(),
             "external writer holds the SQLite lock"

@@ -8,7 +8,7 @@ use freebird_privacy_pass_service::{
     config::{self, Config, Roles, Settings},
     control::{self, ControlListener},
     credit_spend::{self, CreditDb},
-    exchange::{self, Exchange, SourceSettings},
+    exchange::{self, Exchange, Output, SourceSettings},
     follow::{self, Follower},
     issuer::{self, Issuer, LiveSeries},
     key_status::{self, StatusRow},
@@ -44,8 +44,8 @@ Usage:
   freebird-privacy-pass-service app-revoke <issuer-state-dir> <name>
   freebird-privacy-pass-service app-cap <issuer-state-dir> <name> <daily-cap>
   freebird-privacy-pass-service app-list <issuer-state-dir>
-  freebird-privacy-pass-service exchange-add <issuer-state-dir> <name> <source-issuer-name> <directory-url> <daily-cap> [--ca <pem-file>] [--rate <n>] [--notice-hours <n>] [--cutoff <unix>|none]
-  freebird-privacy-pass-service exchange-set <issuer-state-dir> <name> [--cap <n>] [--rate <n>] [--notice-hours <n>] [--cutoff <unix>|none]
+  freebird-privacy-pass-service exchange-add <issuer-state-dir> <name> <source-issuer-name> <directory-url> <daily-cap> [--ca <pem-file>] [--rate <n>] [--notice-hours <n>] [--cutoff <unix>|none] [--output ordinary|scoped:<scope>|credit] [--expires <unix>|none] [--allow-amplification]
+  freebird-privacy-pass-service exchange-set <issuer-state-dir> <name> [--cap <n>] [--rate <n>] [--notice-hours <n>] [--cutoff <unix>|none] [--output ordinary|scoped:<scope>|credit] [--expires <unix>|none] [--allow-amplification]
   freebird-privacy-pass-service exchange-remove <issuer-state-dir> <name>
   freebird-privacy-pass-service exchange-list <issuer-state-dir>
   freebird-privacy-pass-service recover-issuer-admission <issuer-state-dir>
@@ -200,6 +200,7 @@ fn surface(error: &anyhow::Error, generic: &'static str) -> &'static str {
         ORIGIN_V1 => ORIGIN_V1,
         ORIGIN_V2 => ORIGIN_V2,
         exchange::V1_REFUSAL => exchange::V1_REFUSAL,
+        exchange::V2_REFUSAL => exchange::V2_REFUSAL,
         _ => generic,
     }
 }
@@ -692,10 +693,25 @@ async fn serve_issuer(run: IssuerRun<'_>) -> Result<()> {
     };
     let issuer = if exchange_on {
         let exchange = Exchange::open(dir).map_err(|error| surface(&error, EXCHANGE_STATE))?;
+        let notice_hours = u16::try_from(run.key_notice / HOUR).map_err(|_| EXCHANGE_STATE)?;
+        exchange
+            .record_issuer(run.name, notice_hours)
+            .map_err(|_| EXCHANGE_STATE)?;
         let now = i64::try_from(now).map_err(|_| "invalid system clock")?;
         for source in exchange.list(now).map_err(|_| EXCHANGE_STATE)? {
             if source.rate > run.batch_size {
                 eprintln!("warning: an exchange source's rate exceeds the issuer's batch_size");
+            }
+            if !source.output.supported(
+                source.expires,
+                metadata_on,
+                run.max_token_lifetime_hours,
+                run.credit_amount > 0,
+            ) {
+                eprintln!(
+                    "warning: the Issuer cannot serve the exchange output configured for {}",
+                    source.name
+                );
             }
         }
         issuer.with_exchange(exchange)
@@ -1852,82 +1868,107 @@ async fn run(args: &[String]) -> Result<()> {
                 directory_url: url.clone(),
                 cap: control::parse_exchange_cap(cap).ok_or(control::EXCHANGE_ERROR)?,
                 rate: 1,
+                output: Output::Ordinary,
+                expires: None,
                 ca_pem: None,
                 notice_hours: None,
                 cutoff: None,
             };
             let mut have_rate = false;
             let mut have_cutoff = false;
-            for option in options.chunks(2) {
-                match option {
-                    [flag, path] if flag == "--ca" && source.ca_pem.is_none() => {
+            let mut have_output = false;
+            let mut have_expiry = false;
+            let mut allow = false;
+            let mut options = options.iter();
+            while let Some(flag) = options.next() {
+                if flag == "--allow-amplification" && !allow {
+                    allow = true;
+                    continue;
+                }
+                let value = options.next().ok_or(control::EXCHANGE_ERROR)?;
+                match (flag.as_str(), value) {
+                    ("--ca", path) if source.ca_pem.is_none() => {
                         source.ca_pem = Some(read_exchange_ca(Path::new(path))?);
                     }
-                    [flag, rate] if flag == "--rate" && !have_rate => {
+                    ("--rate", rate) if !have_rate => {
                         source.rate =
                             control::parse_exchange_rate(rate).ok_or(control::EXCHANGE_ERROR)?;
                         have_rate = true;
                     }
-                    [flag, value] if flag == "--notice-hours" && source.notice_hours.is_none() => {
+                    ("--notice-hours", value) if source.notice_hours.is_none() => {
                         source.notice_hours = Some(
                             control::parse_exchange_notice(value).ok_or(control::EXCHANGE_ERROR)?,
                         );
                     }
-                    [flag, value] if flag == "--cutoff" && !have_cutoff => {
+                    ("--cutoff", value) if !have_cutoff => {
                         source.cutoff =
                             control::parse_exchange_cutoff(value).ok_or(control::EXCHANGE_ERROR)?;
                         have_cutoff = true;
                     }
+                    ("--output", value) if !have_output => {
+                        source.output = Output::parse(value).ok_or(control::EXCHANGE_ERROR)?;
+                        have_output = true;
+                    }
+                    ("--expires", value) if !have_expiry => {
+                        source.expires =
+                            control::parse_exchange_expiry(value).ok_or(control::EXCHANGE_ERROR)?;
+                        have_expiry = true;
+                    }
                     _ => return Err(control::EXCHANGE_ERROR),
                 }
             }
-            if !source.valid() {
+            if !source.valid() || (have_expiry && !matches!(source.output, Output::Scoped(_))) {
                 return Err(control::EXCHANGE_ERROR);
             }
-            let id = control::exchange_add(Path::new(dir), source).await?;
+            let id = control::exchange_add(Path::new(dir), source, allow).await?;
             print_exchange(&id)
         }
         [command, dir, name, options @ ..] if command == "exchange-set" => {
             if !app_admission::valid_name(name) || options.is_empty() {
                 return Err(control::EXCHANGE_ERROR);
             }
-            let (mut cap, mut rate, mut notice, mut cutoff) = ("-", "-", "-", "-");
-            for option in options.chunks(2) {
-                match option {
-                    [flag, value]
-                        if flag == "--cap"
-                            && cap == "-"
-                            && control::parse_exchange_cap(value).is_some() =>
-                    {
+            let (mut cap, mut rate, mut notice, mut cutoff, mut output, mut expires) =
+                ("-", "-", "-", "-", "-", "-");
+            let mut allow = false;
+            let mut options = options.iter();
+            while let Some(flag) = options.next() {
+                if flag == "--allow-amplification" && !allow {
+                    allow = true;
+                    continue;
+                }
+                let value = options.next().ok_or(control::EXCHANGE_ERROR)?;
+                match flag.as_str() {
+                    "--cap" if cap == "-" && control::parse_exchange_cap(value).is_some() => {
                         cap = value
                     }
-                    [flag, value]
-                        if flag == "--rate"
-                            && rate == "-"
-                            && control::parse_exchange_rate(value).is_some() =>
-                    {
+                    "--rate" if rate == "-" && control::parse_exchange_rate(value).is_some() => {
                         rate = value
                     }
-                    [flag, value]
-                        if flag == "--notice-hours"
-                            && notice == "-"
-                            && control::parse_exchange_notice(value).is_some() =>
+                    "--notice-hours"
+                        if notice == "-" && control::parse_exchange_notice(value).is_some() =>
                     {
                         notice = value
                     }
-                    [flag, value]
-                        if flag == "--cutoff"
-                            && cutoff == "-"
-                            && control::parse_exchange_cutoff(value).is_some() =>
+                    "--cutoff"
+                        if cutoff == "-" && control::parse_exchange_cutoff(value).is_some() =>
                     {
                         cutoff = value
+                    }
+                    "--output" if output == "-" && Output::parse(value).is_some() => output = value,
+                    "--expires"
+                        if expires == "-" && control::parse_exchange_expiry(value).is_some() =>
+                    {
+                        expires = value
                     }
                     _ => return Err(control::EXCHANGE_ERROR),
                 }
             }
             let reply = control::exchange_command(
                 Path::new(dir),
-                &format!("exchange-set {name} {cap} {rate} {notice} {cutoff}\n"),
+                &format!(
+                    "exchange-set {name} {cap} {rate} {notice} {cutoff} {output} {expires} {}\n",
+                    u8::from(allow)
+                ),
             )
             .await?;
             print_exchange(&reply)

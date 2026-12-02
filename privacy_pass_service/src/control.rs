@@ -6,7 +6,7 @@ use crate::app_admission::{
     self, AppClients, AppRow, ExpiryRefusal, ScopedError, ScopedPolicy, MAX_DAILY_CAP,
 };
 use crate::config::PublicName;
-use crate::exchange::{self, Evidence, Exchange, SourceChanges, SourceSettings, Start};
+use crate::exchange::{self, Evidence, Exchange, Output, SourceChanges, SourceSettings, Start};
 use crate::issuer::{
     Issuer, LiveError, LiveSeries, CREDIT_NOT_BOUNDARY, CREDIT_OFF, CREDIT_STATUS_UNREADABLE,
     METADATA_OFF, METADATA_STATUS_UNREADABLE, RELOAD_FAILED,
@@ -35,8 +35,9 @@ const REQUEST: &[u8] = b"provision\n";
 /// Caps request reads at 256 bytes: the longest `app-add` line is 80 bytes including its newline, and a
 /// `provision-scoped` line can carry a 128-byte scope, a space, and an expiry.
 const REQUEST_LIMIT: usize = 256;
-/// Only exchange-add needs the larger bound, for its encoded CA and fetched public key.
+/// Exchange-add carries an encoded CA and a fetched public key.
 const EXCHANGE_ADD_LIMIT: usize = 16 * 1024;
+const EXCHANGE_SET_LIMIT: usize = 512;
 /// Caps reply reads at 65,536 bytes, enough for an `app-list` reply with all 256 rows.
 const RESPONSE_LIMIT: u64 = 65_536;
 const ERROR: &str = "error\n";
@@ -48,7 +49,14 @@ pub const APP_ERROR: &str =
 pub const EXCHANGE_ERROR: &str =
     "exchange command failed; check arguments and state, and the running issuer's batch_size";
 const HISTORY_WARNING: &str = "warning: the exchange source serves no valid key history\n";
-const EXCHANGE_HISTORY_WAIT: Duration = Duration::from_secs(15);
+const AMPLIFICATION_NOTE: &str =
+    "note: no valid exchange trust list available for the amplification check\n";
+const AMPLIFICATION_REFUSAL: &str =
+    "direct exchange cycle can amplify tokens; pass --allow-amplification to proceed";
+const AMPLIFICATION_OFFLINE: &str =
+    "the offline exchange store does not know this Issuer's name; run while the Issuer serves or pass --allow-amplification";
+const OUTPUT_REFUSAL: &str = "the running Issuer cannot serve this exchange output";
+const EXCHANGE_NETWORK_WAIT: Duration = Duration::from_secs(30);
 pub const SCOPE_ARGUMENT: &str = "--scope must be 1 to 128 visible ASCII characters with no spaces";
 pub const EXPIRES_ARGUMENT: &str =
     "--expires must be a nonzero whole hour as Unix seconds, such as 1798761600";
@@ -374,15 +382,25 @@ enum ExchangeCommand {
         settings: SourceSettings,
         spki: Vec<u8>,
         start: Start,
+        allow_amplification: bool,
     },
     Set {
         name: String,
         changes: SourceChanges,
+        allow_amplification: bool,
     },
     Remove {
         name: String,
     },
     List,
+}
+
+pub(crate) struct LiveExchangePolicy {
+    pub max_rate: usize,
+    pub metadata: bool,
+    pub max_lifetime: u64,
+    pub credit: bool,
+    pub issuer_name: String,
 }
 
 pub fn parse_exchange_rate(text: &str) -> Option<usize> {
@@ -412,18 +430,33 @@ pub fn parse_exchange_cutoff(text: &str) -> Option<Option<i64>> {
     }
 }
 
+pub fn parse_exchange_expiry(text: &str) -> Option<Option<i64>> {
+    if text == "none" {
+        Some(None)
+    } else {
+        i64::try_from(app_admission::parse_expiry(text)?)
+            .ok()
+            .map(Some)
+    }
+}
+
 fn number<T: ToString>(value: Option<T>, empty: &str) -> String {
     value.map_or_else(|| empty.to_owned(), |value| value.to_string())
 }
 
-fn exchange_add_request(settings: &SourceSettings, spki: &[u8], start: Start) -> String {
+fn exchange_add_request(
+    settings: &SourceSettings,
+    spki: &[u8],
+    start: Start,
+    allow_amplification: bool,
+) -> String {
     let ca = settings
         .ca_pem
         .as_deref()
         .map_or_else(|| "-".to_owned(), Base64UrlUnpadded::encode_string);
     let public = Base64UrlUnpadded::encode_string(spki);
     format!(
-        "exchange-add {} {} {} {} {} {} {} {} {} {public} {ca}\n",
+        "exchange-add {} {} {} {} {} {} {} {} {} {public} {ca} {} {} {}\n",
         settings.name,
         settings.issuer_name,
         settings.directory_url,
@@ -433,16 +466,24 @@ fn exchange_add_request(settings: &SourceSettings, spki: &[u8], start: Start) ->
         number(settings.cutoff, "none"),
         start.at,
         start.evidence.label(),
+        settings.output,
+        number(settings.expires, "none"),
+        u8::from(allow_amplification),
     )
 }
 
-fn parse_exchange(request: &[u8]) -> Option<ExchangeCommand> {
-    let limit = if request.starts_with(b"exchange-add ") {
+fn request_limit(request: &[u8]) -> usize {
+    if request.starts_with(b"exchange-add ") {
         EXCHANGE_ADD_LIMIT
+    } else if request.starts_with(b"exchange-set ") {
+        EXCHANGE_SET_LIMIT
     } else {
         REQUEST_LIMIT
-    };
-    if request.len() > limit {
+    }
+}
+
+fn parse_exchange(request: &[u8]) -> Option<ExchangeCommand> {
+    if request.len() > request_limit(request) {
         return None;
     }
     let line = std::str::from_utf8(request.strip_suffix(b"\n")?).ok()?;
@@ -457,15 +498,23 @@ fn parse_exchange(request: &[u8]) -> Option<ExchangeCommand> {
             parse(text).map(Some)
         }
     }
+    let override_flag = |text: &str| match text {
+        "0" => Some(false),
+        "1" => Some(true),
+        _ => None,
+    };
     let fields: Vec<_> = line.split(' ').collect();
     match fields.as_slice() {
-        ["exchange-add", source, issuer, url, cap, rate, notice, cutoff, at, evidence, spki, ca] => {
+        ["exchange-add", source, issuer, url, cap, rate, notice, cutoff, at, evidence, spki, ca, output, expires, allow] =>
+        {
             let settings = SourceSettings {
                 name: name(source)?,
                 issuer_name: (*issuer).to_owned(),
                 directory_url: (*url).to_owned(),
                 cap: parse_exchange_cap(cap)?,
                 rate: parse_exchange_rate(rate)?,
+                output: Output::parse(output)?,
+                expires: parse_exchange_expiry(expires)?,
                 notice_hours: optional(notice, parse_exchange_notice)?,
                 cutoff: parse_exchange_cutoff(cutoff)?,
                 ca_pem: if *ca == "-" {
@@ -484,10 +533,11 @@ fn parse_exchange(request: &[u8]) -> Option<ExchangeCommand> {
                     at: parse_unsigned_seconds(at)?,
                     evidence: Evidence::parse(evidence)?,
                 },
+                allow_amplification: override_flag(allow)?,
             })
         }
-        ["exchange-set", source, cap, rate, notice, cutoff]
-            if [*cap, *rate, *notice, *cutoff] != ["-"; 4] =>
+        ["exchange-set", source, cap, rate, notice, cutoff, output, expires, allow]
+            if [*cap, *rate, *notice, *cutoff, *output, *expires] != ["-"; 6] =>
         {
             Some(ExchangeCommand::Set {
                 name: name(source)?,
@@ -496,7 +546,10 @@ fn parse_exchange(request: &[u8]) -> Option<ExchangeCommand> {
                     rate: optional(rate, parse_exchange_rate)?,
                     notice_hours: optional(notice, parse_exchange_notice)?,
                     cutoff: optional(cutoff, parse_exchange_cutoff)?,
+                    output: optional(output, Output::parse)?,
+                    expires: optional(expires, parse_exchange_expiry)?,
                 },
+                allow_amplification: override_flag(allow)?,
             })
         }
         ["exchange-remove", source] => Some(ExchangeCommand::Remove {
@@ -507,24 +560,18 @@ fn parse_exchange(request: &[u8]) -> Option<ExchangeCommand> {
     }
 }
 
-fn run_exchange(
-    store: &Exchange,
-    command: &ExchangeCommand,
-    now: i64,
-    max_rate: usize,
-) -> Option<String> {
+fn run_exchange(store: &Exchange, command: &ExchangeCommand, now: i64) -> Option<String> {
     match command {
         ExchangeCommand::Add {
             settings,
             spki,
             start,
-        } if settings.rate <= max_rate => {
+            ..
+        } => {
             let id = store.add(settings, spki, *start, now).ok()??;
             Some(format!("ok {}\n", key_status::public_id(&id)))
         }
-        ExchangeCommand::Set { name, changes }
-            if changes.rate.is_none_or(|rate| rate <= max_rate) =>
-        {
+        ExchangeCommand::Set { name, changes, .. } => {
             store.set(name, changes).ok()?.then(|| "ok\n".to_owned())
         }
         ExchangeCommand::Remove { name } => store.remove(name).ok()?.then(|| "ok\n".to_owned()),
@@ -535,49 +582,134 @@ fn run_exchange(
                 let state = if row.active { "active" } else { "removed" };
                 writeln!(
                     result,
-                    "source {} {} {} {} {} ordinary {state} {} {}",
+                    "source {} {} {} {} {} {} {state} {} {} {}",
                     row.name,
                     row.issuer_name,
                     row.cap,
                     row.used,
                     row.rate,
+                    row.output,
                     number(row.notice_hours, "default"),
                     number(row.cutoff, "-"),
+                    number(row.expires, "-"),
                 )
                 .ok()?;
             }
             result.push_str("end\n");
             Some(result)
         }
-        _ => None,
+    }
+}
+
+async fn amplification_note(
+    source: &SourceSettings,
+    issuer_name: Option<&str>,
+    allow: bool,
+) -> Result<&'static str, &'static str> {
+    if source.rate <= 1 {
+        return Ok("");
+    }
+    let Some(issuer_name) = issuer_name else {
+        return if allow {
+            Ok(AMPLIFICATION_NOTE)
+        } else {
+            Err(AMPLIFICATION_OFFLINE)
+        };
+    };
+    match source.check_amplification(issuer_name).await {
+        Ok(true) if !allow => Err(AMPLIFICATION_REFUSAL),
+        Ok(_) => Ok(""),
+        Err(_) => Ok(AMPLIFICATION_NOTE),
     }
 }
 
 async fn execute_exchange(
     store: Arc<Exchange>,
     command: ExchangeCommand,
-    max_rate: usize,
-) -> Option<String> {
-    let (mut reply, check_history) = tokio::task::spawn_blocking(move || {
-        let now = app_admission::now_seconds()?;
-        let reply = run_exchange(&store, &command, now, max_rate)?;
-        let source = match command {
-            ExchangeCommand::Set { name, changes } if changes.cutoff.flatten().is_some() => {
-                store.settings(&name).ok()?
+    live: Option<LiveExchangePolicy>,
+) -> Result<String, &'static str> {
+    let store_for_checks = store.clone();
+    let (command, check) = tokio::task::spawn_blocking(move || {
+        let (source, allow) = match &command {
+            ExchangeCommand::Add {
+                settings,
+                allow_amplification,
+                ..
+            } => {
+                if live
+                    .as_ref()
+                    .is_some_and(|policy| settings.rate > policy.max_rate)
+                {
+                    return Err(EXCHANGE_ERROR);
+                }
+                (settings.clone(), *allow_amplification)
             }
-            _ => None,
+            ExchangeCommand::Set {
+                name,
+                changes,
+                allow_amplification,
+            } => {
+                if live
+                    .as_ref()
+                    .is_some_and(|policy| changes.rate.is_some_and(|rate| rate > policy.max_rate))
+                {
+                    return Err(EXCHANGE_ERROR);
+                }
+                let mut source = store_for_checks
+                    .settings(name)
+                    .map_err(|_| EXCHANGE_ERROR)?
+                    .ok_or(EXCHANGE_ERROR)?;
+                if !changes.apply(&mut source) {
+                    return Err(EXCHANGE_ERROR);
+                }
+                (source, *allow_amplification)
+            }
+            _ => return Ok((command, None)),
         };
-        Some((reply, source))
+        if live.as_ref().is_some_and(|policy| {
+            !source.output.supported(
+                source.expires,
+                policy.metadata,
+                policy.max_lifetime,
+                policy.credit,
+            )
+        }) {
+            return Err(OUTPUT_REFUSAL);
+        }
+        let issuer_name = if source.rate <= 1 {
+            None
+        } else if let Some(policy) = live {
+            Some(policy.issuer_name)
+        } else {
+            store_for_checks.issuer_name().map_err(|_| EXCHANGE_ERROR)?
+        };
+        let check_history = matches!(&command, ExchangeCommand::Set { changes, .. }
+            if changes.cutoff.flatten().is_some());
+        Ok((command, Some((source, allow, issuer_name, check_history))))
     })
     .await
-    .ok()
-    .flatten()?;
-    if let Some(source) = check_history {
+    .map_err(|_| EXCHANGE_ERROR)??;
+    let note = if let Some((source, allow, name, _)) = &check {
+        amplification_note(source, name.as_deref(), *allow).await?
+    } else {
+        ""
+    };
+    // The live listener serializes management connections; the offline store holds its
+    // exclusive lock, so no other management command can change the checked settings.
+    let mut reply = tokio::task::spawn_blocking(move || {
+        let now = app_admission::now_seconds()?;
+        run_exchange(&store, &command, now)
+    })
+    .await
+    .map_err(|_| EXCHANGE_ERROR)?
+    .ok_or(EXCHANGE_ERROR)?;
+    if let Some((source, _, _, true)) = check {
         if !source.has_history().await {
             reply.push_str(HISTORY_WARNING);
         }
     }
-    Some(reply)
+    reply.push_str(note);
+    Ok(reply)
 }
 
 /// Stops after a chunk contains a newline or after the command's byte limit.
@@ -586,8 +718,9 @@ async fn read_request(stream: &mut UnixStream) -> io::Result<Vec<u8>> {
     let mut length = 0;
     loop {
         if length == buffer.len() {
-            if length == REQUEST_LIMIT && buffer.starts_with(b"exchange-add ") {
-                buffer.resize(EXCHANGE_ADD_LIMIT, 0);
+            let limit = request_limit(&buffer);
+            if length < limit {
+                buffer.resize(limit, 0);
             } else {
                 break;
             }
@@ -634,12 +767,15 @@ async fn respond(
         };
     }
     if let Some(command) = parse_exchange(&request) {
-        let Some((exchange, batch_size)) = keys.and_then(|issuer| issuer.exchange_policy()) else {
+        let Some((exchange, policy)) = keys.and_then(|issuer| issuer.exchange_policy()) else {
             return ERROR.to_owned();
         };
-        return execute_exchange(exchange, command, batch_size)
-            .await
-            .unwrap_or_else(|| ERROR.to_owned());
+        return match execute_exchange(exchange, command, Some(policy)).await {
+            Ok(reply) => reply,
+            Err(AMPLIFICATION_REFUSAL) => "amplification\n".to_owned(),
+            Err(OUTPUT_REFUSAL) => "unsupported-output\n".to_owned(),
+            Err(_) => ERROR.to_owned(),
+        };
     }
     let (Some(apps), Some(command)) = (apps, parse_app(&request)) else {
         return ERROR.to_owned();
@@ -786,7 +922,7 @@ fn valid_exchange_response(command: &ExchangeCommand, text: &str) -> bool {
                     return false;
                 };
                 let fields: Vec<_> = line.split(' ').collect();
-                let ["source", name, issuer_name, cap, used, rate, "ordinary", state, notice, cutoff] =
+                let ["source", name, issuer_name, cap, used, rate, output, state, notice, cutoff, expires] =
                     fields.as_slice()
                 else {
                     return false;
@@ -795,7 +931,10 @@ fn valid_exchange_response(command: &ExchangeCommand, text: &str) -> bool {
                     && PublicName::parse(issuer_name).is_ok()
                     && parse_exchange_cap(cap).is_some()
                     && (*used == "0" || parse_exchange_cap(used).is_some())
-                    && parse_exchange_rate(rate).is_some()
+                    && parse_exchange_rate(rate).zip(Output::parse(output)).is_some_and(|(rate, output)| {
+                        (*expires == "-" || parse_exchange_expiry(expires).flatten().is_some())
+                            && output.valid_policy(rate, parse_exchange_expiry(expires).flatten())
+                    })
                     && matches!(*state, "active" | "removed")
                     && (*notice == "default" || parse_exchange_notice(notice).is_some())
                     && (*cutoff == "-" || parse_unsigned_seconds(cutoff).is_some())
@@ -804,7 +943,11 @@ fn valid_exchange_response(command: &ExchangeCommand, text: &str) -> bool {
     }
 }
 
-pub async fn exchange_add(dir: &Path, settings: SourceSettings) -> Result<String, &'static str> {
+pub async fn exchange_add(
+    dir: &Path,
+    settings: SourceSettings,
+    allow_amplification: bool,
+) -> Result<String, &'static str> {
     let (key, start, valid_history) = settings
         .fetch_key()
         .await
@@ -812,7 +955,11 @@ pub async fn exchange_add(dir: &Path, settings: SourceSettings) -> Result<String
     if settings.cutoff.is_some() && !valid_history {
         eprint!("{HISTORY_WARNING}");
     }
-    let reply = exchange_command(dir, &exchange_add_request(&settings, &key.spki, start)).await?;
+    let reply = exchange_command(
+        dir,
+        &exchange_add_request(&settings, &key.spki, start, allow_amplification),
+    )
+    .await?;
     Ok(reply[3..].to_owned())
 }
 
@@ -828,9 +975,11 @@ pub async fn exchange_command(dir: &Path, line: &str) -> Result<String, &'static
             let mut response = String::new();
             // Exchange does not cap the number of configured sources. The local socket is in
             // the operator's private state directory. Validate every line before displaying it.
-            let wait = if matches!(&command, ExchangeCommand::Set { changes, .. } if changes.cutoff.flatten().is_some())
-            {
-                EXCHANGE_HISTORY_WAIT
+            let wait = if matches!(
+                &command,
+                ExchangeCommand::Add { .. } | ExchangeCommand::Set { .. }
+            ) {
+                EXCHANGE_NETWORK_WAIT
             } else {
                 TIMEOUT
             };
@@ -838,16 +987,18 @@ pub async fn exchange_command(dir: &Path, line: &str) -> Result<String, &'static
                 if matches!(&command, ExchangeCommand::List) {
                     stream.read_to_string(&mut response).await
                 } else {
-                    stream.take(128).read_to_string(&mut response).await
+                    stream.take(512).read_to_string(&mut response).await
                 }
             })
             .await
             .map_err(|_| EXCHANGE_ERROR)?
             .map_err(|_| EXCHANGE_ERROR)?;
-            if !valid_exchange_response(&command, &response) {
-                return Err(EXCHANGE_ERROR);
+            match response.as_str() {
+                "amplification\n" => return Err(AMPLIFICATION_REFUSAL),
+                "unsupported-output\n" => return Err(OUTPUT_REFUSAL),
+                _ => (),
             }
-            Ok(response)
+            check_exchange_response(&command, response)
         }
         Ok(Err(error))
             if matches!(
@@ -859,21 +1010,42 @@ pub async fn exchange_command(dir: &Path, line: &str) -> Result<String, &'static
             let store = tokio::task::spawn_blocking(move || Exchange::open(&dir))
                 .await
                 .map_err(|_| EXCHANGE_ERROR)?
-                .map_err(|error| {
-                    if error.to_string() == exchange::V1_REFUSAL {
-                        exchange::V1_REFUSAL
-                    } else {
-                        EXCHANGE_ERROR
-                    }
+                .map_err(|error| match error.to_string().as_str() {
+                    exchange::V1_REFUSAL => exchange::V1_REFUSAL,
+                    exchange::V2_REFUSAL => exchange::V2_REFUSAL,
+                    _ => EXCHANGE_ERROR,
                 })?;
-            execute_exchange(Arc::new(store), command, exchange::MAX_RATE)
-                .await
-                .ok_or(EXCHANGE_ERROR)
+            let response = execute_exchange(Arc::new(store), command, None).await?;
+            if let Some(reply) = response.strip_suffix(AMPLIFICATION_NOTE) {
+                eprint!("{AMPLIFICATION_NOTE}");
+                Ok(reply.to_owned())
+            } else {
+                Ok(response)
+            }
         }
         _ => Err(EXCHANGE_ERROR),
     }
 }
 
+fn check_exchange_response(
+    command: &ExchangeCommand,
+    mut response: String,
+) -> Result<String, &'static str> {
+    let note = matches!(
+        command,
+        ExchangeCommand::Add { .. } | ExchangeCommand::Set { .. }
+    ) && response.ends_with(AMPLIFICATION_NOTE);
+    if note {
+        response.truncate(response.len() - AMPLIFICATION_NOTE.len());
+    }
+    if !valid_exchange_response(command, &response) {
+        return Err(EXCHANGE_ERROR);
+    }
+    if note {
+        eprint!("{AMPLIFICATION_NOTE}");
+    }
+    Ok(response)
+}
 /// Requests one invitation from the live issuer and returns only the validated code.
 pub async fn provision_live(dir: &Path) -> Result<String, &'static str> {
     let mut stream = timeout(TIMEOUT, UnixStream::connect(dir.join(SOCKET)))
@@ -1659,18 +1831,26 @@ mod tests {
             axum::serve(listener, axum::Router::new()).await.unwrap();
         });
         let start = Start::first_seen(0);
-        let add = exchange_add_request(&source, public.to_spki(), start);
+        let add = exchange_add_request(&source, public.to_spki(), start, false);
         assert!(add.len() > REQUEST_LIMIT);
+        assert_eq!(
+            exchange_command(dir.path(), &add).await,
+            Err(AMPLIFICATION_OFFLINE)
+        );
+        Exchange::open(dir.path())
+            .unwrap()
+            .record_issuer("issuer.test", 1)
+            .unwrap();
         let id = format!("ok {}\n", key_status::public_id(&public.key_id()));
         assert_eq!(exchange_command(dir.path(), &add).await.unwrap(), id);
         assert_eq!(
             exchange_command(dir.path(), "exchange-list\n")
                 .await
                 .unwrap(),
-            "source alpha source.test 2 0 2 ordinary active 8 25\nend\n"
+            "source alpha source.test 2 0 2 ordinary active 8 25 -\nend\n"
         );
         assert_eq!(
-            exchange_command(dir.path(), "exchange-set alpha - - - 30\n")
+            exchange_command(dir.path(), "exchange-set alpha - - - 30 - - 0\n")
                 .await
                 .unwrap(),
             format!("ok\n{HISTORY_WARNING}")
@@ -1709,14 +1889,34 @@ mod tests {
         );
         source.rate = 1;
         source.notice_hours = Some(2);
-        let add = exchange_add_request(&source, public.to_spki(), start);
+        let add = exchange_add_request(&source, public.to_spki(), start, false);
         assert_eq!(exchange_command(dir.path(), &add).await.unwrap(), id);
+        for output in ["scoped:ballot", "credit"] {
+            assert_eq!(
+                exchange_command(
+                    dir.path(),
+                    &format!("exchange-set alpha - - - - {output} - 0\n")
+                )
+                .await,
+                Err(OUTPUT_REFUSAL)
+            );
+            let disallowed = SourceSettings {
+                name: "beta".to_owned(),
+                output: Output::parse(output).unwrap(),
+                ..source.clone()
+            };
+            let line = exchange_add_request(&disallowed, public.to_spki(), start, false);
+            assert_eq!(
+                exchange_command(dir.path(), &line).await,
+                Err(OUTPUT_REFUSAL)
+            );
+        }
         assert_eq!(
-            exchange_command(dir.path(), "exchange-set alpha 5 2 - -\n").await,
+            exchange_command(dir.path(), "exchange-set alpha 5 2 - - - - 0\n").await,
             Err(EXCHANGE_ERROR)
         );
         assert_eq!(
-            exchange_command(dir.path(), "exchange-set alpha 4 - 0 40\n")
+            exchange_command(dir.path(), "exchange-set alpha 4 - 0 40 - - 0\n")
                 .await
                 .unwrap(),
             format!("ok\n{HISTORY_WARNING}")
@@ -1725,7 +1925,7 @@ mod tests {
             exchange_command(dir.path(), "exchange-list\n")
                 .await
                 .unwrap(),
-            "source alpha source.test 4 0 1 ordinary active 0 40\nend\n"
+            "source alpha source.test 4 0 1 ordinary active 0 40 -\nend\n"
         );
         assert_eq!(
             exchange_command(dir.path(), "exchange-remove alpha\n")
@@ -1736,7 +1936,7 @@ mod tests {
         server.abort();
         assert!(server.await.unwrap_err().is_cancelled());
         assert_eq!(
-            exchange_command(dir.path(), "exchange-set alpha - 64 720 none\n")
+            exchange_command(dir.path(), "exchange-set alpha - 64 720 none - - 0\n")
                 .await
                 .unwrap(),
             "ok\n"
@@ -1745,9 +1945,176 @@ mod tests {
             exchange_command(dir.path(), "exchange-list\n")
                 .await
                 .unwrap(),
-            "source alpha source.test 4 0 64 ordinary removed 720 -\nend\n"
+            "source alpha source.test 4 0 64 ordinary removed 720 - -\nend\n"
         );
         no_history.abort();
+    }
+
+    #[tokio::test]
+    async fn exchange_management_checks_the_resulting_policy_and_active_cycles() {
+        use axum::{http::StatusCode, routing::get, Router};
+        use std::sync::Mutex;
+
+        let _guard = crate::SPAWN_LOCK.read().await;
+        let dir = tempfile::tempdir().unwrap();
+        exchange::initialize(dir.path()).unwrap();
+        let store = Arc::new(Exchange::open(dir.path()).unwrap());
+        let key = exchange::tests::secret().public_key().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let replies = Arc::new(Mutex::new(Some(exchange::trust::partner_document(true))));
+        let mut source = exchange::tests::settings(7, 2);
+        source.directory_url = format!(
+            "http://{}/arbitrary/path?ignored=yes",
+            listener.local_addr().unwrap()
+        );
+        let responses = replies.clone();
+        let server = tokio::spawn(async move {
+            let app = Router::new().route(
+                exchange::trust::PATH,
+                get(move || async move {
+                    responses
+                        .lock()
+                        .unwrap()
+                        .clone()
+                        .ok_or(StatusCode::NOT_FOUND)
+                }),
+            );
+            axum::serve(listener, app).await.unwrap();
+        });
+        assert_eq!(
+            amplification_note(&source, None, false).await,
+            Err(AMPLIFICATION_OFFLINE)
+        );
+        assert_eq!(
+            amplification_note(&source, None, true).await,
+            Ok(AMPLIFICATION_NOTE)
+        );
+        let live = || {
+            Some(LiveExchangePolicy {
+                max_rate: 4,
+                metadata: true,
+                max_lifetime: 0,
+                credit: false,
+                issuer_name: "issuer.test".into(),
+            })
+        };
+        let add = |allow| {
+            parse_exchange(
+                exchange_add_request(&source, key.to_spki(), Start::first_seen(0), allow)
+                    .as_bytes(),
+            )
+            .unwrap()
+        };
+        assert_eq!(
+            execute_exchange(store.clone(), add(false), live()).await,
+            Err(AMPLIFICATION_REFUSAL)
+        );
+        assert!(store.settings("alpha").unwrap().is_none());
+        assert!(execute_exchange(store.clone(), add(true), live())
+            .await
+            .unwrap()
+            .starts_with("ok "));
+        let set = |line: &str| parse_exchange(line.as_bytes()).unwrap();
+        assert_eq!(
+            execute_exchange(
+                store.clone(),
+                set("exchange-set alpha 8 - - - - - 0\n"),
+                live()
+            )
+            .await,
+            Err(AMPLIFICATION_REFUSAL)
+        );
+        assert_eq!(
+            execute_exchange(
+                store.clone(),
+                set("exchange-set alpha 8 - - - - - 1\n"),
+                live()
+            )
+            .await,
+            Ok("ok\n".into())
+        );
+        for body in [None, Some("{\"not\":\"a trust list\"}".into())] {
+            *replies.lock().unwrap() = body;
+            assert_eq!(
+                execute_exchange(
+                    store.clone(),
+                    set("exchange-set alpha 9 - - - - - 0\n"),
+                    live()
+                )
+                .await,
+                Ok(format!("ok\n{AMPLIFICATION_NOTE}"))
+            );
+        }
+        *replies.lock().unwrap() = Some(exchange::trust::partner_document(false));
+        assert_eq!(
+            execute_exchange(
+                store.clone(),
+                set("exchange-set alpha 9 - - - - - 0\n"),
+                live()
+            )
+            .await,
+            Ok("ok\n".into())
+        );
+        assert_eq!(
+            execute_exchange(
+                store.clone(),
+                set("exchange-set alpha - - - - credit - 0\n"),
+                live()
+            )
+            .await,
+            Err(EXCHANGE_ERROR),
+            "credit still needs rate 1"
+        );
+        assert_eq!(
+            execute_exchange(
+                store.clone(),
+                set("exchange-set alpha - - - - scoped:ballot - 0\n"),
+                live()
+            )
+            .await,
+            Err(EXCHANGE_ERROR),
+            "scoped still needs rate 1"
+        );
+        assert_eq!(
+            execute_exchange(
+                store.clone(),
+                set("exchange-set alpha - 1 - - scoped:ballot 7200 0\n"),
+                live()
+            )
+            .await,
+            Err(OUTPUT_REFUSAL),
+            "explicit expiry still needs lifetime > 0"
+        );
+        assert_eq!(
+            execute_exchange(
+                store.clone(),
+                set("exchange-set alpha - 1 - - scoped:ballot 7200 0\n"),
+                None
+            )
+            .await,
+            Ok("ok\n".into()),
+            "offline does not need serving configuration"
+        );
+        assert_eq!(
+            execute_exchange(
+                store.clone(),
+                set("exchange-set alpha - - - - - none 0\n"),
+                live()
+            )
+            .await,
+            Ok("ok\n".into())
+        );
+        assert_eq!(store.settings("alpha").unwrap().unwrap().expires, None);
+        assert_eq!(
+            execute_exchange(
+                store.clone(),
+                set("exchange-set alpha - - - - credit - 0\n"),
+                None
+            )
+            .await,
+            Ok("ok\n".into())
+        );
+        server.abort();
     }
 
     #[test]
@@ -1757,17 +2124,20 @@ mod tests {
             "exchange-remove alpha \n",
             "exchange-list",
             "exchange-list\njunk\n",
-            "exchange-set alpha - - - -\n",
-            "exchange-set alpha 00 1 - -\n",
-            "exchange-set alpha 100001 1 - -\n",
-            "exchange-set alpha 1 +1 - -\n",
-            "exchange-set alpha 1 65 - -\n",
-            "exchange-set alpha - - 721 -\n",
-            "exchange-set alpha - - 00 -\n",
-            "exchange-set alpha - - - -1\n",
-            "exchange-set alpha - - - 9223372036854775808\n",
-            "exchange-add alpha source.test http://source.test/f 1 1 - none 0 first-seen YQ -\n",
-            "exchange-add alpha source.test https://source.test/f 1 1 - none 0 first-seen YQ fouled-pem\n",
+            "exchange-set alpha - - - - - - 0\n",
+            "exchange-set alpha 00 1 - - - - 0\n",
+            "exchange-set alpha 100001 1 - - - - 0\n",
+            "exchange-set alpha 1 +1 - - - - 0\n",
+            "exchange-set alpha 1 65 - - - - 0\n",
+            "exchange-set alpha - - 721 - - - 0\n",
+            "exchange-set alpha - - 00 - - - 0\n",
+            "exchange-set alpha - - - -1 - - 0\n",
+            "exchange-set alpha - - - 9223372036854775808 - - 0\n",
+            "exchange-set alpha - - - - scoped: - 0\n",
+            "exchange-set alpha - - - - credit 3601 0\n",
+            "exchange-set alpha - - - - credit - 2\n",
+            "exchange-add alpha source.test http://source.test/f 1 1 - none 0 first-seen YQ - ordinary none 0\n",
+            "exchange-add alpha source.test https://source.test/f 1 1 - none 0 first-seen YQ fouled-pem ordinary none 0\n",
         ] {
             assert!(parse_exchange(line.as_bytes()).is_none(), "{line:?}");
         }
@@ -1777,11 +2147,11 @@ mod tests {
         .is_none());
         assert!(!valid_exchange_response(
             &ExchangeCommand::List,
-            "source alpha source.test 1 0 1 ordinary active default -\n"
+            "source alpha source.test 1 0 1 ordinary active default - -\n"
         ));
         assert!(!valid_exchange_response(
             &ExchangeCommand::List,
-            "source alpha source.test 1 0 1 unknown active default -\nend\n"
+            "source alpha source.test 1 0 1 unknown active default - -\nend\n"
         ));
     }
 

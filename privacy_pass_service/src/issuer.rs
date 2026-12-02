@@ -4,7 +4,7 @@ use crate::admission::AdmissionStore;
 use crate::app_admission::valid_name;
 use crate::app_admission::AppAdmission;
 use crate::browser::{self, BrowserOrigin};
-use crate::exchange::{Exchange, SourceKey, Spend};
+use crate::exchange::{Exchange, Output, SourceKey, Spend};
 use crate::key_history::{self, Entry};
 use crate::key_status;
 use crate::key_store::{
@@ -59,6 +59,7 @@ const CREDIT_RESPONSE_MEDIA: &str = "application/private-credential-response";
 
 /// What the Issuer needs to issue credits: the parameters for its name, the amount in each
 /// credential, the length of an epoch, and the Origin name that every credit challenge names.
+#[derive(Clone)]
 pub(crate) struct CreditIssuing {
     pub(crate) params: CreditParams,
     pub(crate) amount: u64,
@@ -232,12 +233,27 @@ impl Issuer {
         self
     }
 
-    pub(crate) fn exchange_policy(&self) -> Option<(Arc<Exchange>, usize)> {
-        Some((self.exchange.clone()?, self.batch_size))
+    pub(crate) fn exchange_policy(
+        &self,
+    ) -> Option<(Arc<Exchange>, crate::control::LiveExchangePolicy)> {
+        Some((
+            self.exchange.clone()?,
+            crate::control::LiveExchangePolicy {
+                max_rate: self.batch_size,
+                metadata: self.metadata_store.is_some(),
+                max_lifetime: self.max_token_lifetime,
+                credit: self.credit.is_some(),
+                issuer_name: self.issuer_name.clone(),
+            },
+        ))
     }
 
     pub fn start_exchange_followers(&self, notice: u64) -> Option<tokio::task::JoinHandle<()>> {
-        Some(self.exchange.as_ref()?.start_followers(notice))
+        Some(
+            self.exchange
+                .as_ref()?
+                .start_followers(notice, self.issuer_name.clone()),
+        )
     }
 
     /// The live key holder, for the reverse and standing state that reads the same records.
@@ -921,21 +937,28 @@ impl Issuer {
         bytes: &[u8],
         now: u64,
     ) -> Response {
-        let (batch, entries) = match exchange_requests(parts, bytes, self.batch_size) {
-            Ok(requests) => requests,
+        let request = match ExchangeRequest::parse(parts, bytes) {
+            Ok(request) => request,
             Err(status) => return status.into_response(),
         };
         let keys = self.snapshot();
-        let index = self.selected(&keys, now);
+        let index = match &request {
+            ExchangeRequest::Ordinary(..) => self.selected(&keys, now),
+            ExchangeRequest::Scoped(_) => self.selected_metadata(&keys, now),
+            ExchangeRequest::Credit(_) => self.selected_credit(&keys, now),
+        };
         let batch_size = self.batch_size;
+        let max_lifetime = self.max_token_lifetime;
+        let metadata = self.metadata_store.is_some();
+        let credit = self.credit.clone();
         let admission = self.admission.clone();
         let issuer_name = self.issuer_name.clone();
         let signers = self.signers.clone();
         let result = tokio::task::spawn_blocking(move || -> Result<Response, StatusCode> {
             let unavailable = |_| StatusCode::SERVICE_UNAVAILABLE;
-            let now = i64::try_from(now).map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+            let clock = i64::try_from(now).map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
             let mut sources = exchange
-                .sources_for_key(&token.token_key_id, now)
+                .sources_for_key(&token.token_key_id, clock)
                 .map_err(unavailable)?;
             // Normally the full key ID uniquely identifies the source. If an operator trusts
             // the same key under two names, the fixed challenge identifies the intended source.
@@ -957,10 +980,33 @@ impl Issuer {
                 matched_digest = true;
                 matched.ok_or(StatusCode::FORBIDDEN)?
             };
-            let count = entries.len();
-            if count > source.rate || count > batch_size {
-                return Err(StatusCode::BAD_REQUEST);
-            }
+            let count = match (&request, &source.output) {
+                (ExchangeRequest::Ordinary(batch, entries), Output::Ordinary)
+                    if (!batch || batch_size > 1)
+                        && entries.len() <= source.rate
+                        && entries.len() <= batch_size =>
+                {
+                    entries.len()
+                }
+                (ExchangeRequest::Scoped(extended), Output::Scoped(scope))
+                    if source
+                        .output
+                        .supported(source.expires, metadata, max_lifetime, false) =>
+                {
+                    let expiry = crate::app_admission::scoped_expiry(
+                        now,
+                        max_lifetime,
+                        source.expires.map(|at| at as u64),
+                    )
+                    .map_err(|_| StatusCode::BAD_REQUEST)?;
+                    if extended.extensions.freebird_metadata() != Some((scope.as_bytes(), expiry)) {
+                        return Err(StatusCode::BAD_REQUEST);
+                    }
+                    1
+                }
+                (ExchangeRequest::Credit(_), Output::Credit) if credit.is_some() => 1,
+                _ => return Err(StatusCode::BAD_REQUEST),
+            };
             if (!matched_digest
                 && Self::exchange_challenge(&admission, &issuer_name, &source)
                     .map_err(unavailable)?
@@ -974,26 +1020,57 @@ impl Issuer {
                 return Err(StatusCode::FORBIDDEN);
             }
             let index = index.ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
-            let selected = keys.blind[index].public.key_id()[31];
-            let requests: Vec<_> = entries
-                .into_iter()
-                .map(|entry| (entry.truncated_token_key_id == selected).then_some(entry))
-                .collect();
-            if requests.iter().all(Option::is_none) {
-                return Err(StatusCode::UNPROCESSABLE_ENTITY);
-            }
+            let sign: Box<dyn FnOnce() -> Result<Response, StatusCode>> = match request {
+                ExchangeRequest::Ordinary(batch, entries) => {
+                    let selected = keys.blind[index].public.key_id()[31];
+                    let requests: Vec<_> = entries
+                        .into_iter()
+                        .map(|entry| (entry.truncated_token_key_id == selected).then_some(entry))
+                        .collect();
+                    if requests.iter().all(Option::is_none) {
+                        return Err(StatusCode::UNPROCESSABLE_ENTITY);
+                    }
+                    Box::new(move || {
+                        Ok(blind_response(
+                            batch,
+                            sign_requests(&keys, index, requests)?,
+                        ))
+                    })
+                }
+                ExchangeRequest::Scoped(extended) => {
+                    if extended.request.truncated_token_key_id
+                        != keys.metadata[index].public.key_id()[31]
+                    {
+                        return Err(StatusCode::BAD_REQUEST);
+                    }
+                    Box::new(move || Ok(metadata_response(sign_metadata(&keys, index, *extended)?)))
+                }
+                ExchangeRequest::Credit(request) => {
+                    let credit = credit.ok_or(StatusCode::BAD_REQUEST)?;
+                    let sign = prepare_credit(
+                        credit,
+                        keys,
+                        index,
+                        &admission,
+                        &issuer_name,
+                        now,
+                        request,
+                    )?;
+                    Box::new(move || Ok(credit_response(sign()?)))
+                }
+            };
             // No spend on overload. The blocking job keeps the permit through commit and signing,
             // even if the connection is lost while the exchange is in progress.
             let _permit = signers
                 .try_acquire_owned()
                 .map_err(|_| StatusCode::TOO_MANY_REQUESTS)?;
             match exchange
-                .spend(&source, &token, count, now)
+                .spend(&source, &token, count, clock)
                 .map_err(unavailable)?
             {
                 Spend::Accepted => {}
                 Spend::Forbidden => return Err(StatusCode::FORBIDDEN),
-                Spend::Rate => return Err(StatusCode::BAD_REQUEST),
+                Spend::Rate | Spend::Policy => return Err(StatusCode::BAD_REQUEST),
                 Spend::Capped { retry_after } => {
                     return Ok((
                         StatusCode::TOO_MANY_REQUESTS,
@@ -1002,10 +1079,7 @@ impl Issuer {
                         .into_response())
                 }
             }
-            Ok(blind_response(
-                batch,
-                sign_requests(&keys, index, requests)?,
-            ))
+            sign()
         })
         .await;
         match result {
@@ -1080,24 +1154,11 @@ impl Issuer {
         }
         match self
             .consume_and_sign(parts, now, Some((scope, expires)), move || {
-                keys.metadata[index]
-                    .secret
-                    .blind_sign(
-                        &extended.extensions.serialize(),
-                        &extended.request.blinded_msg,
-                    )
-                    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+                sign_metadata(&keys, index, extended)
             })
             .await
         {
-            Ok(signature) => (
-                [
-                    (header::CONTENT_TYPE, "application/private-token-response"),
-                    (header::CACHE_CONTROL, "no-store"),
-                ],
-                Body::from(signature.to_vec()),
-            )
-                .into_response(),
+            Ok(signature) => metadata_response(signature),
             Err(status) => status.into_response(),
         }
     }
@@ -1219,7 +1280,7 @@ impl Issuer {
         now: u64,
         standing: Option<StandingSpend>,
     ) -> Response {
-        let Some(credit) = self.credit.as_ref() else {
+        let Some(credit) = self.credit.clone() else {
             return StatusCode::UNSUPPORTED_MEDIA_TYPE.into_response();
         };
         let request = match CreditTokenRequest::from_bytes(bytes) {
@@ -1230,50 +1291,23 @@ impl Issuer {
         let Some(index) = self.selected_credit(&keys, now) else {
             return StatusCode::SERVICE_UNAVAILABLE.into_response();
         };
-        let key_id = keys.credit[index].public.key_id();
-        if request.truncated_issuer_key_id != truncated_credit_key_id(&key_id) {
-            return StatusCode::UNPROCESSABLE_ENTITY.into_response();
-        }
-        let checked = (credit.params.clone(), request.encoded_request.clone());
-        match tokio::task::spawn_blocking(move || validate_request(&checked.0, &checked.1)).await {
-            Ok(Ok(())) => {}
-            Ok(Err(_)) => return StatusCode::UNPROCESSABLE_ENTITY.into_response(),
-            Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
-        }
-        let epoch = now / credit.epoch_seconds;
         let admission = self.admission.clone();
-        let context =
-            match tokio::task::spawn_blocking(move || admission.credit_context(epoch)).await {
-                Ok(Ok(context)) => context,
-                _ => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
-            };
-        let Ok(ctx) = request_context(&self.issuer_name, &credit.origin_name, &context, &key_id)
-        else {
-            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-        };
-        let params = credit.params.clone();
-        let amount = credit.amount;
-        let encoded = request.encoded_request;
-        let sign = move || {
-            keys.credit[index]
-                .secret
-                .issue(&params, &encoded, amount, &ctx)
-                .map(|encoded_response| CreditTokenResponse { encoded_response })
-                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+        let issuer_name = self.issuer_name.clone();
+        let sign = match tokio::task::spawn_blocking(move || {
+            prepare_credit(credit, keys, index, &admission, &issuer_name, now, request)
+        })
+        .await
+        {
+            Ok(Ok(sign)) => sign,
+            Ok(Err(status)) => return status.into_response(),
+            Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
         };
         let signed = match standing {
             None => self.consume_and_sign(parts, now, None, sign).await,
             Some(spend) => self.spend_and_sign(spend, now, sign).await,
         };
         match signed {
-            Ok(response) => (
-                [
-                    (header::CONTENT_TYPE, CREDIT_RESPONSE_MEDIA),
-                    (header::CACHE_CONTROL, "no-store"),
-                ],
-                Body::from(response.to_bytes()),
-            )
-                .into_response(),
+            Ok(response) => credit_response(response),
             Err(status) => status.into_response(),
         }
     }
@@ -1402,41 +1436,110 @@ impl Issuer {
     }
 }
 
-fn exchange_requests(
-    parts: &Parts,
-    bytes: &[u8],
-    batch_size: usize,
-) -> Result<(bool, Vec<TokenRequest>), StatusCode> {
-    let malformed = |_| StatusCode::UNPROCESSABLE_ENTITY;
-    if only_media(parts, REQUEST_MEDIA) {
-        if bytes.starts_with(&METADATA_TOKEN_TYPE.to_be_bytes()) {
-            ExtendedTokenRequest::from_bytes(bytes).map_err(malformed)?;
-            return Err(StatusCode::BAD_REQUEST);
+enum ExchangeRequest {
+    Ordinary(bool, Vec<TokenRequest>),
+    Scoped(Box<ExtendedTokenRequest>),
+    Credit(CreditTokenRequest),
+}
+
+impl ExchangeRequest {
+    fn parse(parts: &Parts, bytes: &[u8]) -> Result<Self, StatusCode> {
+        let malformed = |_| StatusCode::UNPROCESSABLE_ENTITY;
+        if only_media(parts, REQUEST_MEDIA) {
+            if bytes.starts_with(&METADATA_TOKEN_TYPE.to_be_bytes()) {
+                return ExtendedTokenRequest::from_bytes(bytes)
+                    .map(Box::new)
+                    .map(Self::Scoped)
+                    .map_err(malformed);
+            }
+            return Ok(Self::Ordinary(
+                false,
+                vec![TokenRequest::from_bytes(bytes).map_err(malformed)?],
+            ));
         }
-        return Ok((
-            false,
-            vec![TokenRequest::from_bytes(bytes).map_err(malformed)?],
-        ));
-    }
-    if only_media(parts, CREDIT_REQUEST_MEDIA) {
-        CreditTokenRequest::from_bytes(bytes).map_err(|_| StatusCode::UNPROCESSABLE_ENTITY)?;
-        return Err(StatusCode::BAD_REQUEST);
-    }
-    if only_media(parts, batch::REQUEST_MEDIA_TYPE) {
-        let entries = batch::parse_generic_batch_request(bytes).map_err(malformed)?;
-        if batch_size == 1 {
-            return Err(StatusCode::BAD_REQUEST);
+        if only_media(parts, CREDIT_REQUEST_MEDIA) {
+            return CreditTokenRequest::from_bytes(bytes)
+                .map(Self::Credit)
+                .map_err(|_| StatusCode::UNPROCESSABLE_ENTITY);
         }
-        let requests = entries
-            .into_iter()
-            .map(|entry| match entry {
-                GenericRequestEntry::BlindRsa(request) => Ok(*request),
-                GenericRequestEntry::Unsupported { .. } => Err(StatusCode::BAD_REQUEST),
-            })
-            .collect::<Result<_, _>>()?;
-        return Ok((true, requests));
+        if only_media(parts, batch::REQUEST_MEDIA_TYPE) {
+            let requests = batch::parse_generic_batch_request(bytes)
+                .map_err(malformed)?
+                .into_iter()
+                .map(|entry| match entry {
+                    GenericRequestEntry::BlindRsa(request) => Ok(*request),
+                    GenericRequestEntry::Unsupported { .. } => Err(StatusCode::BAD_REQUEST),
+                })
+                .collect::<Result<_, _>>()?;
+            return Ok(Self::Ordinary(true, requests));
+        }
+        Err(StatusCode::UNSUPPORTED_MEDIA_TYPE)
     }
-    Err(StatusCode::UNSUPPORTED_MEDIA_TYPE)
+}
+
+fn sign_metadata(
+    keys: &Keys,
+    index: usize,
+    extended: ExtendedTokenRequest,
+) -> Result<[u8; 256], StatusCode> {
+    keys.metadata[index]
+        .secret
+        .blind_sign(
+            &extended.extensions.serialize(),
+            &extended.request.blinded_msg,
+        )
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+}
+
+fn metadata_response(signature: [u8; 256]) -> Response {
+    (
+        [
+            (header::CONTENT_TYPE, "application/private-token-response"),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        Body::from(signature.to_vec()),
+    )
+        .into_response()
+}
+
+fn prepare_credit(
+    credit: CreditIssuing,
+    keys: Arc<Keys>,
+    index: usize,
+    admission: &AdmissionStore,
+    issuer_name: &str,
+    now: u64,
+    request: CreditTokenRequest,
+) -> Result<impl FnOnce() -> Result<CreditTokenResponse, StatusCode> + Send + 'static, StatusCode> {
+    let key_id = keys.credit[index].public.key_id();
+    if request.truncated_issuer_key_id != truncated_credit_key_id(&key_id) {
+        return Err(StatusCode::UNPROCESSABLE_ENTITY);
+    }
+    let encoded = request.encoded_request;
+    validate_request(&credit.params, &encoded).map_err(|_| StatusCode::UNPROCESSABLE_ENTITY)?;
+    let context = admission
+        .credit_context(now / credit.epoch_seconds)
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    let ctx = request_context(issuer_name, &credit.origin_name, &context, &key_id)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(move || {
+        keys.credit[index]
+            .secret
+            .issue(&credit.params, &encoded, credit.amount, &ctx)
+            .map(|encoded_response| CreditTokenResponse { encoded_response })
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+    })
+}
+
+fn credit_response(response: CreditTokenResponse) -> Response {
+    (
+        [
+            (header::CONTENT_TYPE, CREDIT_RESPONSE_MEDIA),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        Body::from(response.to_bytes()),
+    )
+        .into_response()
 }
 
 type BlindSignatures = Vec<Option<[u8; 256]>>;
@@ -1524,11 +1627,26 @@ pub fn router(issuer: Arc<Issuer>) -> Router {
         .route("/freebird/credit/challenge", get(credit_challenge))
         .route("/freebird/credit/refund", post(crate::credit_spend::refund));
     let router = if issuer.exchange.is_some() {
-        router.route("/freebird/exchange/:name", get(exchange_challenge))
+        router
+            .route("/freebird/exchange/:name", get(exchange_challenge))
+            .route(crate::exchange::trust::PATH, get(exchange_sources))
     } else {
         router
     };
     router.with_state(issuer)
+}
+
+async fn exchange_sources(State(issuer): State<Arc<Issuer>>) -> Response {
+    let Some(exchange) = issuer.exchange.clone() else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let name = issuer.issuer_name.clone();
+    match tokio::task::spawn_blocking(move || exchange.trust_document(&name)).await {
+        Ok(Ok(document)) => {
+            ([(header::CONTENT_TYPE, "application/json")], document).into_response()
+        }
+        _ => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    }
 }
 
 async fn exchange_challenge(
@@ -2333,6 +2451,22 @@ mod tests {
                 .unwrap();
             assert_eq!(router.clone().call(request).await.unwrap().status(), status);
         }
+        let response = router
+            .clone()
+            .call(
+                Request::builder()
+                    .uri(crate::exchange::trust::PATH)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[header::CONTENT_TYPE], "application/json");
+        let body = to_bytes(response.into_body(), 4096).await.unwrap();
+        let versions = crate::exchange::trust::verify(&body, "issuer.test", None).unwrap();
+        assert_eq!(versions.len(), 1);
+        assert_eq!(versions[0].sources[0].name, "alpha");
         store.remove("alpha").unwrap();
         assert_eq!(
             issuer
@@ -2481,6 +2615,252 @@ mod tests {
         assert_eq!(
             issuer.issue_at(&parts, &request.wire, T0).await.status(),
             StatusCode::OK
+        );
+    }
+
+    fn set_exchange_output(issuer: &Issuer, output: Output, expires: Option<i64>) {
+        assert!(issuer
+            .exchange
+            .as_ref()
+            .unwrap()
+            .set(
+                "alpha",
+                &crate::exchange::SourceChanges {
+                    expires: matches!(output, Output::Scoped(_)).then_some(expires),
+                    output: Some(output),
+                    ..Default::default()
+                }
+            )
+            .unwrap());
+    }
+
+    #[tokio::test]
+    async fn scoped_exchange_checks_exact_extensions_and_signs_only_after_commit() {
+        use freebird_common::privacy_pass::build_authorization_header;
+
+        let _guard = crate::SPAWN_LOCK.read().await;
+        let dir = tempfile::tempdir().unwrap();
+        let bare = exchange_fixture_at(dir.path(), 4, 1);
+        let store = bare.exchange.as_ref().unwrap().clone();
+        let scope = b"ballot:1";
+        let output = Output::Scoped("ballot:1".into());
+        set_exchange_output(&bare, output.clone(), None);
+        let auth = build_authorization_header(&source_token(&exchange_source(&bare), 4));
+        let token_parts = exchange_parts(&auth, REQUEST_MEDIA, None);
+        let credit_parts = exchange_parts(&auth, CREDIT_REQUEST_MEDIA, None);
+        let path = dir.path().join("issuer-metadata-keys.sqlite");
+        MetadataKeyStore::initialize_with_key_at(&path, metadata_secret(false), T0).unwrap();
+        let public = metadata_secret(false).public_key().unwrap();
+        let (scope_only, state, input) = metadata_blinded(&public, scope);
+        let mismatched = |extensions| {
+            ExtendedTokenRequest {
+                extensions,
+                ..scope_only.clone()
+            }
+            .to_bytes()
+        };
+        let expiry = 7200;
+        let extensions = Extensions::scope_with_expiry(scope, expiry).unwrap();
+        assert_eq!(
+            bare.issue_at(&token_parts, &scope_only.to_bytes(), T0)
+                .await
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+        let issuer = bare.with_metadata_keys(path, T0).unwrap();
+        let credit = CreditTokenRequest {
+            truncated_issuer_key_id: 0,
+            encoded_request: vec![0x80],
+        }
+        .to_bytes();
+        let (_, ordinary) = exchange_request(&issuer);
+        for (parts, wire) in [
+            (&token_parts, ordinary.wire),
+            (&token_parts, mismatched(extensions.clone())),
+            (
+                &token_parts,
+                mismatched(Extensions::scope(b"ballot:2").unwrap()),
+            ),
+            (&token_parts, mismatched(Extensions::new(vec![]).unwrap())),
+            (&credit_parts, credit),
+        ] {
+            assert_eq!(
+                issuer.issue_at(parts, &wire, T0).await.status(),
+                StatusCode::BAD_REQUEST
+            );
+        }
+        set_exchange_output(&issuer, output.clone(), Some(expiry as i64));
+        assert_eq!(
+            issuer
+                .issue_at(&token_parts, &mismatched(extensions.clone()), T0)
+                .await
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+        set_exchange_output(&issuer, output.clone(), None);
+        assert_eq!(store.spend_count(), 0);
+        store.fail_commit(true);
+        assert_eq!(
+            issuer
+                .issue_at(&token_parts, &scope_only.to_bytes(), T0)
+                .await
+                .status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        store.fail_commit(false);
+        assert_eq!(store.spend_count(), 0);
+        let response = issuer
+            .issue_at(&token_parts, &scope_only.to_bytes(), T0)
+            .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let raw = to_bytes(response.into_body(), 256).await.unwrap();
+        let signing = public
+            .finalize(state, raw.as_ref().try_into().unwrap())
+            .unwrap();
+        public
+            .verify(&scope_only.extensions.serialize(), &input, &signing)
+            .unwrap();
+        assert_eq!(store.spend_count(), 1);
+
+        let issuer = issuer.with_max_token_lifetime(2);
+        let now = T0; // [4600, 8200]: only 7200 is a valid whole-hour expiry.
+        let auth = build_authorization_header(&source_token(&exchange_source(&issuer), 5));
+        let parts = exchange_parts(&auth, REQUEST_MEDIA, None);
+        let mut wrong_precision = extensions.entries().to_vec();
+        wrong_precision[0].data[..8].copy_from_slice(&60u64.to_be_bytes());
+        let mut extra = extensions.entries().to_vec();
+        extra.push(extra[1].clone());
+        for wire in [
+            scope_only.to_bytes(),
+            mismatched(Extensions::scope_with_expiry(scope, 3600).unwrap()),
+            mismatched(Extensions::scope_with_expiry(b"ballot:2", expiry).unwrap()),
+            mismatched(Extensions::new(wrong_precision).unwrap()),
+            mismatched(Extensions::new(extra).unwrap()),
+        ] {
+            assert_eq!(
+                issuer.issue_at(&parts, &wire, now).await.status(),
+                StatusCode::BAD_REQUEST
+            );
+        }
+        for outside in [3600, 10800] {
+            set_exchange_output(&issuer, output.clone(), Some(outside));
+            let wire = mismatched(Extensions::scope_with_expiry(scope, outside as u64).unwrap());
+            assert_eq!(
+                issuer.issue_at(&parts, &wire, now).await.status(),
+                StatusCode::BAD_REQUEST
+            );
+        }
+        assert_eq!(store.spend_count(), 1);
+        assert_eq!(store.list(now as i64).unwrap()[0].used, 1);
+        for configured in [None, Some(expiry as i64)] {
+            set_exchange_output(&issuer, output.clone(), configured);
+            let auth = build_authorization_header(&source_token(
+                &exchange_source(&issuer),
+                if configured.is_some() { 6 } else { 5 },
+            ));
+            let parts = exchange_parts(&auth, REQUEST_MEDIA, None);
+            let (msg, state) = public.blind(&extensions.serialize(), &input).unwrap();
+            let mut request = scope_only.clone();
+            request.extensions = extensions.clone();
+            request.request.blinded_msg = msg;
+            let response = issuer.issue_at(&parts, &request.to_bytes(), now).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            let raw = to_bytes(response.into_body(), 256).await.unwrap();
+            let sig = public
+                .finalize(state, raw.as_ref().try_into().unwrap())
+                .unwrap();
+            public
+                .verify(&extensions.serialize(), &input, &sig)
+                .unwrap();
+        }
+        assert_eq!(store.spend_count(), 3);
+    }
+
+    #[tokio::test]
+    async fn credit_exchange_checks_the_request_then_issues_after_commit() {
+        use super::credit_support::{challenge, client, credential};
+        use freebird_common::privacy_pass::build_authorization_header;
+
+        let _guard = crate::SPAWN_LOCK.read().await;
+        let dir = tempfile::tempdir().unwrap();
+        let issuer = exchange_fixture_at(dir.path(), 2, 1);
+        set_exchange_output(&issuer, Output::Credit, None);
+        let store = issuer.exchange.as_ref().unwrap().clone();
+        let auth = build_authorization_header(&source_token(&exchange_source(&issuer), 4));
+        let credit_parts = exchange_parts(&auth, CREDIT_REQUEST_MEDIA, None);
+        let ordinary = exchange_request(&issuer).1.wire;
+        let request_parts = exchange_parts(&auth, REQUEST_MEDIA, None);
+        let path = dir.path().join("issuer-credit-keys.sqlite");
+        CreditKeyStore::initialize_at(&path, T0).unwrap();
+        let disabled = CreditTokenRequest {
+            truncated_issuer_key_id: 0,
+            encoded_request: vec![0x80],
+        }
+        .to_bytes();
+        assert_eq!(
+            issuer.issue_at(&credit_parts, &disabled, T0).await.status(),
+            StatusCode::BAD_REQUEST
+        );
+        let issuer = issuer
+            .with_credit(path, T0, 123, 30, "origin.test")
+            .unwrap();
+        assert_eq!(
+            issuer
+                .issue_at(&request_parts, &ordinary, T0)
+                .await
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+        let metadata = ExtendedTokenRequest {
+            request: MetadataTokenRequest {
+                truncated_token_key_id: 0,
+                blinded_msg: [0; 256],
+            },
+            extensions: Extensions::scope(b"ballot").unwrap(),
+        };
+        assert_eq!(
+            issuer
+                .issue_at(&request_parts, &metadata.to_bytes(), T0)
+                .await
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+        let (challenge, key) = challenge(&issuer, T0).await;
+        let prepared = client(&challenge, &key);
+        let good = CreditTokenRequest::from_bytes(&prepared.body).unwrap();
+        let wrong_key = CreditTokenRequest {
+            truncated_issuer_key_id: good.truncated_issuer_key_id ^ 1,
+            ..good.clone()
+        };
+        let malformed = CreditTokenRequest {
+            encoded_request: vec![0x80],
+            ..good
+        };
+        for bytes in [vec![0], wrong_key.to_bytes(), malformed.to_bytes()] {
+            assert_eq!(
+                issuer.issue_at(&credit_parts, &bytes, T0).await.status(),
+                StatusCode::UNPROCESSABLE_ENTITY
+            );
+        }
+        assert_eq!(store.spend_count(), 0);
+        assert_eq!(store.list(T0 as i64).unwrap()[0].used, 0);
+        store.fail_commit(true);
+        assert_eq!(
+            issuer
+                .issue_at(&credit_parts, &prepared.body, T0)
+                .await
+                .status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        store.fail_commit(false);
+        assert_eq!(store.spend_count(), 0);
+        let wire = prepared.body.clone();
+        let response = issuer.issue_at(&credit_parts, &wire, T0).await;
+        assert_eq!(credential(response, prepared).await.balance().unwrap(), 123);
+        assert_eq!(store.spend_count(), 1);
+        assert_eq!(
+            issuer.issue_at(&credit_parts, &wire, T0).await.status(),
+            StatusCode::FORBIDDEN
         );
     }
 

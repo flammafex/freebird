@@ -2,6 +2,7 @@
 """Exercise Issuer exchange with two loopback deployments and the pinned Node client."""
 from contextlib import closing
 import fcntl
+import hashlib
 import http.client
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
@@ -10,6 +11,7 @@ from pathlib import Path
 import re
 import socket
 import sqlite3
+import struct
 import subprocess
 import tempfile
 import threading
@@ -21,6 +23,7 @@ EXPECTED = (
     b"exchange: A token replay 403\n"
     b"exchange: removed challenge 404; old token refused before and after re-add\n"
     b"exchange: cap 429 with Retry-After\n"
+    b"exchange: scoped mismatch 400; scoped redemption 200; replay 401\n"
 )
 
 
@@ -44,7 +47,48 @@ def config_text(label, issuer_port, origin_port, exchange):
         f'issuer_listen = "127.0.0.1:{issuer_port}"\norigin_listen = "127.0.0.1:{origin_port}"\n'
         f'app_admission = {json.dumps(label == "a")}\n'
         f'exchange = {json.dumps(exchange)}\n'
+        + ('public_metadata = true\nmax_token_lifetime_hours = 48\n' if label == "b" else '')
     )
+
+
+def trust_list(port):
+    with closing(http.client.HTTPConnection("127.0.0.1", port=port, timeout=5)) as connection:
+        connection.request("GET", "/freebird/exchange-sources")
+        response = connection.getresponse()
+        require(response.status == 200 and response.getheader("Content-Type") == "application/json",
+                "exchange trust list was not served as JSON")
+        document = json.loads(response.read())
+    require(document["format"] == "freebird-exchange-sources-v1"
+            and document["issuer-name"] == "issuer-b.test", "wrong trust-list identity")
+
+    def text(value):
+        raw = value.encode("ascii")
+        return struct.pack(">H", len(raw)) + raw
+
+    def optional(value, spec):
+        return b"\0" if value is None else b"\1" + struct.pack(spec, value)
+
+    previous = b"freebird-exchange-sources-v1\0" + text("issuer-b.test")
+    for number, version in enumerate(document["versions"], start=1):
+        sources = version["sources"]
+        require(version["version"] == number, "incorrect trust version")
+        parts = [struct.pack(">QI", number, len(sources))]
+        for source in sources:
+            require(set(source) == {"name", "issuer-name", "directory", "rate", "output", "expires",
+                                   "cutoff", "notice-hours", "active", "token-keys"},
+                    "private or unknown field in trust-list source")
+            keys = source["token-keys"]
+            parts.extend((text(source["name"]), text(source["issuer-name"]),
+                          text(source["directory"]), struct.pack(">H", source["rate"]),
+                          text(source["output"]), optional(source["expires"], ">Q"),
+                          optional(source["cutoff"], ">Q"),
+                          optional(None if source["notice-hours"] == "default" else source["notice-hours"], ">H"),
+                          struct.pack(">BI", source["active"], len(keys)),
+                          b"".join(bytes.fromhex(key) for key in keys)))
+        previous = hashlib.sha256(previous + b"".join(parts)).digest()
+        require(previous.hex() == version["chain"], "invalid trust-list chain")
+    require(bool(document["versions"]) and previous.hex() == document["head"], "bad trust-list head")
+    return document["versions"]
 
 
 def main():
@@ -140,7 +184,8 @@ def main():
 
             phase = "setup"
             run([binary, "setup", a_config])
-            run([binary, "setup", b_config])
+            # Debug builds can take several minutes to generate the metadata safe primes.
+            run([binary, "setup", b_config], timeout=600)
             require(not (a_state / "exchange.sqlite").exists(), "exchange state created while off")
             require((b_state / "exchange.sqlite").is_file(), "setup did not create exchange state")
             print("exchange setup: passed", flush=True)
@@ -174,7 +219,8 @@ def main():
                  "https://issuer-a.test/.well-known/private-token-issuer-directory",
                  "2", "--ca", invalid_ca], expect=b"exchange command failed")
             require(run([binary, "exchange-list", b_state]) == b"end\n", "invalid CA installed a source")
-            key_id = run([*add, "--rate", "2"])
+            run([*add, "--rate", "2"], expect=b"run while the Issuer serves")
+            key_id = run([*add, "--rate", "2", "--allow-amplification"])
             require(re.fullmatch(rb"[0-9a-f]{64}\n", key_id), "public key ID missing")
             genesis_id = key_id.strip().decode("ascii")
             require([row[:2] + row[3:] for row in key_rows(b_state)] ==
@@ -215,7 +261,7 @@ def main():
                          mock_url, "1", "--notice-hours", "0", "--cutoff", cutoff])
                     require(b"warning: the exchange source serves no valid key history\n" in diagnostics[-1],
                             "cutoff add without valid history did not warn")
-                    require(f"source missing-history issuer-a.test 1 0 1 ordinary active 0 {cutoff}\n"
+                    require(f"source missing-history issuer-a.test 1 0 1 ordinary active 0 {cutoff} -\n"
                             .encode("ascii") in run([binary, "exchange-list", warning_state]),
                             "offline add did not persist the notice and cutoff")
                 finally:
@@ -245,6 +291,15 @@ def main():
                           genesis_id, secrets, node_log])
             require(output == EXPECTED, "interop output mismatch")
             print(output.decode("ascii"), end="", flush=True)
+
+            phase = "follow the public trust-list chain"
+            before = trust_list(b_port)
+            run([binary, "exchange-set", b_state, "alpha", "--cap", "6"])
+            after = trust_list(b_port)
+            require(after[:-1] == before, "exchange-set did not append to the previous chain")
+            require(after[-1]["sources"] == before[-1]["sources"],
+                    "changing a cap affected public source fields")
+            print("exchange trust list: append, chain, and field whitelist passed", flush=True)
 
             phase = "follow a real scheduled rotation"
             # Hold a second view of A at a longer notice so we can prove refusal at

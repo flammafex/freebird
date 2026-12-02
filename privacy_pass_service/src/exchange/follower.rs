@@ -60,6 +60,7 @@ impl Source {
             && self.settings.notice_hours == other.settings.notice_hours
             && self.notice == other.notice
             && self.settings.cutoff == other.settings.cutoff
+            && self.settings.rate == other.settings.rate
     }
 }
 
@@ -88,7 +89,7 @@ impl Exchange {
                     .notice_hours
                     .map_or(default_notice, |hours| u64::from(hours) * follow::HOUR),
                 settings,
-                epoch: r.get(8)?,
+                epoch: r.get(10)?,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -96,7 +97,7 @@ impl Exchange {
 
     /// The manager reconciles only on management changes (or retries a failed store read).
     /// Dropping it cancels its workers; workers validate their configuration again at commit.
-    pub(super) async fn follow_sources(self: Arc<Self>, default_notice: u64) {
+    pub(super) async fn follow_sources(self: Arc<Self>, default_notice: u64, issuer_name: String) {
         let mut changes = self.changed.subscribe();
         let mut workers = HashMap::<String, Worker>::new();
         loop {
@@ -129,6 +130,7 @@ impl Exchange {
                                     self.clone(),
                                     source.clone(),
                                     notifications,
+                                    issuer_name.clone(),
                                 )),
                                 source,
                             }
@@ -165,7 +167,12 @@ async fn fetch(source: &SourceSettings, client: &Follower) -> Result<Snapshot> {
     })
 }
 
-async fn run(store: Arc<Exchange>, source: Arc<Source>, mut wake: mpsc::Receiver<()>) {
+async fn run(
+    store: Arc<Exchange>,
+    source: Arc<Source>,
+    mut wake: mpsc::Receiver<()>,
+    issuer_name: String,
+) {
     let name = &source.settings.name;
     let Ok(client) = source.settings.follower() else {
         eprintln!("exchange follower: {name}: cannot build directory client");
@@ -174,7 +181,14 @@ async fn run(store: Arc<Exchange>, source: Arc<Source>, mut wake: mpsc::Receiver
     let mut retry = follow::FIRST_RETRY;
     let mut last = Vec::new();
     loop {
-        let result = match fetch(&source.settings, &client).await {
+        let (snapshot, warning) = tokio::join!(
+            fetch(&source.settings, &client),
+            amplification_warning(&source.settings, &client, &issuer_name),
+        );
+        if let Some(warning) = warning {
+            eprintln!("exchange follower: {name}: {warning}");
+        }
+        let result = match snapshot {
             Ok(snapshot) => {
                 if snapshot.history.is_none() {
                     eprintln!("exchange follower: {name}: key history unavailable or invalid");
@@ -218,6 +232,18 @@ async fn run(store: Arc<Exchange>, source: Arc<Source>, mut wake: mpsc::Receiver
                 }
             },
         }
+    }
+}
+
+async fn amplification_warning(
+    settings: &SourceSettings,
+    client: &Follower,
+    issuer_name: &str,
+) -> Option<&'static str> {
+    if settings.rate > 1 && matches!(settings.amplification(client, issuer_name).await, Ok(true)) {
+        Some("direct exchange cycle can amplify tokens")
+    } else {
+        None
     }
 }
 
@@ -449,6 +475,9 @@ impl Plan<'_, '_> {
         if !announced || self.source.notice != 0 {
             supersede(self.tx, name, when, when)?;
         }
+        if known.is_none() {
+            trust::append(self.tx)?;
+        }
         // The current-key step can precede an announcement in the same snapshot.
         self.held = held(self.tx, name)?;
         Ok(())
@@ -476,15 +505,22 @@ fn apply(store: &Exchange, source: &Source, snapshot: &Snapshot) -> Result<Repor
     let now = snapshot.observed;
     let retired_ids = {
         let mut stmt = tx.prepare(
-            "UPDATE source_keys SET retired_at=MAX(installed_at,superseded_at+?3)
-             WHERE source=?1 AND retired_at IS NULL AND superseded_at<=?2 RETURNING key_id",
+            "SELECT key_id FROM source_keys WHERE source=?1 AND retired_at IS NULL
+             AND superseded_at<=?2 ORDER BY key_id",
         )?;
-        let rows = stmt.query_map(
-            params![name, retirement_threshold(now), follow::RETIRE_AFTER as i64],
-            |r| r.get::<_, [u8; 32]>(0),
-        )?;
+        let rows = stmt.query_map(params![name, retirement_threshold(now)], |r| {
+            r.get::<_, [u8; 32]>(0)
+        })?;
         rows.collect::<rusqlite::Result<Vec<_>>>()?
     };
+    for id in &retired_ids {
+        tx.execute(
+            "UPDATE source_keys SET retired_at=MAX(installed_at,superseded_at+?3)
+             WHERE source=?1 AND key_id=?2",
+            params![name, id, follow::RETIRE_AFTER as i64],
+        )?;
+        trust::append(&tx)?;
+    }
     let changes = retired_ids
         .iter()
         .map(|id| format!("retired superseded key {}", hex(id)))
@@ -499,6 +535,7 @@ fn apply(store: &Exchange, source: &Source, snapshot: &Snapshot) -> Result<Repor
             notices: Vec::new(),
         },
     };
+    let mut cutoff_membership_changed = false;
     if let Some(history) = &snapshot.history {
         for key in &mut plan.held {
             if key.start.evidence != Evidence::History {
@@ -507,6 +544,8 @@ fn apply(store: &Exchange, source: &Source, snapshot: &Snapshot) -> Result<Repor
                         "UPDATE source_keys SET starts_at=?3,start_evidence='history' WHERE source=?1 AND key_id=?2",
                         params![name, key.id, start.at],
                     )?;
+                    let cutoff = source.settings.cutoff;
+                    cutoff_membership_changed |= key.start.allowed(cutoff) != start.allowed(cutoff);
                     key.start = start;
                     plan.report.changes.push(format!(
                         "updated key {} start to {} (evidence history)",
@@ -516,6 +555,9 @@ fn apply(store: &Exchange, source: &Source, snapshot: &Snapshot) -> Result<Repor
                 }
             }
         }
+    }
+    if cutoff_membership_changed {
+        trust::append_if_changed(&tx)?;
     }
     let typed = || {
         snapshot
@@ -670,6 +712,14 @@ mod tests {
             .is_empty());
         let report = poll(&store, &source, AT + 420, vec![announce(&next, None)]);
         assert!(report.changes[0].contains("retired superseded key"));
+        let body = store.trust_document("issuer.test").unwrap();
+        let versions = trust::verify(body.as_bytes(), "issuer.test", None).unwrap();
+        assert_eq!(versions.len(), 3);
+        let mut both = vec![hex(&first.key_id()), hex(&next.key_id())];
+        both.sort();
+        assert_eq!(versions[0].sources[0].token_keys, [hex(&first.key_id())]);
+        assert_eq!(versions[1].sources[0].token_keys, both);
+        assert_eq!(versions[2].sources[0].token_keys, [hex(&next.key_id())]);
         let report = poll(
             &store,
             &source,
@@ -814,6 +864,7 @@ mod tests {
     struct Replies {
         directory: String,
         history: Option<String>,
+        trust: Option<String>,
     }
 
     async fn serve(
@@ -826,6 +877,7 @@ mod tests {
             listener.local_addr().unwrap()
         );
         let history = replies.clone();
+        let trust_list = replies.clone();
         let (requests, received) = mpsc::unbounded_channel();
         let app = Router::new()
             .route(
@@ -846,6 +898,17 @@ mod tests {
                         .lock()
                         .unwrap()
                         .history
+                        .clone()
+                        .ok_or(StatusCode::NOT_FOUND)
+                }),
+            )
+            .route(
+                trust::PATH,
+                get(move || async move {
+                    trust_list
+                        .lock()
+                        .unwrap()
+                        .trust
                         .clone()
                         .ok_or(StatusCode::NOT_FOUND)
                 }),
@@ -873,6 +936,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn follower_warns_on_valid_amplification_without_removing_the_source() {
+        let _guard = crate::SPAWN_LOCK.read().await;
+        let now = crate::app_admission::now_seconds().unwrap();
+        let first = super::super::tests::secret().public_key().unwrap();
+        let replies = Arc::new(Mutex::new(Replies {
+            directory: directory(&[announce(&first, None)]),
+            history: None,
+            trust: Some(trust::partner_document(true)),
+        }));
+        let (url, server, _) = serve(replies.clone()).await;
+        let mut settings = super::super::tests::settings(2, 2);
+        settings.directory_url = url;
+        let (_dir, store, _, _) = fixture(settings.clone(), now);
+        let client = settings.follower().unwrap();
+        assert_eq!(
+            amplification_warning(&settings, &client, "issuer.test").await,
+            Some("direct exchange cycle can amplify tokens")
+        );
+        assert!(store.current("alpha", now).unwrap().is_some());
+        settings.rate = 1;
+        assert!(amplification_warning(&settings, &client, "issuer.test")
+            .await
+            .is_none());
+        settings.rate = 2;
+        replies.lock().unwrap().trust = Some(trust::partner_document(false));
+        assert!(amplification_warning(&settings, &client, "issuer.test")
+            .await
+            .is_none());
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn verified_history_wins_and_later_upgrades_held_announced_and_first_seen_keys() {
         let _spawn_guard = crate::SPAWN_LOCK.read().await;
         let now = crate::app_admission::now_seconds().unwrap();
@@ -892,6 +987,7 @@ mod tests {
         head["head"] = "wrong".into();
         let future = hour + 3 * HOUR;
         let replies = Arc::new(Mutex::new(Replies {
+            trust: None,
             directory: directory(&[announce(&next, Some(future)), announce(&first, None)]),
             history: None,
         }));
@@ -986,6 +1082,7 @@ mod tests {
         let now = crate::app_admission::now_seconds().unwrap();
         let genesis = super::super::tests::secret().public_key().unwrap();
         let replies = Arc::new(Mutex::new(Replies {
+            trust: None,
             directory: directory(&[announce(&genesis, None)]),
             history: None,
         }));
@@ -995,7 +1092,7 @@ mod tests {
         settings.notice_hours = Some(0);
         let (_dir, store, _, _) = fixture(settings.clone(), now);
         let store = Arc::new(store);
-        let manager = store.start_followers(follow::HOUR);
+        let manager = store.start_followers(follow::HOUR, "issuer.test".to_owned());
         let wait = Duration::from_secs(5);
         assert_eq!(
             tokio::time::timeout(wait, requests.recv()).await.unwrap(),

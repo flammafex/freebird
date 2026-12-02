@@ -405,17 +405,28 @@ impl Follower {
 
     /// Uses the directory's transport and authority, not its path or query.
     pub(crate) async fn fetch_history(&self) -> Result<Vec<u8>> {
-        let url = reqwest::Url::parse(&self.url)?.join(crate::key_history::PATH)?;
+        self.fetch_document(crate::key_history::PATH, BODY_LIMIT)
+            .await
+    }
+
+    pub(crate) async fn fetch_exchange_sources(&self) -> Result<Vec<u8>> {
+        // Trust lists contain full snapshots, not one record per key.
+        self.fetch_document(crate::exchange::trust::PATH, 4 * 1024 * 1024)
+            .await
+    }
+
+    async fn fetch_document(&self, path: &str, limit: usize) -> Result<Vec<u8>> {
+        let url = reqwest::Url::parse(&self.url)?.join(path)?;
         let mut response = self.client.get(url).send().await?;
         ensure!(
             response.status() == reqwest::StatusCode::OK,
-            "key history unavailable"
+            "issuer document unavailable"
         );
         let mut body = Vec::new();
         while let Some(chunk) = response.chunk().await? {
             ensure!(
-                body.len() + chunk.len() <= BODY_LIMIT,
-                "key history too large"
+                body.len() + chunk.len() <= limit,
+                "issuer document too large"
             );
             body.extend_from_slice(&chunk);
         }

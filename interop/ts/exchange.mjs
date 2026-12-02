@@ -4,8 +4,9 @@ import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { appendFile, readFile } from 'node:fs/promises';
 import { promisify } from 'node:util';
-import { publicVerif, TokenChallenge } from '@cloudflare/privacypass-ts';
+import { publicVerif, TokenChallenge, Extensions, Extension } from '@cloudflare/privacypass-ts';
 import { requestAdmission } from '../../packages/freebird-server/src/index.mjs';
+import { parsePrivateTokenChallenge } from '../../packages/freebird-client/src/protocol.mjs';
 import { loopbackBase, parseChallenge } from './issue.mjs';
 
 const MEDIA = 'application/private-token-request';
@@ -103,7 +104,7 @@ async function main([aArg, bArg, originArg, binary, state, keyFile, sourceId, se
   assert.notDeepEqual(fresh.bytes, old.bytes);
   assert.equal((await issue(b, await prepare(target), { Authorization: unusedOldToken })).status, 403);
   console.log('exchange: removed challenge 404; old token refused before and after re-add');
-  assert.equal((await manage('exchange-list', state)), 'source alpha issuer-a.test 2 1 1 ordinary active default -\nend\n');
+  assert.equal((await manage('exchange-list', state)), 'source alpha issuer-a.test 2 1 1 ordinary active default - -\nend\n');
 
   const freshToken = await sourceToken(fresh);
   assert.equal((await issue(b, await prepare(target), { Authorization: freshToken })).status, 200);
@@ -113,6 +114,40 @@ async function main([aArg, bArg, originArg, binary, state, keyFile, sourceId, se
   assert.match(capped.headers.get('retry-after'), /^[1-9][0-9]*$/);
   assert.ok(Number(capped.headers.get('retry-after')) <= 86400);
   console.log('exchange: cap 429 with Retry-After');
+
+  const scope = 'ballot:exchange';
+  const scopedHeaders = { 'Freebird-Scope': scope };
+  const expires = (Math.floor(Date.now() / 3600000) + 3) * 3600;
+  assert.equal(await manage('exchange-set', state, 'alpha', '--cap', '3', '--output',
+    `scoped:${scope}`, '--expires', String(expires)), 'ok\n');
+  const scopedChallenge = await request(origin, PROTECTED, { headers: scopedHeaders });
+  assert.equal(scopedChallenge.status, 401);
+  const parsed = parsePrivateTokenChallenge(scopedChallenge.headers.get('www-authenticate'));
+  const value = TokenChallenge.deserialize(Uint8Array.from(parsed.bytes));
+  assert.equal(value.tokenType, 0xda7a);
+  const expiration = new Uint8Array(16);
+  const expirationView = new DataView(expiration.buffer);
+  expirationView.setBigUint64(0, 3600n);
+  expirationView.setBigUint64(8, BigInt(expires));
+  async function prepareScoped(label) {
+    const extensions = new Extensions([
+      new Extension(1, expiration), new Extension(0xfb01, new TextEncoder().encode(label)),
+    ]);
+    const client = new publicVerif.ClientWithMetadata(publicVerif.PartiallyBlindRSAMode.PSS,
+      extensions);
+    const body = (await client.createTokenRequest(value, parsed.spki)).serialize();
+    return { body, client, extensions };
+  }
+  const headers = { Authorization: cappedToken };
+  assert.equal((await issue(b, await prepareScoped('ballot:wrong'), headers)).status, 400);
+  const scoped = await prepareScoped(scope);
+  const authorization = await finalize(await issue(b, scoped, headers), scoped.client);
+  const encodedExtensions = Buffer.from(scoped.extensions.serialize()).toString('base64')
+    .replaceAll('+', '-').replaceAll('/', '_');
+  const redemption = { ...scopedHeaders, Authorization: `${authorization}, extensions="${encodedExtensions}"` };
+  assert.equal((await request(origin, PROTECTED, { headers: redemption })).status, 200);
+  assert.equal((await request(origin, PROTECTED, { headers: redemption })).status, 401);
+  console.log('exchange: scoped mismatch 400; scoped redemption 200; replay 401');
 }
 
 main(process.argv.slice(2)).catch(() => {
