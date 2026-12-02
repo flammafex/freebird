@@ -1,21 +1,20 @@
 // Shared request helpers for the token and credit flows. They import no Privacy Pass library, so the
 // credit flow works without the type-2 peer.
 import { DIRECTORY_PATH, checkDirectory, parseJSON, transportAllowed } from './protocol.mjs';
-import { configure, discard, readText, refusal, send } from './transport.mjs';
-import { protocolError } from './errors.mjs';
+import { readText, refusal, send } from './transport.mjs';
 
 const DIRECTORY_ACCEPT = 'application/private-token-issuer-directory, application/json';
 const DIRECTORY_LIMIT = 65536;
 const FORBIDDEN_METHODS = ['CONNECT', 'TRACE', 'TRACK'];
 
-export async function loadDirectory(config) {
+export async function loadDirectory(config, { requireUsableKey = true } = {}) {
   const directoryURL = new URL(DIRECTORY_PATH, config.origin);
   const directoryResponse = await send('directory', directoryURL, {
     headers: { Accept: DIRECTORY_ACCEPT },
   }, config);
   if (directoryResponse.status !== 200) throw await refusal('directory', directoryResponse);
   return checkDirectory(parseJSON(await readText('directory', directoryResponse, DIRECTORY_LIMIT)),
-    directoryURL.href, { allowInsecureLoopback: config.allowInsecureLoopback });
+    directoryURL.href, { allowInsecureLoopback: config.allowInsecureLoopback, requireUsableKey });
 }
 
 export function protectedURL(value, allowInsecureLoopback) {

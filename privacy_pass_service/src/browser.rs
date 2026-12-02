@@ -112,11 +112,22 @@ pub(crate) async fn cors(
                 header::ACCESS_CONTROL_MAX_AGE,
                 HeaderValue::from_static("600"),
             );
-        } else if exposes_challenge && headers.contains_key(header::WWW_AUTHENTICATE) {
-            headers.insert(
-                header::ACCESS_CONTROL_EXPOSE_HEADERS,
-                HeaderValue::from_static("WWW-Authenticate"),
-            );
+        } else {
+            let exposes = match (
+                exposes_challenge && headers.contains_key(header::WWW_AUTHENTICATE),
+                headers.contains_key(header::RETRY_AFTER),
+            ) {
+                (true, true) => Some("WWW-Authenticate, Retry-After"),
+                (true, false) => Some("WWW-Authenticate"),
+                (false, true) => Some("Retry-After"),
+                (false, false) => None,
+            };
+            if let Some(exposes) = exposes {
+                headers.insert(
+                    header::ACCESS_CONTROL_EXPOSE_HEADERS,
+                    HeaderValue::from_static(exposes),
+                );
+            }
         }
     }
     response

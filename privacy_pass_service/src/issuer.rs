@@ -2606,6 +2606,67 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn exchange_browser_cors_exposes_retry_after_only_to_the_configured_origin() {
+        use freebird_common::privacy_pass::build_authorization_header;
+        use tower::Service;
+
+        let _guard = crate::SPAWN_LOCK.read().await;
+        let dir = tempfile::tempdir().unwrap();
+        let issuer = Arc::new(exchange_fixture_at(dir.path(), 1, 1));
+        let origin = "https://origin.test";
+        let router = router_with(
+            issuer.clone(),
+            None,
+            Some(BrowserOrigin::parse(origin).unwrap()),
+        );
+        let challenge = exchange_source(&issuer);
+        let (_, request) = exchange_request(&issuer);
+        let post = |browser_origin, nonce| {
+            Request::builder()
+                .uri("/private-token/issue")
+                .method("POST")
+                .header(header::ORIGIN, browser_origin)
+                .header(
+                    header::AUTHORIZATION,
+                    build_authorization_header(&source_token(&challenge, nonce)),
+                )
+                .header(header::CONTENT_TYPE, REQUEST_MEDIA)
+                .body(Body::from(request.wire.clone()))
+                .unwrap()
+        };
+        assert_eq!(
+            router.clone().call(post(origin, 1)).await.unwrap().status(),
+            StatusCode::OK
+        );
+        for (nonce, browser_origin) in [(2, origin), (3, "https://other.test")] {
+            let response = router
+                .clone()
+                .call(post(browser_origin, nonce))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+            assert!(response.headers().contains_key(header::RETRY_AFTER));
+            if browser_origin == origin {
+                assert_eq!(
+                    response.headers()[header::ACCESS_CONTROL_ALLOW_ORIGIN],
+                    origin
+                );
+                assert_eq!(
+                    response.headers()[header::ACCESS_CONTROL_EXPOSE_HEADERS],
+                    "Retry-After"
+                );
+            } else {
+                assert!(!response
+                    .headers()
+                    .contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN));
+                assert!(!response
+                    .headers()
+                    .contains_key(header::ACCESS_CONTROL_EXPOSE_HEADERS));
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn exchange_single_batch_replay_and_day_cap() {
         use freebird_common::privacy_pass::build_authorization_header;
 

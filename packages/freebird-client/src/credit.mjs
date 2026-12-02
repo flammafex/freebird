@@ -7,11 +7,11 @@
 import { FreebirdError, protocolError } from './errors.mjs';
 import { decodePaddedBase64url, encodePaddedBase64url, equalBytes } from './encoding.mjs';
 import {
-  authorizationHeader, isAdmissionCode, parseJSON, parsePrivateTokenChallenge, parseRetryAfter,
-  scopeFromExtensions,
+  isAdmissionCode, parseJSON, parsePrivateTokenChallenge, parseRetryAfter,
 } from './protocol.mjs';
 import { configure, discard, readBytes, readText, refusal, send } from './transport.mjs';
 import { loadDirectory, protectedURL, requestInit } from './request.mjs';
+import { issuanceRefusalStage, spendMethod, validateSpendChoice } from './spend.mjs';
 
 export const CREDIT_TOKEN_TYPE = 0xe5ad;
 const CHALLENGE_PATH = '/freebird/credit/challenge';
@@ -201,25 +201,30 @@ export class CreditWallet {
 
 /**
  * Fetch a credential for the Issuer's current epoch and key. `wasm` is the loaded module. Give
- * `admission` (a code, or a function that returns one) or `standing` (a standing token), and
+ * `admission` (a code, or a function that returns one), `standing`, or `exchange`, and
  * optionally `wallet` (a `CreditWallet`, which is created if absent). The Issuer's challenge must
- * match `expected` when that is given. If the credential is finalized under another epoch, the
- * challenge is fetched once more and the admission function is called again.
+ * match `expected` when that is given. For direct admission, if the credential is finalized
+ * under another epoch, the challenge is fetched once more and the admission function is called again.
  *
  * The Issuer spends an admission code even when the client cannot finalize the response, so a
  * retry needs a fresh code: pass `admission` as a function.
  *
  * @returns {Promise<CreditWallet>} The wallet, which is updated in place.
  */
-export async function obtainCredential(options = {}) {
+export async function obtainCredential(options = {}, exchangeAuthorization) {
   const config = configure(options);
   const wasm = requireWasm(options.wasm);
   const wallet = requireWallet(options.wallet ?? new CreditWallet());
-  const admission = creditAdmission(options);
+  return issueCredential(config, wasm, wallet, spendMethod(options, config), exchangeAuthorization, options.expected);
+}
+
+async function issueCredential(config, wasm, wallet, spend, exchangeAuthorization, expected) {
+  const authorize = creditAdmission(config, spend, exchangeAuthorization);
   for (let attempt = 1; ; attempt++) {
-    const retry = await issueOnce(config, wasm, wallet, admission, options.expected);
+    const retry = await issueOnce(config, wasm, wallet, spend.exchange, authorize, expected);
     if (!retry) return wallet;
-    if (attempt >= 2) {
+    // A retry would spend another source token and could call the source admission twice.
+    if (spend.exchange !== undefined || attempt >= 2) {
       throw new FreebirdError('The credit context changed during issuance; try again later.', {
         stage: 'issuance', reason: 'protocol',
       });
@@ -236,12 +241,15 @@ export async function obtainCredential(options = {}) {
  * Resolves to `{ response, wallet, refund }`. `refund` is `'refunded'` when the wallet holds the new
  * balance, or `'pending'` when the spend awaits its refund (call `collectRefunds` later). `response` is `null`
  * when the response was lost. Any other response is returned unchanged.
- * Pass `admission` or `standing` only when the wallet may need a credential.
+ * Pass `admission`, `standing`, or `exchange` when the wallet may need a credential.
  */
-export async function fetchWithCredits(url, options = {}) {
+export async function fetchWithCredits(url, options = {}, exchangeAuthorization) {
   const config = configure(options);
   const wasm = requireWasm(options.wasm);
   const wallet = requireWallet(options.wallet);
+  const couldCover = wallet.balance > 0 || wallet.pendingSpends > 0;
+  validateSpendChoice(options, couldCover);
+  const spend = !couldCover || options.exchange !== undefined ? spendMethod(options, config) : undefined;
   const wait = refundWait(options);
   const target = protectedURL(url, config.allowInsecureLoopback);
   const init = requestInit(options.init);
@@ -267,7 +275,7 @@ export async function fetchWithCredits(url, options = {}) {
     await collectRefunds({ ...options, refundWaitSeconds: 0 });
   }
   if (!wallet.covers(described, cost)) {
-    await obtainCredential({ ...options, wallet, expected: described });
+    await issueCredential(config, wasm, wallet, spend ?? spendMethod(options, config), exchangeAuthorization, described);
   }
 
   const spent = fromWasm('access', () => wasm.proveSpend(wallet.issuer, wallet._credential(), cost));
@@ -386,7 +394,7 @@ function finalizeOne(wasm, wallet, entry, refund) {
 }
 
 // One issuance attempt. Returns `true` when the credential finalized under another context.
-async function issueOnce(config, wasm, wallet, admission, expected) {
+async function issueOnce(config, wasm, wallet, exchange, authorize, expected) {
   const directory = await loadDirectory(config);
   const issued = await fetchIssuerChallenge(config);
   checkCreditChallenge(issued, directory);
@@ -401,13 +409,12 @@ async function issueOnce(config, wasm, wallet, admission, expected) {
     challenge.keyId,
   ));
   const body = concat(new Uint8Array([0xe5, 0xad, challenge.keyId[31]]), request);
-  const credential = await admission();
   const response = await send('issuance', directory.requestURL, {
     method: 'POST',
-    headers: { 'Content-Type': REQUEST_MEDIA, Accept: RESPONSE_MEDIA, ...credential },
+    headers: { 'Content-Type': REQUEST_MEDIA, Accept: RESPONSE_MEDIA, ...await authorize() },
     body,
   }, config);
-  if (response.status !== 200) throw await refusal('issuance', response);
+  if (response.status !== 200) throw await refusal(issuanceRefusalStage(response, exchange), response);
   if (response.headers.get('content-type')?.split(';')[0].trim() !== RESPONSE_MEDIA) {
     await discard(response);
     throw protocolError('issuance', 'Invalid credit response media type.');
@@ -541,31 +548,17 @@ function sameChallenge(left, right) {
     && equalBytes(left.credentialContext, right.credentialContext) && equalBytes(left.keyId, right.keyId);
 }
 
-// The admission for one issuance: a code (a string, or a function that returns one) or a standing token.
-function creditAdmission(options) {
-  const hasAdmission = options.admission !== undefined;
-  const hasStanding = options.standing !== undefined;
-  if (hasAdmission === hasStanding) throw new TypeError('Give exactly one of admission or standing.');
-  if (hasStanding) {
-    let header;
-    try {
-      const scope = scopeFromExtensions(decodePaddedBase64url(options.standing.extensions));
-      header = authorizationHeader(options.standing);
-      if (!scope.startsWith('standing:')) throw new Error('not standing');
-    } catch {
-      throw new TypeError('standing must be a standing token { token, extensions } with a standing:<app> scope.');
-    }
-    return async () => ({ Authorization: header });
+function creditAdmission(config, { admission, standing, exchange, expires }, exchangeAuthorization) {
+  if (exchange !== undefined) {
+    if (expires !== undefined) throw protocolError('admission', 'Expiry requires a scoped metadata token.');
+    if (!exchangeAuthorization) throw new TypeError('Exchange requires the main freebird-client entry point.');
+    return () => exchangeAuthorization(config, exchange);
   }
-  if (typeof options.admission !== 'string' && typeof options.admission !== 'function') {
-    throw new TypeError('admission must be an admission code string or a function that returns one.');
-  }
+  if (standing !== undefined) return async () => ({ Authorization: standing });
   return async () => {
-    let code = typeof options.admission === 'function' ? await options.admission() : options.admission;
+    const code = typeof admission === 'function' ? await admission() : admission;
     if (!isAdmissionCode(code)) throw protocolError('admission', 'The admission code is malformed.');
-    const headers = { 'Freebird-Admission': code };
-    code = undefined;
-    return headers;
+    return { 'Freebird-Admission': code };
   };
 }
 

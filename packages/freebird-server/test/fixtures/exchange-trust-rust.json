@@ -1,0 +1,46 @@
+{
+  "format": "freebird-exchange-sources-v1",
+  "issuer-name": "issuer.test",
+  "versions": [
+    {
+      "version": 1,
+      "sources": [
+        {"name":"z","issuer-name":"source.test","directory":"https://source.test/directory","rate":1,"output":"ordinary","expires":null,"cutoff":null,"notice-hours":"default","active":true,"token-keys":["8a286d0a11612382c49adada4fc87f46a1ed91ffe77bcced561980569a54fde2"]}
+      ],
+      "chain": "c378e05929b220e6e71f2a634f15c0b5cd9faf3d5af9ceed50945258b599df06"
+    },
+    {
+      "version": 2,
+      "sources": [
+        {"name":"alpha","issuer-name":"source.test","directory":"https://source.test/directory","rate":2,"output":"ordinary","expires":null,"cutoff":null,"notice-hours":"default","active":true,"token-keys":["8a286d0a11612382c49adada4fc87f46a1ed91ffe77bcced561980569a54fde2"]},
+        {"name":"z","issuer-name":"source.test","directory":"https://source.test/directory","rate":1,"output":"ordinary","expires":null,"cutoff":null,"notice-hours":"default","active":true,"token-keys":["8a286d0a11612382c49adada4fc87f46a1ed91ffe77bcced561980569a54fde2"]}
+      ],
+      "chain": "b8d443b9686924d6f224f977d8226e2db973d7021d3768ea068995b16ca3a2f7"
+    },
+    {
+      "version": 3,
+      "sources": [
+        {"name":"alpha","issuer-name":"source.test","directory":"https://source.test/directory","rate":1,"output":"scoped:ballot:1","expires":7200,"cutoff":1,"notice-hours":"default","active":true,"token-keys":[]},
+        {"name":"z","issuer-name":"source.test","directory":"https://source.test/directory","rate":1,"output":"ordinary","expires":null,"cutoff":null,"notice-hours":"default","active":true,"token-keys":["8a286d0a11612382c49adada4fc87f46a1ed91ffe77bcced561980569a54fde2"]}
+      ],
+      "chain": "33870cd0a493e6fb9024f8c13f8ef257ed49226676a6bd1aef85513c2301044c"
+    },
+    {
+      "version": 4,
+      "sources": [
+        {"name":"alpha","issuer-name":"source.test","directory":"https://source.test/directory","rate":1,"output":"scoped:ballot:1","expires":7200,"cutoff":1,"notice-hours":"default","active":true,"token-keys":[]},
+        {"name":"z","issuer-name":"source.test","directory":"https://source.test/directory","rate":1,"output":"ordinary","expires":null,"cutoff":null,"notice-hours":"default","active":false,"token-keys":[]}
+      ],
+      "chain": "8f3e97c1d831549272920544001f632eaa49fd65749ed52461f59e4206d6cd92"
+    },
+    {
+      "version": 5,
+      "sources": [
+        {"name":"alpha","issuer-name":"source.test","directory":"https://source.test/directory","rate":1,"output":"scoped:ballot:1","expires":7200,"cutoff":1,"notice-hours":7,"active":true,"token-keys":[]},
+        {"name":"z","issuer-name":"source.test","directory":"https://source.test/directory","rate":1,"output":"ordinary","expires":null,"cutoff":null,"notice-hours":7,"active":false,"token-keys":[]}
+      ],
+      "chain": "a181d3cb9d2d3d18194ad507851a0b6263bb62bed2f2de08e8ba7e5262b2eef1"
+    }
+  ],
+  "head": "a181d3cb9d2d3d18194ad507851a0b6263bb62bed2f2de08e8ba7e5262b2eef1"
+}

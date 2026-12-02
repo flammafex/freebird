@@ -3,6 +3,7 @@
 // Keep the application key on the server and out of logs to prevent others from using it to request codes.
 
 export { verifyKeyHistory, verifyTokenOffline } from './history.mjs';
+export { verifyTrustList } from './trust.mjs';
 
 const KEY = /^fba_([A-Za-z0-9_-]{43})$/;
 const CODE = /^[A-Za-z0-9_-]{43}$/;
@@ -497,6 +498,53 @@ export async function fetchKeyHistory({
     reader.releaseLock();
   }
   return JSON.parse(Buffer.concat(chunks).toString('utf8'));
+}
+
+export async function fetchTrustList({
+  issuer, fetch: fetchImpl = globalThis.fetch, allowInsecureLoopback = false,
+} = {}) {
+  const origin = issuerOrigin(issuer, allowInsecureLoopback === true);
+  if (typeof fetchImpl !== 'function') throw new TypeError('fetch must be a function.');
+  const signal = AbortSignal.timeout(TIMEOUT_MS);
+  let response;
+  try {
+    response = await fetchImpl(new URL('/freebird/exchange-sources', origin), {
+      method: 'GET', headers: { Accept: 'application/json' }, redirect: 'error', signal,
+    });
+  } catch {
+    throw new Error(signal.aborted ? 'Trust list request timed out.' : 'Trust list request failed.');
+  }
+  if (response.redirected || response.status !== 200
+      || response.headers.get('content-type')?.split(';')[0].trim().toLowerCase() !== 'application/json') {
+    await discard(response);
+    throw new Error('Invalid trust list response.');
+  }
+  const reader = response.body?.getReader();
+  if (!reader) throw new Error('Missing trust list response.');
+  const chunks = [];
+  let size = 0;
+  try {
+    for (;;) {
+      let chunk;
+      try {
+        chunk = await reader.read();
+      } catch {
+        throw new Error(signal.aborted ? 'Trust list request timed out.' : 'Trust list response could not be read.');
+      }
+      if (chunk.done) break;
+      size += chunk.value.byteLength;
+      if (size > 1024 * 1024) throw new Error('Trust list response too large.');
+      chunks.push(chunk.value);
+    }
+  } finally {
+    void reader.cancel().catch(() => {});
+    reader.releaseLock();
+  }
+  try {
+    return JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(chunks)));
+  } catch {
+    throw new Error('Invalid trust list JSON.');
+  }
 }
 
 // Require the low two bits of the final base64url character to be zero so that each 32-byte value

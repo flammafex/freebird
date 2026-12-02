@@ -142,7 +142,9 @@ export function authorizationExtensions(bytes) {
 // `tokenKeys` and `metadataKeys` list their own series' usable keys at `now` (Unix seconds).
 // RFC 9578 Section 4 allows
 // a scheduled key with a future `not-before` time before the current key, so that key is not usable yet.
-export function checkDirectory(json, directoryURL, { allowInsecureLoopback = false, now = Date.now() / 1000 } = {}) {
+export function checkDirectory(json, directoryURL, {
+  allowInsecureLoopback = false, now = Date.now() / 1000, requireUsableKey = true,
+} = {}) {
   const directory = new URL(directoryURL);
   if (!transportAllowed(directory, allowInsecureLoopback) || directory.username || directory.password) {
     throw protocolError('directory', 'The directory must use HTTPS without credentials.');
@@ -179,7 +181,7 @@ export function checkDirectory(json, directoryURL, { allowInsecureLoopback = fal
       series.push(spki);
     }
   }
-  if (!tokenKeys.length && !metadataKeys.length && !creditKeys.length) {
+  if (requireUsableKey && !tokenKeys.length && !metadataKeys.length && !creditKeys.length) {
     throw protocolError('directory', 'The directory has no usable token key.');
   }
   return { requestURL, issuerHost: directory.host, tokenKeys, metadataKeys, creditKeys };

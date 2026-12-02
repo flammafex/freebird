@@ -7,7 +7,7 @@ export class FreebirdError extends Error {
    *
    * @param {string} message Supply fixed text that contains no sensitive data.
    * @param {{
-   *   stage?: 'directory' | 'challenge' | 'admission' | 'issuance' | 'access' | 'storage',
+   *   stage?: 'directory' | 'challenge' | 'admission' | 'issuance' | 'exchange' | 'access' | 'storage',
    *   status?: number,
    *   retryAfter?: number,
    *   reason?: 'network' | 'timeout' | 'aborted' | 'protocol' | 'http',
