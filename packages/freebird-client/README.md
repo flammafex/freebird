@@ -470,7 +470,8 @@ try {
 
 ## The blind-RSA tests run when the pinned peer is available
 
-Run `node --test` in this directory. The repository uses Node 26. The pure
+Run `node --test` in this directory with Node 23 or later, because the test
+harness resolves the peer through module hooks; the repository uses Node 26. The pure
 tests and tests with mocked `fetch` require no dependency install. The
 blind-RSA flow tests reuse the peer from the demo's pinned dependency install.
 They skip with an explanation if the peer is unavailable. You do not need to
