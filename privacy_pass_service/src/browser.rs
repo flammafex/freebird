@@ -2,6 +2,9 @@
 //! It is independent of every admission method: a page can use invitations, app admission,
 //! or the optional puzzle, and enabling CORS never enables the puzzle.
 use crate::exchange::CHALLENGE_PREFIX;
+
+/// The standing-token challenge, which a page fetches cross-origin and reads from `WWW-Authenticate`.
+const STANDING_PREFIX: &str = "/freebird/standing/";
 use anyhow::{ensure, Context, Result};
 use axum::{
     extract::{Request, State},
@@ -77,8 +80,12 @@ pub(crate) async fn cors(
     let mut origins = request.headers().get_all(header::ORIGIN).iter();
     let allowed = origins.next() == Some(origin.header()) && origins.next().is_none();
     let preflight = request.method() == Method::OPTIONS;
-    let exchange_challenge =
-        request.method() == Method::GET && request.uri().path().starts_with(CHALLENGE_PREFIX);
+    // A page reads these challenges from `WWW-Authenticate`, which browsers hide from
+    // cross-origin scripts unless the response exposes it.
+    let exposes_challenge = request.method() == Method::GET && {
+        let path = request.uri().path();
+        path.starts_with(CHALLENGE_PREFIX) || path.starts_with(STANDING_PREFIX)
+    };
     let mut response = if preflight {
         StatusCode::NO_CONTENT.into_response()
     } else {
@@ -105,7 +112,7 @@ pub(crate) async fn cors(
                 header::ACCESS_CONTROL_MAX_AGE,
                 HeaderValue::from_static("600"),
             );
-        } else if exchange_challenge && headers.contains_key(header::WWW_AUTHENTICATE) {
+        } else if exposes_challenge && headers.contains_key(header::WWW_AUTHENTICATE) {
             headers.insert(
                 header::ACCESS_CONTROL_EXPOSE_HEADERS,
                 HeaderValue::from_static("WWW-Authenticate"),

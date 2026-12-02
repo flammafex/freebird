@@ -455,6 +455,46 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn browser_cors_exposes_the_standing_challenge_to_the_configured_origin() {
+        let _guard = crate::SPAWN_LOCK.read().await;
+        let env = fixture(None);
+        let origin = "https://origin.test";
+        let router = issuer::router_with(
+            env.issuer.clone(),
+            None,
+            Some(crate::browser::BrowserOrigin::parse(origin).unwrap()),
+        );
+        let call = |from: &'static str| {
+            let mut router = router.clone();
+            let request = Request::builder()
+                .method("GET")
+                .uri("/freebird/standing/alpha")
+                .header(header::ORIGIN, from)
+                .body(Body::empty())
+                .unwrap();
+            async move { router.call(request).await.unwrap() }
+        };
+        let allowed = call(origin).await;
+        assert_eq!(allowed.status(), axum::http::StatusCode::UNAUTHORIZED);
+        assert!(allowed.headers().contains_key(header::WWW_AUTHENTICATE));
+        assert_eq!(
+            allowed.headers()[header::ACCESS_CONTROL_ALLOW_ORIGIN],
+            origin
+        );
+        assert_eq!(
+            allowed.headers()[header::ACCESS_CONTROL_EXPOSE_HEADERS],
+            "WWW-Authenticate"
+        );
+        let denied = call("https://other.test").await;
+        assert!(!denied
+            .headers()
+            .contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN));
+        assert!(!denied
+            .headers()
+            .contains_key(header::ACCESS_CONTROL_EXPOSE_HEADERS));
+    }
+
+    #[tokio::test]
     async fn challenge_endpoint_advertises_the_standing_scope_and_refuses_bad_names() {
         let _guard = crate::SPAWN_LOCK.read().await;
         let env = fixture(None);
