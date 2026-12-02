@@ -10,12 +10,15 @@
 //! A key's tokens can be issued from its `not-before` until the next key's `not-before`, and
 //! the Origin accepts them for 300 seconds after that.
 use crate::{fsutil::hex, key_store::KeyRecord};
+use anyhow::{ensure, Result};
 use base64ct::{Base64Url, Encoding};
+use serde::Deserialize;
 use serde_json::json;
 use sha2::{Digest, Sha256};
 
 const DOMAIN: &[u8] = b"freebird-key-history-v1\0";
 const SECONDS_PER_HOUR: u64 = 3600;
+pub(crate) const PATH: &str = "/freebird/key-history";
 
 /// One started key, in start order.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -108,6 +111,63 @@ pub fn document(issuer_name: &str, entries: &[Entry]) -> String {
         "head": chain.last().map(|value| hex(value)),
     })
     .to_string()
+}
+
+/// Verifies the published document, including every intermediate hash and the head.
+pub(crate) fn verify(body: &[u8], issuer_name: &str) -> Result<Vec<Entry>> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "kebab-case")]
+    struct Key {
+        token_type: u16,
+        token_key: String,
+        not_before: u64,
+        chain: String,
+    }
+    #[derive(Deserialize)]
+    #[serde(rename_all = "kebab-case")]
+    struct History {
+        format: String,
+        issuer_name: String,
+        keys: Vec<Key>,
+        head: serde_json::Value,
+    }
+    let history: History = serde_json::from_slice(body)?;
+    ensure!(
+        history.format == "freebird-key-history-v1" && history.issuer_name == issuer_name,
+        "invalid key history identity"
+    );
+    let mut entries = Vec::with_capacity(history.keys.len());
+    for key in &history.keys {
+        let spki = Base64Url::decode_vec(&key.token_key)?;
+        ensure!(
+            Base64Url::encode_string(&spki) == key.token_key
+                && key.not_before.is_multiple_of(SECONDS_PER_HOUR)
+                && key.not_before <= i64::MAX as u64,
+            "invalid key history entry"
+        );
+        entries.push(Entry {
+            token_type: key.token_type,
+            spki,
+            not_before: key.not_before,
+        });
+    }
+    ensure!(
+        entries
+            .windows(2)
+            .all(|pair| (pair[0].not_before, pair[0].token_type)
+                < (pair[1].not_before, pair[1].token_type)),
+        "invalid key history order"
+    );
+    let values = chain(issuer_name, &entries);
+    ensure!(
+        values
+            .iter()
+            .zip(&history.keys)
+            .all(|(value, key)| hex(value) == key.chain)
+            && history.head == json!(values.last().map(|value| hex(value))),
+        "invalid key history chain"
+    );
+    Ok(entries)
 }
 
 #[cfg(test)]

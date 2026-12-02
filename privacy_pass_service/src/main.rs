@@ -44,8 +44,8 @@ Usage:
   freebird-privacy-pass-service app-revoke <issuer-state-dir> <name>
   freebird-privacy-pass-service app-cap <issuer-state-dir> <name> <daily-cap>
   freebird-privacy-pass-service app-list <issuer-state-dir>
-  freebird-privacy-pass-service exchange-add <issuer-state-dir> <name> <source-issuer-name> <directory-url> <daily-cap> [--ca <pem-file>] [--rate <n>]
-  freebird-privacy-pass-service exchange-set <issuer-state-dir> <name> [--cap <n>] [--rate <n>]
+  freebird-privacy-pass-service exchange-add <issuer-state-dir> <name> <source-issuer-name> <directory-url> <daily-cap> [--ca <pem-file>] [--rate <n>] [--notice-hours <n>] [--cutoff <unix>|none]
+  freebird-privacy-pass-service exchange-set <issuer-state-dir> <name> [--cap <n>] [--rate <n>] [--notice-hours <n>] [--cutoff <unix>|none]
   freebird-privacy-pass-service exchange-remove <issuer-state-dir> <name>
   freebird-privacy-pass-service exchange-list <issuer-state-dir>
   freebird-privacy-pass-service recover-issuer-admission <issuer-state-dir>
@@ -192,13 +192,14 @@ fn reject_legacy(dir: &Path) -> Result<()> {
     }
 }
 
-/// Returns the two schema-version errors verbatim so that operators can identify unsupported state.
+/// Returns schema-version errors verbatim so that operators can identify unsupported state.
 /// Uses the supplied generic message for other errors to avoid exposing secrets.
 fn surface(error: &anyhow::Error, generic: &'static str) -> &'static str {
     match error.to_string().as_str() {
         KEY_V1 => KEY_V1,
         ORIGIN_V1 => ORIGIN_V1,
         ORIGIN_V2 => ORIGIN_V2,
+        exchange::V1_REFUSAL => exchange::V1_REFUSAL,
         _ => generic,
     }
 }
@@ -576,6 +577,7 @@ struct IssuerRun<'a> {
     pow: Option<bool>,
     app: Option<bool>,
     exchange: Option<bool>,
+    key_notice: u64,
     public_metadata: Option<bool>,
     /// The most tokens per admission in a generic batch; 1 turns batching off.
     batch_size: usize,
@@ -689,7 +691,7 @@ async fn serve_issuer(run: IssuerRun<'_>) -> Result<()> {
         }
     };
     let issuer = if exchange_on {
-        let exchange = Exchange::open(dir).map_err(|_| EXCHANGE_STATE)?;
+        let exchange = Exchange::open(dir).map_err(|error| surface(&error, EXCHANGE_STATE))?;
         let now = i64::try_from(now).map_err(|_| "invalid system clock")?;
         for source in exchange.list(now).map_err(|_| EXCHANGE_STATE)? {
             if source.rate > run.batch_size {
@@ -781,6 +783,7 @@ async fn serve_issuer(run: IssuerRun<'_>) -> Result<()> {
         None => router,
     };
     let control = ControlListener::bind(dir).map_err(|_| "cannot bind issuer control socket")?;
+    let exchange_task = live_issuer.start_exchange_followers(run.key_notice);
     let stats_task = pow.map(|pow| tokio::spawn(async move { pow.flush_stats().await }));
     let result = tokio::select! {
         result = serve(router, run.bind) => result,
@@ -791,6 +794,9 @@ async fn serve_issuer(run: IssuerRun<'_>) -> Result<()> {
             result.map_err(|_| "issuer control server failed"),
     };
     if let Some(task) = stats_task {
+        task.abort();
+    }
+    if let Some(task) = exchange_task {
         task.abort();
     }
     result
@@ -1847,8 +1853,11 @@ async fn run(args: &[String]) -> Result<()> {
                 cap: control::parse_exchange_cap(cap).ok_or(control::EXCHANGE_ERROR)?,
                 rate: 1,
                 ca_pem: None,
+                notice_hours: None,
+                cutoff: None,
             };
             let mut have_rate = false;
+            let mut have_cutoff = false;
             for option in options.chunks(2) {
                 match option {
                     [flag, path] if flag == "--ca" && source.ca_pem.is_none() => {
@@ -1858,6 +1867,16 @@ async fn run(args: &[String]) -> Result<()> {
                         source.rate =
                             control::parse_exchange_rate(rate).ok_or(control::EXCHANGE_ERROR)?;
                         have_rate = true;
+                    }
+                    [flag, value] if flag == "--notice-hours" && source.notice_hours.is_none() => {
+                        source.notice_hours = Some(
+                            control::parse_exchange_notice(value).ok_or(control::EXCHANGE_ERROR)?,
+                        );
+                    }
+                    [flag, value] if flag == "--cutoff" && !have_cutoff => {
+                        source.cutoff =
+                            control::parse_exchange_cutoff(value).ok_or(control::EXCHANGE_ERROR)?;
+                        have_cutoff = true;
                     }
                     _ => return Err(control::EXCHANGE_ERROR),
                 }
@@ -1872,7 +1891,7 @@ async fn run(args: &[String]) -> Result<()> {
             if !app_admission::valid_name(name) || options.is_empty() {
                 return Err(control::EXCHANGE_ERROR);
             }
-            let (mut cap, mut rate) = ("-", "-");
+            let (mut cap, mut rate, mut notice, mut cutoff) = ("-", "-", "-", "-");
             for option in options.chunks(2) {
                 match option {
                     [flag, value]
@@ -1889,12 +1908,26 @@ async fn run(args: &[String]) -> Result<()> {
                     {
                         rate = value
                     }
+                    [flag, value]
+                        if flag == "--notice-hours"
+                            && notice == "-"
+                            && control::parse_exchange_notice(value).is_some() =>
+                    {
+                        notice = value
+                    }
+                    [flag, value]
+                        if flag == "--cutoff"
+                            && cutoff == "-"
+                            && control::parse_exchange_cutoff(value).is_some() =>
+                    {
+                        cutoff = value
+                    }
                     _ => return Err(control::EXCHANGE_ERROR),
                 }
             }
             let reply = control::exchange_command(
                 Path::new(dir),
-                &format!("exchange-set {name} {cap} {rate}\n"),
+                &format!("exchange-set {name} {cap} {rate} {notice} {cutoff}\n"),
             )
             .await?;
             print_exchange(&reply)
@@ -1971,6 +2004,7 @@ async fn run(args: &[String]) -> Result<()> {
                 pow: Some(config.pow),
                 app: Some(config.app_admission),
                 exchange: Some(config.exchange),
+                key_notice: config.key_notice,
                 public_metadata: Some(config.public_metadata),
                 batch_size: config.batch_size,
                 max_token_lifetime_hours: config.max_token_lifetime_hours,
@@ -2033,6 +2067,7 @@ async fn run(args: &[String]) -> Result<()> {
                 pow: None,
                 app: None,
                 exchange: None,
+                key_notice: config::DEFAULT_KEY_NOTICE_HOURS * HOUR,
                 public_metadata: None,
                 batch_size: 1,
                 max_token_lifetime_hours: 0,
@@ -2130,6 +2165,7 @@ mod tests {
             pow: Some(false),
             app: Some(false),
             exchange: Some(false),
+            key_notice: config::DEFAULT_KEY_NOTICE_HOURS * HOUR,
             public_metadata: Some(false),
             batch_size: 1,
             max_token_lifetime_hours: 0,
@@ -2166,6 +2202,7 @@ mod tests {
             pow: Some(false),
             app: Some(false),
             exchange: Some(false),
+            key_notice: config::DEFAULT_KEY_NOTICE_HOURS * HOUR,
             public_metadata: Some(false),
             batch_size: 1,
             max_token_lifetime_hours: 0,

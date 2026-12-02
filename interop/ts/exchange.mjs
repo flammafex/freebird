@@ -103,7 +103,7 @@ async function main([aArg, bArg, originArg, binary, state, keyFile, sourceId, se
   assert.notDeepEqual(fresh.bytes, old.bytes);
   assert.equal((await issue(b, await prepare(target), { Authorization: unusedOldToken })).status, 403);
   console.log('exchange: removed challenge 404; old token refused before and after re-add');
-  assert.equal((await manage('exchange-list', state)), 'source alpha issuer-a.test 2 1 1 ordinary active\nend\n');
+  assert.equal((await manage('exchange-list', state)), 'source alpha issuer-a.test 2 1 1 ordinary active default -\nend\n');
 
   const freshToken = await sourceToken(fresh);
   assert.equal((await issue(b, await prepare(target), { Authorization: freshToken })).status, 200);

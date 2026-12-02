@@ -23,21 +23,25 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-const HOUR: u64 = 3600;
+pub(crate) const HOUR: u64 = 3600;
 /// Tokens for a superseded key are accepted for 300 seconds after its successor starts. The
 /// Origin then waits 120 more seconds before it may retire the key.
-const RETIRE_AFTER: u64 = 300 + 120;
+pub(crate) const RETIRE_AFTER: u64 = 300 + 120;
 /// The interval between directory checks. The first check runs at startup.
 pub const POLL: Duration = Duration::from_secs(300);
 /// After a failed check, retry after 15 s, then 30 s, 60 s, and so on up to `POLL`, so that an
 /// Origin that starts just before its Issuer catches up quickly.
-const FIRST_RETRY: Duration = Duration::from_secs(15);
+pub(crate) const FIRST_RETRY: Duration = Duration::from_secs(15);
 const TIMEOUT: Duration = Duration::from_secs(10);
 const BODY_LIMIT: usize = 64 * 1024;
 const MAX_ENTRIES: usize = 16;
 /// Each series makes at most this many changes per check, such as retirement then installation.
 const MAX_STEPS: usize = 3;
 const MEDIA_TYPE: &str = "application/private-token-issuer-directory";
+
+pub(crate) fn announcement_timing(at: u64, now: u64, notice: u64) -> (bool, bool) {
+    (at.is_multiple_of(HOUR), at < now.saturating_add(notice))
+}
 
 /// One supported key from the Issuer's directory.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -237,13 +241,13 @@ pub fn plan_typed(
     };
     let at = next.not_before.unwrap_or_default();
     let id = hex(&next.key_id);
-    if !at.is_multiple_of(HOUR) {
+    let (whole_hour, soon) = announcement_timing(at, now, notice);
+    if !whole_hour {
         notices.push(format!(
             "announced key {id} starts at {at}, which is not a whole hour; not installed"
         ));
         return idle(notices);
     }
-    let soon = at < now.saturating_add(notice);
     let install = |notices| Plan {
         step: Step::Install {
             key_id: next.key_id,
@@ -393,6 +397,25 @@ impl Follower {
             ensure!(
                 body.len() + chunk.len() <= BODY_LIMIT,
                 "the Issuer directory is too large"
+            );
+            body.extend_from_slice(&chunk);
+        }
+        Ok(body)
+    }
+
+    /// Uses the directory's transport and authority, not its path or query.
+    pub(crate) async fn fetch_history(&self) -> Result<Vec<u8>> {
+        let url = reqwest::Url::parse(&self.url)?.join(crate::key_history::PATH)?;
+        let mut response = self.client.get(url).send().await?;
+        ensure!(
+            response.status() == reqwest::StatusCode::OK,
+            "key history unavailable"
+        );
+        let mut body = Vec::new();
+        while let Some(chunk) = response.chunk().await? {
+            ensure!(
+                body.len() + chunk.len() <= BODY_LIMIT,
+                "key history too large"
             );
             body.extend_from_slice(&chunk);
         }

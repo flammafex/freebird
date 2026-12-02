@@ -1,14 +1,18 @@
 #!/usr/bin/env python3
 """Exercise Issuer exchange with two loopback deployments and the pinned Node client."""
+from contextlib import closing
 import fcntl
 import http.client
+from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
 import os
 from pathlib import Path
 import re
 import socket
+import sqlite3
 import subprocess
 import tempfile
+import threading
 import time
 
 EXPECTED = (
@@ -109,6 +113,23 @@ def main():
             finally:
                 connection.close()
 
+        def wait_line(child, log, line):
+            deadline = time.monotonic() + 15
+            while time.monotonic() < deadline:
+                require(child.poll() is None, "service exited before follower report")
+                if line.encode("ascii") in log.read_bytes().splitlines():
+                    return
+                time.sleep(.1)
+            raise RuntimeError("expected exchange follower line missing")
+
+        def key_rows(state):
+            # Inspect the evidence B actually persisted without opening the store for writes.
+            with closing(sqlite3.connect((state / "exchange.sqlite").as_uri() + "?mode=ro", uri=True)) as db:
+                return db.execute(
+                    "SELECT source, lower(hex(key_id)), starts_at, start_evidence FROM source_keys "
+                    "WHERE retired_at IS NULL ORDER BY source, starts_at"
+                ).fetchall()
+
         try:
             a_port, a_origin, b_port, b_origin = ports()
             a_base, b_base = f"http://127.0.0.1:{a_port}", f"http://127.0.0.1:{b_port}"
@@ -134,10 +155,13 @@ def main():
             with (a_state / "exchange.sqlite.lock").open("r+b") as lock:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 run([binary, "serve-issuer", "--config", a_opt_in], expect=b"cannot open exchange state")
+            with closing(sqlite3.connect(a_state / "exchange.sqlite")) as db:
+                db.execute("PRAGMA user_version=1")
+            run([binary, "serve-issuer", "--config", a_opt_in], expect=b"initialize fresh state")
             # This database is intentionally unused; corrupt it to verify startup's refusal.
             (a_state / "exchange.sqlite").write_bytes(b"not a database")
             run([binary, "serve-issuer", "--config", a_opt_in], expect=b"cannot open exchange state")
-            start("serve-issuer", "--config", a_config)
+            a_child = start("serve-issuer", "--config", a_config)
             ready(a_port)
             require(challenge_status(a_port) == 404, "disabled route served")
 
@@ -152,6 +176,51 @@ def main():
             require(run([binary, "exchange-list", b_state]) == b"end\n", "invalid CA installed a source")
             key_id = run([*add, "--rate", "2"])
             require(re.fullmatch(rb"[0-9a-f]{64}\n", key_id), "public key ID missing")
+            genesis_id = key_id.strip().decode("ascii")
+            require([row[:2] + row[3:] for row in key_rows(b_state)] ==
+                    [("alpha", genesis_id, "history")], "bootstrap key did not use history")
+            # A source that exposes only its directory must warn when a cutoff is requested.
+            warning_state = tmp / "warning"
+            warning_state.mkdir(mode=0o700)
+            run([binary, "init-issuer-exchange", warning_state])
+            connection = http.client.HTTPConnection("127.0.0.1", a_port, timeout=5)
+            with closing(connection) as conn:
+                conn.request("GET", "/.well-known/private-token-issuer-directory")
+                response = conn.getresponse()
+                require(response.status == 200, "test source directory unavailable")
+                source_directory = response.read(65536)
+
+            class DirectoryOnly(BaseHTTPRequestHandler):
+                def do_GET(self):
+                    if self.path != "/directory":
+                        self.send_response(404)
+                        self.end_headers()
+                        return
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/private-token-issuer-directory")
+                    self.send_header("Content-Length", str(len(source_directory)))
+                    self.end_headers()
+                    self.wfile.write(source_directory)
+
+                def log_message(self, *_):
+                    pass
+
+            with HTTPServer(("127.0.0.1", 0), DirectoryOnly) as no_history:
+                worker = threading.Thread(target=no_history.serve_forever, daemon=True)
+                worker.start()
+                try:
+                    mock_url = f"http://127.0.0.1:{no_history.server_port}/directory"
+                    cutoff = int(time.time()) + 3600
+                    run([binary, "exchange-add", warning_state, "missing-history", "issuer-a.test",
+                         mock_url, "1", "--notice-hours", "0", "--cutoff", cutoff])
+                    require(b"warning: the exchange source serves no valid key history\n" in diagnostics[-1],
+                            "cutoff add without valid history did not warn")
+                    require(f"source missing-history issuer-a.test 1 0 1 ordinary active 0 {cutoff}\n"
+                            .encode("ascii") in run([binary, "exchange-list", warning_state]),
+                            "offline add did not persist the notice and cutoff")
+                finally:
+                    no_history.shutdown()
+                    worker.join()
             positional = start("serve-issuer", b_state, "issuer-b.test",
                                "https://issuer-b.test/private-token/issue", f"127.0.0.1:{b_port}")
             ready(b_port)
@@ -162,7 +231,7 @@ def main():
             print("exchange startup gating: passed", flush=True)
 
             phase = "serve and exchange"
-            start("serve-issuer", "--config", b_config)
+            b_child = start("serve-issuer", "--config", b_config)
             ready(b_port)
             start("serve-origin", "--config", b_config)
             ready(b_origin)
@@ -173,9 +242,44 @@ def main():
             private(node_log)
             output = run(["node", root / "interop/ts/exchange.mjs", a_base, b_base,
                           f"http://127.0.0.1:{b_origin}", binary, b_state, key_file,
-                          key_id.strip().decode("ascii"), secrets, node_log])
+                          genesis_id, secrets, node_log])
             require(output == EXPECTED, "interop output mismatch")
             print(output.decode("ascii"), end="", flush=True)
+
+            phase = "follow a real scheduled rotation"
+            # Hold a second view of A at a longer notice so we can prove refusal at
+            # installation as well as the cutoff on a key that B already holds.
+            beta = [binary, "exchange-add", b_state, "beta", "issuer-a.test", url, "2"]
+            require(run([*beta, "--notice-hours", "720", "--cutoff", "none"]) == key_id,
+                    "live add did not accept the notice and cutoff options")
+            stop(a_child)
+            run([binary, "stage-issuer-key", a_state])
+            staged = re.search(rb"^staged ([0-9a-f]{64}) - - -$",
+                               run([binary, "issuer-key-status", a_state]), re.MULTILINE)
+            require(staged is not None, "staged source key missing")
+            new_id = staged.group(1).decode("ascii")
+            start_at = (int(time.time()) // 3600 + 3) * 3600
+            run([binary, "activate-issuer-key", a_state, new_id, start_at])
+            start("serve-issuer", "--config", a_config)
+            ready(a_port)
+            stop(b_child)
+            b_child = start("serve-issuer", "--config", b_config)
+            b_log = logs[-1]
+            ready(b_port)
+            wait_line(b_child, b_log, f"exchange follower: alpha: installed key {new_id} "
+                      f"to start at {start_at} (evidence announced)")
+            wait_line(b_child, b_log, f"exchange follower: beta: announced key {new_id} "
+                      "is less than the minimum notice away")
+            cutoff = start_at - 1
+            for source in ("alpha", "beta"):
+                reply = run([binary, "exchange-set", b_state, source, "--notice-hours", "1",
+                             "--cutoff", cutoff])
+                require(reply == b"ok\n", "valid source history did not suppress the cutoff warning")
+            wait_line(b_child, b_log, f"exchange follower: alpha: will not use key {new_id} at or after cutoff")
+            wait_line(b_child, b_log, f"exchange follower: beta: will not install key {new_id} at or after cutoff")
+            require([row for row in key_rows(b_state) if row[1] == new_id] ==
+                    [("alpha", new_id, start_at, "announced")], "scheduled cutoff installation mismatch")
+            print("exchange follower: bootstrap history, announced rotation, and cutoff passed", flush=True)
         except RuntimeError as error:
             raise RuntimeError(f"{phase}: {error}") from None
         except (OSError, ValueError, subprocess.SubprocessError):

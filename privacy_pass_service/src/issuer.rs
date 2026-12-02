@@ -236,6 +236,10 @@ impl Issuer {
         Some((self.exchange.clone()?, self.batch_size))
     }
 
+    pub fn start_exchange_followers(&self, notice: u64) -> Option<tokio::task::JoinHandle<()>> {
+        Some(self.exchange.as_ref()?.start_followers(notice))
+    }
+
     /// The live key holder, for the reverse and standing state that reads the same records.
     pub(crate) fn live(&self) -> Arc<LiveKeys> {
         self.live.clone()
@@ -1515,7 +1519,7 @@ pub fn router(issuer: Arc<Issuer>) -> Router {
             get(directory),
         )
         .route("/private-token/issue", post(issue))
-        .route("/freebird/key-history", get(key_history))
+        .route(crate::key_history::PATH, get(key_history))
         .route("/freebird/standing/:name", get(standing_challenge))
         .route("/freebird/credit/challenge", get(credit_challenge))
         .route("/freebird/credit/refund", post(crate::credit_spend::refund));
@@ -2212,6 +2216,7 @@ mod tests {
             .add(
                 &crate::exchange::tests::settings(cap, rate),
                 public.to_spki(),
+                crate::exchange::Start::first_seen(T0 as i64),
                 T0 as i64
             )
             .unwrap()
@@ -2521,7 +2526,12 @@ mod tests {
         let settings = crate::exchange::tests::settings(2, 1);
         let public = crate::exchange::tests::secret().public_key().unwrap();
         store
-            .add(&settings, public.to_spki(), T0 as i64)
+            .add(
+                &settings,
+                public.to_spki(),
+                crate::exchange::Start::first_seen(T0 as i64),
+                T0 as i64,
+            )
             .unwrap()
             .unwrap();
         assert_eq!(
@@ -2582,6 +2592,52 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn exchange_refuses_a_held_key_at_the_cutoff_without_spending() {
+        use crate::exchange::SourceChanges;
+        use freebird_common::privacy_pass::build_authorization_header;
+        let _spawn_guard = crate::SPAWN_LOCK.read().await;
+        let dir = tempfile::tempdir().unwrap();
+        let issuer = exchange_fixture_at(dir.path(), 2, 1);
+        let (_, request) = exchange_request(&issuer);
+        let token = source_token(&exchange_source(&issuer), 91);
+        let parts = exchange_parts(&build_authorization_header(&token), REQUEST_MEDIA, None);
+        let store = issuer.exchange.as_ref().unwrap();
+        let held = store.current("alpha", T0 as i64).unwrap().unwrap();
+        assert!(store
+            .set(
+                "alpha",
+                &SourceChanges {
+                    cutoff: Some(Some(T0 as i64)),
+                    ..Default::default()
+                }
+            )
+            .unwrap());
+        assert_eq!(
+            issuer.issue_at(&parts, &request.wire, T0).await.status(),
+            StatusCode::FORBIDDEN
+        );
+        // A cutoff changed between signature verification and spend must also be obeyed.
+        assert_eq!(
+            store.spend(&held, &token, 1, T0 as i64).unwrap(),
+            Spend::Forbidden
+        );
+        assert_eq!(store.spend_count(), 0);
+        assert!(store
+            .set(
+                "alpha",
+                &SourceChanges {
+                    cutoff: Some(Some(T0 as i64 + 1)),
+                    ..Default::default()
+                }
+            )
+            .unwrap());
+        assert_eq!(
+            issuer.issue_at(&parts, &request.wire, T0).await.status(),
+            StatusCode::OK
+        );
+    }
+
+    #[tokio::test]
     async fn exchange_and_standing_keep_separate_admission_and_caps() {
         use crate::{app_admission::AppClients, reverse::ReverseDb};
         use freebird_common::privacy_pass::{
@@ -2609,6 +2665,7 @@ mod tests {
             .add(
                 &crate::exchange::tests::settings(1, 1),
                 public.to_spki(),
+                crate::exchange::Start::first_seen(T0 as i64),
                 T0 as i64,
             )
             .unwrap()

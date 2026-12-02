@@ -6,7 +6,7 @@ use crate::app_admission::{
     self, AppClients, AppRow, ExpiryRefusal, ScopedError, ScopedPolicy, MAX_DAILY_CAP,
 };
 use crate::config::PublicName;
-use crate::exchange::{self, Exchange, SourceSettings};
+use crate::exchange::{self, Evidence, Exchange, SourceChanges, SourceSettings, Start};
 use crate::issuer::{
     Issuer, LiveError, LiveSeries, CREDIT_NOT_BOUNDARY, CREDIT_OFF, CREDIT_STATUS_UNREADABLE,
     METADATA_OFF, METADATA_STATUS_UNREADABLE, RELOAD_FAILED,
@@ -47,6 +47,8 @@ pub const APP_ERROR: &str =
     "app admission command failed; check arguments and state, and whether the issuer is running";
 pub const EXCHANGE_ERROR: &str =
     "exchange command failed; check arguments and state, and the running issuer's batch_size";
+const HISTORY_WARNING: &str = "warning: the exchange source serves no valid key history\n";
+const EXCHANGE_HISTORY_WAIT: Duration = Duration::from_secs(15);
 pub const SCOPE_ARGUMENT: &str = "--scope must be 1 to 128 visible ASCII characters with no spaces";
 pub const EXPIRES_ARGUMENT: &str =
     "--expires must be a nonzero whole hour as Unix seconds, such as 1798761600";
@@ -371,11 +373,11 @@ enum ExchangeCommand {
     Add {
         settings: SourceSettings,
         spki: Vec<u8>,
+        start: Start,
     },
     Set {
         name: String,
-        cap: Option<i64>,
-        rate: Option<usize>,
+        changes: SourceChanges,
     },
     Remove {
         name: String,
@@ -392,15 +394,45 @@ pub fn parse_exchange_cap(text: &str) -> Option<i64> {
     parse_cap(text)
 }
 
-fn exchange_add_request(settings: &SourceSettings, spki: &[u8]) -> String {
+pub fn parse_exchange_notice(text: &str) -> Option<u16> {
+    let hours: u16 = text.parse().ok()?;
+    (hours.to_string() == text && exchange::valid_notice_hours(hours)).then_some(hours)
+}
+
+fn parse_unsigned_seconds(text: &str) -> Option<i64> {
+    let at: i64 = text.parse().ok()?;
+    (at >= 0 && at.to_string() == text).then_some(at)
+}
+
+pub fn parse_exchange_cutoff(text: &str) -> Option<Option<i64>> {
+    if text == "none" {
+        Some(None)
+    } else {
+        parse_unsigned_seconds(text).map(Some)
+    }
+}
+
+fn number<T: ToString>(value: Option<T>, empty: &str) -> String {
+    value.map_or_else(|| empty.to_owned(), |value| value.to_string())
+}
+
+fn exchange_add_request(settings: &SourceSettings, spki: &[u8], start: Start) -> String {
     let ca = settings
         .ca_pem
         .as_deref()
         .map_or_else(|| "-".to_owned(), Base64UrlUnpadded::encode_string);
     let public = Base64UrlUnpadded::encode_string(spki);
     format!(
-        "exchange-add {} {} {} {} {} {public} {ca}\n",
-        settings.name, settings.issuer_name, settings.directory_url, settings.cap, settings.rate,
+        "exchange-add {} {} {} {} {} {} {} {} {} {public} {ca}\n",
+        settings.name,
+        settings.issuer_name,
+        settings.directory_url,
+        settings.cap,
+        settings.rate,
+        number(settings.notice_hours, "-"),
+        number(settings.cutoff, "none"),
+        start.at,
+        start.evidence.label(),
     )
 }
 
@@ -418,15 +450,24 @@ fn parse_exchange(request: &[u8]) -> Option<ExchangeCommand> {
         return None;
     }
     let name = |text: &str| app_admission::valid_name(text).then(|| text.to_owned());
+    fn optional<T>(text: &str, parse: impl FnOnce(&str) -> Option<T>) -> Option<Option<T>> {
+        if text == "-" {
+            Some(None)
+        } else {
+            parse(text).map(Some)
+        }
+    }
     let fields: Vec<_> = line.split(' ').collect();
     match fields.as_slice() {
-        ["exchange-add", source, issuer, url, cap, rate, spki, ca] => {
+        ["exchange-add", source, issuer, url, cap, rate, notice, cutoff, at, evidence, spki, ca] => {
             let settings = SourceSettings {
                 name: name(source)?,
                 issuer_name: (*issuer).to_owned(),
                 directory_url: (*url).to_owned(),
                 cap: parse_exchange_cap(cap)?,
                 rate: parse_exchange_rate(rate)?,
+                notice_hours: optional(notice, parse_exchange_notice)?,
+                cutoff: parse_exchange_cutoff(cutoff)?,
                 ca_pem: if *ca == "-" {
                     None
                 } else {
@@ -439,20 +480,22 @@ fn parse_exchange(request: &[u8]) -> Option<ExchangeCommand> {
             Some(ExchangeCommand::Add {
                 settings,
                 spki: Base64UrlUnpadded::decode_vec(spki).ok()?,
+                start: Start {
+                    at: parse_unsigned_seconds(at)?,
+                    evidence: Evidence::parse(evidence)?,
+                },
             })
         }
-        ["exchange-set", source, cap, rate] if (*cap, *rate) != ("-", "-") => {
+        ["exchange-set", source, cap, rate, notice, cutoff]
+            if [*cap, *rate, *notice, *cutoff] != ["-"; 4] =>
+        {
             Some(ExchangeCommand::Set {
                 name: name(source)?,
-                cap: if *cap == "-" {
-                    None
-                } else {
-                    Some(parse_exchange_cap(cap)?)
-                },
-                rate: if *rate == "-" {
-                    None
-                } else {
-                    Some(parse_exchange_rate(rate)?)
+                changes: SourceChanges {
+                    cap: optional(cap, parse_exchange_cap)?,
+                    rate: optional(rate, parse_exchange_rate)?,
+                    notice_hours: optional(notice, parse_exchange_notice)?,
+                    cutoff: optional(cutoff, parse_exchange_cutoff)?,
                 },
             })
         }
@@ -471,15 +514,18 @@ fn run_exchange(
     max_rate: usize,
 ) -> Option<String> {
     match command {
-        ExchangeCommand::Add { settings, spki } if settings.rate <= max_rate => {
-            let id = store.add(settings, spki, now).ok()??;
+        ExchangeCommand::Add {
+            settings,
+            spki,
+            start,
+        } if settings.rate <= max_rate => {
+            let id = store.add(settings, spki, *start, now).ok()??;
             Some(format!("ok {}\n", key_status::public_id(&id)))
         }
-        ExchangeCommand::Set { name, cap, rate } if rate.is_none_or(|rate| rate <= max_rate) => {
-            store
-                .set(name, *cap, *rate)
-                .ok()?
-                .then(|| "ok\n".to_owned())
+        ExchangeCommand::Set { name, changes }
+            if changes.rate.is_none_or(|rate| rate <= max_rate) =>
+        {
+            store.set(name, changes).ok()?.then(|| "ok\n".to_owned())
         }
         ExchangeCommand::Remove { name } => store.remove(name).ok()?.then(|| "ok\n".to_owned()),
         ExchangeCommand::List => {
@@ -489,8 +535,14 @@ fn run_exchange(
                 let state = if row.active { "active" } else { "removed" };
                 writeln!(
                     result,
-                    "source {} {} {} {} {} ordinary {state}",
-                    row.name, row.issuer_name, row.cap, row.used, row.rate
+                    "source {} {} {} {} {} ordinary {state} {} {}",
+                    row.name,
+                    row.issuer_name,
+                    row.cap,
+                    row.used,
+                    row.rate,
+                    number(row.notice_hours, "default"),
+                    number(row.cutoff, "-"),
                 )
                 .ok()?;
             }
@@ -499,6 +551,33 @@ fn run_exchange(
         }
         _ => None,
     }
+}
+
+async fn execute_exchange(
+    store: Arc<Exchange>,
+    command: ExchangeCommand,
+    max_rate: usize,
+) -> Option<String> {
+    let (mut reply, check_history) = tokio::task::spawn_blocking(move || {
+        let now = app_admission::now_seconds()?;
+        let reply = run_exchange(&store, &command, now, max_rate)?;
+        let source = match command {
+            ExchangeCommand::Set { name, changes } if changes.cutoff.flatten().is_some() => {
+                store.settings(&name).ok()?
+            }
+            _ => None,
+        };
+        Some((reply, source))
+    })
+    .await
+    .ok()
+    .flatten()?;
+    if let Some(source) = check_history {
+        if !source.has_history().await {
+            reply.push_str(HISTORY_WARNING);
+        }
+    }
+    Some(reply)
 }
 
 /// Stops after a chunk contains a newline or after the command's byte limit.
@@ -558,14 +637,9 @@ async fn respond(
         let Some((exchange, batch_size)) = keys.and_then(|issuer| issuer.exchange_policy()) else {
             return ERROR.to_owned();
         };
-        return tokio::task::spawn_blocking(move || {
-            let now = app_admission::now_seconds()?;
-            run_exchange(&exchange, &command, now, batch_size)
-        })
-        .await
-        .ok()
-        .flatten()
-        .unwrap_or_else(|| ERROR.to_owned());
+        return execute_exchange(exchange, command, batch_size)
+            .await
+            .unwrap_or_else(|| ERROR.to_owned());
     }
     let (Some(apps), Some(command)) = (apps, parse_app(&request)) else {
         return ERROR.to_owned();
@@ -703,14 +777,16 @@ fn valid_exchange_response(command: &ExchangeCommand, text: &str) -> bool {
             .and_then(|s| s.strip_suffix('\n'))
             .and_then(key_status::parse_key_id)
             .is_some(),
-        ExchangeCommand::Set { .. } | ExchangeCommand::Remove { .. } => text == "ok\n",
+        ExchangeCommand::Set { changes, .. } => text == "ok\n"
+            || (changes.cutoff.flatten().is_some() && text.strip_prefix("ok\n") == Some(HISTORY_WARNING)),
+        ExchangeCommand::Remove { .. } => text == "ok\n",
         ExchangeCommand::List => text.strip_suffix("end\n").is_some_and(|rows| {
             rows.split_inclusive('\n').all(|line| {
                 let Some(line) = line.strip_suffix('\n') else {
                     return false;
                 };
                 let fields: Vec<_> = line.split(' ').collect();
-                let ["source", name, issuer_name, cap, used, rate, "ordinary", state] =
+                let ["source", name, issuer_name, cap, used, rate, "ordinary", state, notice, cutoff] =
                     fields.as_slice()
                 else {
                     return false;
@@ -721,17 +797,22 @@ fn valid_exchange_response(command: &ExchangeCommand, text: &str) -> bool {
                     && (*used == "0" || parse_exchange_cap(used).is_some())
                     && parse_exchange_rate(rate).is_some()
                     && matches!(*state, "active" | "removed")
+                    && (*notice == "default" || parse_exchange_notice(notice).is_some())
+                    && (*cutoff == "-" || parse_unsigned_seconds(cutoff).is_some())
             })
         }),
     }
 }
 
 pub async fn exchange_add(dir: &Path, settings: SourceSettings) -> Result<String, &'static str> {
-    let key = settings
+    let (key, start, valid_history) = settings
         .fetch_key()
         .await
         .map_err(|_| "cannot fetch a current type-2 exchange source key")?;
-    let reply = exchange_command(dir, &exchange_add_request(&settings, &key.spki)).await?;
+    if settings.cutoff.is_some() && !valid_history {
+        eprint!("{HISTORY_WARNING}");
+    }
+    let reply = exchange_command(dir, &exchange_add_request(&settings, &key.spki, start)).await?;
     Ok(reply[3..].to_owned())
 }
 
@@ -747,7 +828,13 @@ pub async fn exchange_command(dir: &Path, line: &str) -> Result<String, &'static
             let mut response = String::new();
             // Exchange does not cap the number of configured sources. The local socket is in
             // the operator's private state directory. Validate every line before displaying it.
-            timeout(TIMEOUT, async {
+            let wait = if matches!(&command, ExchangeCommand::Set { changes, .. } if changes.cutoff.flatten().is_some())
+            {
+                EXCHANGE_HISTORY_WAIT
+            } else {
+                TIMEOUT
+            };
+            timeout(wait, async {
                 if matches!(&command, ExchangeCommand::List) {
                     stream.read_to_string(&mut response).await
                 } else {
@@ -768,9 +855,20 @@ pub async fn exchange_command(dir: &Path, line: &str) -> Result<String, &'static
                 io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
             ) =>
         {
-            let store = Exchange::open(dir).map_err(|_| EXCHANGE_ERROR)?;
-            let now = app_admission::now_seconds().ok_or(EXCHANGE_ERROR)?;
-            run_exchange(&store, &command, now, exchange::MAX_RATE).ok_or(EXCHANGE_ERROR)
+            let dir = dir.to_owned();
+            let store = tokio::task::spawn_blocking(move || Exchange::open(&dir))
+                .await
+                .map_err(|_| EXCHANGE_ERROR)?
+                .map_err(|error| {
+                    if error.to_string() == exchange::V1_REFUSAL {
+                        exchange::V1_REFUSAL
+                    } else {
+                        EXCHANGE_ERROR
+                    }
+                })?;
+            execute_exchange(Arc::new(store), command, exchange::MAX_RATE)
+                .await
+                .ok_or(EXCHANGE_ERROR)
         }
         _ => Err(EXCHANGE_ERROR),
     }
@@ -1551,11 +1649,32 @@ mod tests {
         let (dir, admission) = setup();
         exchange::initialize(dir.path()).unwrap();
         let public = exchange::tests::secret().public_key().unwrap();
-        let source = exchange::tests::settings(2, 2);
-        let add = exchange_add_request(&source, public.to_spki());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        // No history route: the warning should not prevent the committed cutoff.
+        let mut source = exchange::tests::settings(2, 2);
+        source.directory_url = format!("http://{}/directory", listener.local_addr().unwrap());
+        source.notice_hours = Some(8);
+        source.cutoff = Some(25);
+        let no_history = tokio::spawn(async move {
+            axum::serve(listener, axum::Router::new()).await.unwrap();
+        });
+        let start = Start::first_seen(0);
+        let add = exchange_add_request(&source, public.to_spki(), start);
         assert!(add.len() > REQUEST_LIMIT);
         let id = format!("ok {}\n", key_status::public_id(&public.key_id()));
         assert_eq!(exchange_command(dir.path(), &add).await.unwrap(), id);
+        assert_eq!(
+            exchange_command(dir.path(), "exchange-list\n")
+                .await
+                .unwrap(),
+            "source alpha source.test 2 0 2 ordinary active 8 25\nend\n"
+        );
+        assert_eq!(
+            exchange_command(dir.path(), "exchange-set alpha - - - 30\n")
+                .await
+                .unwrap(),
+            format!("ok\n{HISTORY_WARNING}")
+        );
         assert_eq!(
             exchange_command(dir.path(), &add).await,
             Err(EXCHANGE_ERROR)
@@ -1588,23 +1707,25 @@ mod tests {
             Err(EXCHANGE_ERROR),
             "batch size is 1"
         );
-        let add = exchange_add_request(&exchange::tests::settings(2, 1), public.to_spki());
+        source.rate = 1;
+        source.notice_hours = Some(2);
+        let add = exchange_add_request(&source, public.to_spki(), start);
         assert_eq!(exchange_command(dir.path(), &add).await.unwrap(), id);
         assert_eq!(
-            exchange_command(dir.path(), "exchange-set alpha 5 2\n").await,
+            exchange_command(dir.path(), "exchange-set alpha 5 2 - -\n").await,
             Err(EXCHANGE_ERROR)
         );
         assert_eq!(
-            exchange_command(dir.path(), "exchange-set alpha 4 -\n")
+            exchange_command(dir.path(), "exchange-set alpha 4 - 0 40\n")
                 .await
                 .unwrap(),
-            "ok\n"
+            format!("ok\n{HISTORY_WARNING}")
         );
         assert_eq!(
             exchange_command(dir.path(), "exchange-list\n")
                 .await
                 .unwrap(),
-            "source alpha source.test 4 0 1 ordinary active\nend\n"
+            "source alpha source.test 4 0 1 ordinary active 0 40\nend\n"
         );
         assert_eq!(
             exchange_command(dir.path(), "exchange-remove alpha\n")
@@ -1615,7 +1736,7 @@ mod tests {
         server.abort();
         assert!(server.await.unwrap_err().is_cancelled());
         assert_eq!(
-            exchange_command(dir.path(), "exchange-set alpha - 64\n")
+            exchange_command(dir.path(), "exchange-set alpha - 64 720 none\n")
                 .await
                 .unwrap(),
             "ok\n"
@@ -1624,8 +1745,9 @@ mod tests {
             exchange_command(dir.path(), "exchange-list\n")
                 .await
                 .unwrap(),
-            "source alpha source.test 4 0 64 ordinary removed\nend\n"
+            "source alpha source.test 4 0 64 ordinary removed 720 -\nend\n"
         );
+        no_history.abort();
     }
 
     #[test]
@@ -1635,13 +1757,17 @@ mod tests {
             "exchange-remove alpha \n",
             "exchange-list",
             "exchange-list\njunk\n",
-            "exchange-set alpha - -\n",
-            "exchange-set alpha 00 1\n",
-            "exchange-set alpha 100001 1\n",
-            "exchange-set alpha 1 +1\n",
-            "exchange-set alpha 1 65\n",
-            "exchange-add alpha source.test http://source.test/f 1 1 YQ -\n",
-            "exchange-add alpha source.test https://source.test/f 1 1 YQ fouled-pem\n",
+            "exchange-set alpha - - - -\n",
+            "exchange-set alpha 00 1 - -\n",
+            "exchange-set alpha 100001 1 - -\n",
+            "exchange-set alpha 1 +1 - -\n",
+            "exchange-set alpha 1 65 - -\n",
+            "exchange-set alpha - - 721 -\n",
+            "exchange-set alpha - - 00 -\n",
+            "exchange-set alpha - - - -1\n",
+            "exchange-set alpha - - - 9223372036854775808\n",
+            "exchange-add alpha source.test http://source.test/f 1 1 - none 0 first-seen YQ -\n",
+            "exchange-add alpha source.test https://source.test/f 1 1 - none 0 first-seen YQ fouled-pem\n",
         ] {
             assert!(parse_exchange(line.as_bytes()).is_none(), "{line:?}");
         }
@@ -1651,11 +1777,11 @@ mod tests {
         .is_none());
         assert!(!valid_exchange_response(
             &ExchangeCommand::List,
-            "source alpha source.test 1 0 1 ordinary active\n"
+            "source alpha source.test 1 0 1 ordinary active default -\n"
         ));
         assert!(!valid_exchange_response(
             &ExchangeCommand::List,
-            "source alpha source.test 1 0 1 unknown active\nend\n"
+            "source alpha source.test 1 0 1 unknown active default -\nend\n"
         ));
     }
 

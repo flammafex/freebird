@@ -19,6 +19,7 @@ pub const DEFAULT_ORIGIN_LISTEN: &str = "127.0.0.1:8082";
 pub const DEFAULT_ISSUER_USER: &str = "freebird-issuer";
 pub const DEFAULT_ORIGIN_USER: &str = "freebird-origin";
 pub const DEFAULT_KEY_NOTICE_HOURS: u64 = 1;
+pub const MAX_KEY_NOTICE_HOURS: u64 = 720;
 /// Signing cost is linear in the batch size, so a batch is capped to keep one request short.
 pub const MAX_BATCH_SIZE: u64 = 64;
 /// The largest credit amount: the credit parameter set uses `CREDIT_BITS` bits per amount.
@@ -505,7 +506,7 @@ impl Config {
             "`issuer_user` and `origin_user` must differ"
         );
         ensure!(
-            (1..=720).contains(&settings.key_notice_hours),
+            (1..=MAX_KEY_NOTICE_HOURS).contains(&settings.key_notice_hours),
             "`key_notice_hours` must be between 1 and 720"
         );
         ensure!(

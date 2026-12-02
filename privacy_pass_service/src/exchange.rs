@@ -1,9 +1,10 @@
 //! Source keys, replay protection, and per-source UTC-day exchange caps.
 use crate::{
     app_admission::{valid_name, MAX_DAILY_CAP},
-    config::{loopback, PublicName},
+    config::{loopback, PublicName, MAX_KEY_NOTICE_HOURS},
     follow::{self, Announced, Follower},
     fsutil::{lock_exclusive, random_secret, require_plain_schema, sync_dir},
+    key_history::{self, Entry},
 };
 use anyhow::{ensure, Result};
 use freebird_common::privacy_pass::{Token, TOKEN_TYPE};
@@ -19,11 +20,17 @@ use std::{
     sync::{Mutex, MutexGuard},
     time::Duration,
 };
+use tokio::sync::watch;
+
+mod follower;
 
 const DB: &str = "exchange.sqlite";
 const LOCK: &str = "exchange.sqlite.lock";
-const VERSION: i64 = 1;
+const VERSION: i64 = 2;
+pub const V1_REFUSAL: &str =
+    "exchange schema v1 unsupported; no migration — initialize fresh state";
 const DAY: i64 = 86_400;
+const SPEND_GRACE: i64 = 120;
 pub const MAX_CA_BYTES: usize = 8 * 1024;
 const MAX_URL_BYTES: usize = 2048;
 pub const MAX_RATE: usize = 64;
@@ -37,20 +44,38 @@ const SOURCES: &str = "CREATE TABLE sources (
     rate INTEGER NOT NULL CHECK(rate BETWEEN 1 AND 64),
     output TEXT NOT NULL CHECK(output='ordinary'),
     epoch BLOB NOT NULL CHECK(length(epoch)=32),
-    active INTEGER NOT NULL CHECK(active IN (0,1))
+    active INTEGER NOT NULL CHECK(active IN (0,1)),
+    notice_hours INTEGER CHECK(notice_hours BETWEEN 0 AND 720),
+    cutoff INTEGER CHECK(cutoff>=0)
 ) STRICT";
 const KEYS: &str = "CREATE TABLE source_keys (
     source TEXT NOT NULL REFERENCES sources(name),
     key_id BLOB NOT NULL CHECK(length(key_id)=32),
     spki BLOB NOT NULL CHECK(length(spki) BETWEEN 1 AND 1024),
     starts_at INTEGER NOT NULL CHECK(starts_at>=0),
-    start_evidence TEXT NOT NULL CHECK(start_evidence='first-seen'),
-    installed_at INTEGER NOT NULL CHECK(installed_at>=starts_at),
+    start_evidence TEXT NOT NULL CHECK(start_evidence IN ('history','announced','first-seen')),
+    installed_at INTEGER NOT NULL CHECK(installed_at>=0),
+    usable_at INTEGER NOT NULL CHECK(usable_at>=0),
+    superseded_at INTEGER CHECK(superseded_at>=usable_at),
     retired_at INTEGER CHECK(retired_at>=installed_at),
     PRIMARY KEY(source,key_id)
 ) STRICT";
 const KEY_INDEX: &str =
     "CREATE INDEX source_key_lookup ON source_keys(key_id) WHERE retired_at IS NULL";
+const HELD_INDEX: &str =
+    "CREATE INDEX source_key_held ON source_keys(source,usable_at) WHERE retired_at IS NULL";
+const KEY_SCHEDULE_INDEX: &str =
+    "CREATE INDEX source_key_schedule ON source_keys(source,usable_at)";
+const KEY_START_INDEX: &str = "CREATE INDEX source_key_start ON source_keys(source,starts_at)";
+const RETIRED_INDEX: &str =
+    "CREATE INDEX source_key_retired ON source_keys(retired_at) WHERE retired_at IS NOT NULL";
+const OBSERVATIONS: &str = "CREATE TABLE source_observations (
+    source TEXT NOT NULL REFERENCES sources(name),
+    key_id BLOB NOT NULL CHECK(length(key_id)=32),
+    starts_at INTEGER NOT NULL CHECK(starts_at>=0),
+    start_evidence TEXT NOT NULL CHECK(start_evidence IN ('announced','first-seen')),
+    PRIMARY KEY(source,key_id)
+) STRICT";
 const SPENDS: &str = "CREATE TABLE spends (
     key_id BLOB NOT NULL CHECK(length(key_id)=32),
     challenge_digest BLOB NOT NULL CHECK(length(challenge_digest)=32),
@@ -60,27 +85,37 @@ const SPENDS: &str = "CREATE TABLE spends (
     FOREIGN KEY(source,key_id) REFERENCES source_keys(source,key_id),
     PRIMARY KEY(key_id,challenge_digest,nonce)
 ) STRICT";
+const SPEND_INDEX: &str = "CREATE INDEX spends_source_key ON spends(source,key_id)";
 const USAGE: &str = "CREATE TABLE usage (
     source TEXT NOT NULL REFERENCES sources(name),
     day INTEGER NOT NULL CHECK(day>=0),
     used INTEGER NOT NULL CHECK(used BETWEEN 1 AND 100000),
     PRIMARY KEY(source,day)
 ) STRICT";
-const SCHEMA: [(&str, &str); 5] = [
+const SCHEMA: [(&str, &str); 11] = [
     ("sources", SOURCES),
     ("source_keys", KEYS),
     ("source_key_lookup", KEY_INDEX),
+    ("source_key_held", HELD_INDEX),
+    ("source_key_schedule", KEY_SCHEDULE_INDEX),
+    ("source_key_start", KEY_START_INDEX),
+    ("source_key_retired", RETIRED_INDEX),
+    ("source_observations", OBSERVATIONS),
     ("spends", SPENDS),
+    ("spends_source_key", SPEND_INDEX),
     ("usage", USAGE),
 ];
 
 pub struct Exchange {
     db: Mutex<Connection>,
     _lock: File,
+    changed: watch::Sender<()>,
+    refetch: follower::Refetch,
     #[cfg(test)]
     checkpoint: Mutex<Option<std::path::PathBuf>>,
 }
 
+#[derive(Clone, PartialEq, Eq)]
 pub struct SourceSettings {
     pub name: String,
     pub issuer_name: String,
@@ -88,6 +123,17 @@ pub struct SourceSettings {
     pub ca_pem: Option<Vec<u8>>,
     pub cap: i64,
     pub rate: usize,
+    pub notice_hours: Option<u16>,
+    pub cutoff: Option<i64>,
+}
+
+#[derive(Default)]
+pub struct SourceChanges {
+    pub cap: Option<i64>,
+    pub rate: Option<usize>,
+    pub notice_hours: Option<u16>,
+    /// None keeps the old cutoff; Some(None) clears it.
+    pub cutoff: Option<Option<i64>>,
 }
 
 pub struct SourceRow {
@@ -97,6 +143,75 @@ pub struct SourceRow {
     pub used: i64,
     pub rate: usize,
     pub active: bool,
+    pub notice_hours: Option<u16>,
+    pub cutoff: Option<i64>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Evidence {
+    History,
+    Announced,
+    FirstSeen,
+}
+
+impl Evidence {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::History => "history",
+            Self::Announced => "announced",
+            Self::FirstSeen => "first-seen",
+        }
+    }
+
+    pub fn parse(text: &str) -> Option<Self> {
+        match text {
+            "history" => Some(Self::History),
+            "announced" => Some(Self::Announced),
+            "first-seen" => Some(Self::FirstSeen),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Start {
+    pub at: i64,
+    pub evidence: Evidence,
+}
+
+impl Start {
+    pub(crate) fn first_seen(at: i64) -> Self {
+        Self {
+            at,
+            evidence: Evidence::FirstSeen,
+        }
+    }
+
+    fn from_history(history: &[Entry], spki: &[u8], now: i64) -> Option<Self> {
+        history.iter().find_map(|entry| {
+            let at = i64::try_from(entry.not_before).ok()?;
+            (entry.token_type == TOKEN_TYPE && entry.spki == spki && at <= now).then_some(Self {
+                at,
+                evidence: Evidence::History,
+            })
+        })
+    }
+
+    fn allowed(self, cutoff: Option<i64>) -> bool {
+        cutoff.is_none_or(|cutoff| self.at < cutoff)
+    }
+}
+
+fn read_start(row: &rusqlite::Row<'_>, col: usize) -> rusqlite::Result<Start> {
+    let label: String = row.get(col + 1)?;
+    Ok(Start {
+        at: row.get(col)?,
+        evidence: Evidence::parse(&label).ok_or(rusqlite::Error::InvalidQuery)?,
+    })
+}
+
+fn retirement_threshold(now: i64) -> i64 {
+    now.saturating_sub(follow::RETIRE_AFTER as i64)
 }
 
 pub(crate) struct SourceKey {
@@ -121,6 +236,10 @@ pub fn valid_cap(cap: i64) -> bool {
 
 pub fn valid_rate(rate: usize) -> bool {
     (1..=MAX_RATE).contains(&rate)
+}
+
+pub fn valid_notice_hours(hours: u16) -> bool {
+    u64::from(hours) <= MAX_KEY_NOTICE_HOURS
 }
 
 fn valid_directory_url(text: &str) -> bool {
@@ -153,6 +272,8 @@ impl SourceSettings {
             && valid_directory_url(&self.directory_url)
             && valid_cap(self.cap)
             && valid_rate(self.rate)
+            && self.notice_hours.is_none_or(valid_notice_hours)
+            && self.cutoff.is_none_or(|at| at >= 0)
             && self.ca_pem.as_ref().is_none_or(|pem| {
                 !pem.is_empty()
                     && pem.len() <= MAX_CA_BYTES
@@ -164,25 +285,46 @@ impl SourceSettings {
             })
     }
 
-    /// Used by the operator's CLI only; the receiving Issuer does not fetch during phase 1a.
-    pub async fn fetch_key(&self) -> Result<Announced> {
-        ensure!(self.valid(), "invalid exchange source");
-        let client = Follower::new(
+    fn follower(&self) -> Result<Follower> {
+        Follower::new(
             &self.directory_url,
             &self.issuer_name,
             0,
             self.ca_pem.as_deref(),
             None,
-        )?;
+        )
+    }
+
+    async fn history(&self, client: &Follower) -> Result<Vec<Entry>> {
+        key_history::verify(&client.fetch_history().await?, &self.issuer_name)
+    }
+
+    pub async fn has_history(&self) -> bool {
+        match self.follower() {
+            Ok(client) => self.history(&client).await.is_ok(),
+            Err(_) => false,
+        }
+    }
+
+    /// Fetches bootstrap evidence in the operator's CLI, before sending it to the local socket.
+    pub async fn fetch_key(&self) -> Result<(Announced, Start, bool)> {
+        ensure!(self.valid(), "invalid exchange source");
+        let client = self.follower()?;
         let body = client.fetch().await?;
         let now = crate::app_admission::now_seconds().ok_or_else(|| anyhow::anyhow!("no clock"))?;
         // As with the Origin follower, use the first eligible entry in directory order.
-        follow::parse_directory(&body, &self.issuer_name)?
+        let key = follow::parse_directory(&body, &self.issuer_name)?
             .into_iter()
             .find(|key| {
                 key.token_type == TOKEN_TYPE && key.not_before.is_none_or(|at| at <= now as u64)
             })
-            .ok_or_else(|| anyhow::anyhow!("directory has no current type-2 key"))
+            .ok_or_else(|| anyhow::anyhow!("directory has no current type-2 key"))?;
+        let history = self.history(&client).await.ok();
+        let start = history
+            .as_deref()
+            .and_then(|history| Start::from_history(history, &key.spki, now))
+            .unwrap_or_else(|| Start::first_seen(now));
+        Ok((key, start, history.is_some()))
     }
 }
 
@@ -216,6 +358,7 @@ fn configure(db: &Connection, initialize: bool) -> Result<()> {
 
 fn validate_schema(db: &Connection) -> Result<()> {
     let version: i64 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
+    ensure!(version != 1, V1_REFUSAL);
     let count: i64 = db.query_row(
         "SELECT count(*) FROM sqlite_schema WHERE sql IS NOT NULL",
         [],
@@ -282,6 +425,32 @@ fn checked_key(spki: &[u8], key_id: &[u8]) -> Result<PublicKey> {
 
 type KeyRow = (String, String, [u8; 32], usize, Vec<u8>, [u8; 32]);
 
+const SETTINGS: &str = "name,issuer_name,directory_url,ca_pem,daily_cap,rate,notice_hours,cutoff";
+
+fn settings(row: &rusqlite::Row<'_>) -> rusqlite::Result<SourceSettings> {
+    Ok(SourceSettings {
+        name: row.get(0)?,
+        issuer_name: row.get(1)?,
+        directory_url: row.get(2)?,
+        ca_pem: row.get(3)?,
+        cap: row.get(4)?,
+        rate: usize::from(row.get::<_, u8>(5)?),
+        notice_hours: row.get(6)?,
+        cutoff: row.get(7)?,
+    })
+}
+
+fn prune(tx: &Transaction<'_>, now: i64) -> Result<usize> {
+    Ok(tx.execute(
+        "DELETE FROM spends WHERE rowid IN (
+             SELECT p.rowid FROM source_keys k INDEXED BY source_key_retired
+             JOIN spends p ON p.source=k.source AND p.key_id=k.key_id
+             WHERE k.retired_at<=?1 LIMIT 256
+         )",
+        [now.saturating_sub(SPEND_GRACE)],
+    )?)
+}
+
 fn source_key(row: &rusqlite::Row<'_>) -> rusqlite::Result<KeyRow> {
     Ok((
         row.get(0)?,
@@ -304,6 +473,13 @@ fn decode_key((name, issuer_name, epoch, rate, spki, key_id): KeyRow) -> Result<
 }
 
 impl Exchange {
+    pub(crate) fn start_followers(
+        self: &std::sync::Arc<Self>,
+        notice: u64,
+    ) -> tokio::task::JoinHandle<()> {
+        tokio::spawn(self.clone().follow_sources(notice))
+    }
+
     pub fn open(dir: &Path) -> Result<Self> {
         let lock = lock(dir)?;
         let path = dir.join(DB);
@@ -316,20 +492,10 @@ impl Exchange {
         let tx = begin(&mut db)?;
         validate_schema(&tx)?;
         {
-            let mut statement = tx.prepare(
-                "SELECT name,issuer_name,directory_url,ca_pem,daily_cap,rate FROM sources",
-            )?;
+            let mut statement = tx.prepare(&format!("SELECT {SETTINGS} FROM sources"))?;
             let mut rows = statement.query([])?;
             while let Some(r) = rows.next()? {
-                let settings = SourceSettings {
-                    name: r.get(0)?,
-                    issuer_name: r.get(1)?,
-                    directory_url: r.get(2)?,
-                    ca_pem: r.get(3)?,
-                    cap: r.get(4)?,
-                    rate: usize::from(r.get::<_, u8>(5)?),
-                };
-                ensure!(settings.valid(), "invalid exchange source");
+                ensure!(settings(r)?.valid(), "invalid exchange source");
             }
             let mut statement = tx.prepare("SELECT spki,key_id FROM source_keys")?;
             let mut rows = statement.query([])?;
@@ -343,6 +509,8 @@ impl Exchange {
         Ok(Self {
             db: Mutex::new(db),
             _lock: lock,
+            changed: watch::Sender::new(()),
+            refetch: follower::Refetch::default(),
             #[cfg(test)]
             checkpoint: Mutex::new(None),
         })
@@ -355,21 +523,70 @@ impl Exchange {
     }
 
     /// Reactivation changes the epoch without resetting the day's usage or deleting spends.
-    pub fn add(&self, source: &SourceSettings, spki: &[u8], now: i64) -> Result<Option<[u8; 32]>> {
-        if !source.valid() || now < 0 {
+    pub fn add(
+        &self,
+        source: &SourceSettings,
+        spki: &[u8],
+        start: Start,
+        now: i64,
+    ) -> Result<Option<[u8; 32]>> {
+        if !source.valid() || !(0..=now).contains(&start.at) {
             return Ok(None);
         }
         let id = PublicKey::from_spki(spki)?.key_id();
         let epoch = random_secret()?;
         let mut db = self.db()?;
         let tx = begin(&mut db)?;
+        let previous_issuer: Option<String> = tx
+            .query_row(
+                "SELECT issuer_name FROM sources WHERE name=?1",
+                [&source.name],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let same_issuer = previous_issuer.as_ref() == Some(&source.issuer_name);
+        let old = tx
+            .query_row(
+                "SELECT starts_at,start_evidence,retired_at,superseded_at
+                 FROM source_keys WHERE source=?1 AND key_id=?2",
+                params![source.name, id],
+                |r| {
+                    Ok((
+                        read_start(r, 0)?,
+                        r.get::<_, Option<i64>>(2)?,
+                        r.get::<_, Option<i64>>(3)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let start = match old {
+            Some((_, Some(_), _)) => return Ok(None),
+            Some((_, _, Some(at))) if now >= at.saturating_add(follow::RETIRE_AFTER as i64) => {
+                return Ok(None);
+            }
+            Some((prior, _, _))
+                if same_issuer && (prior.evidence == Evidence::History || start.evidence != Evidence::History) =>
+            {
+                prior
+            }
+            None if same_issuer && start.evidence != Evidence::History => tx.query_row(
+                "SELECT starts_at,start_evidence FROM source_observations WHERE source=?1 AND key_id=?2",
+                params![source.name, id],
+                |r| read_start(r, 0),
+            ).optional()?.unwrap_or(start),
+            _ => start,
+        };
+        if !start.allowed(source.cutoff) {
+            return Ok(None);
+        }
         let changed = tx.execute(
-            "INSERT INTO sources(name,issuer_name,directory_url,ca_pem,daily_cap,rate,output,epoch,active)
-             VALUES(?1,?2,?3,?4,?5,?6,'ordinary',?7,1)
+            "INSERT INTO sources(name,issuer_name,directory_url,ca_pem,daily_cap,rate,output,epoch,active,notice_hours,cutoff)
+             VALUES(?1,?2,?3,?4,?5,?6,'ordinary',?7,1,?8,?9)
              ON CONFLICT(name) DO UPDATE SET issuer_name=excluded.issuer_name,
              directory_url=excluded.directory_url,ca_pem=excluded.ca_pem,daily_cap=excluded.daily_cap,
-             rate=excluded.rate,epoch=excluded.epoch,active=1 WHERE sources.active=0",
-            params![source.name, source.issuer_name, source.directory_url, source.ca_pem, source.cap, source.rate as u8, epoch],
+             rate=excluded.rate,epoch=excluded.epoch,active=1,notice_hours=excluded.notice_hours,
+             cutoff=excluded.cutoff WHERE sources.active=0",
+            params![source.name, source.issuer_name, source.directory_url, source.ca_pem, source.cap, source.rate as u8, epoch, source.notice_hours, source.cutoff],
         )?;
         if changed == 0 {
             return Ok(None);
@@ -380,31 +597,69 @@ impl Exchange {
             params![source.name, id, now],
         )?;
         tx.execute(
-            "INSERT INTO source_keys(source,key_id,spki,starts_at,start_evidence,installed_at,retired_at)
-             VALUES(?1,?2,?3,?4,'first-seen',?4,NULL)
-             ON CONFLICT(source,key_id) DO UPDATE SET retired_at=NULL",
-            params![source.name, id, spki, now],
+            "INSERT INTO source_keys(source,key_id,spki,starts_at,start_evidence,installed_at,usable_at)
+             VALUES(?1,?2,?3,?4,?5,?6,?6)
+             ON CONFLICT(source,key_id) DO UPDATE SET starts_at=excluded.starts_at,
+             start_evidence=excluded.start_evidence,usable_at=MIN(usable_at,excluded.usable_at),superseded_at=NULL",
+            params![source.name, id, spki, start.at, start.evidence.label(), now],
+        )?;
+        tx.execute(
+            "DELETE FROM source_observations WHERE source=?1 AND (?3 OR key_id=?2)",
+            params![source.name, id, !same_issuer],
         )?;
         tx.commit()?;
+        self.changed.send_replace(());
         Ok(Some(id))
     }
 
-    pub fn set(&self, name: &str, cap: Option<i64>, rate: Option<usize>) -> Result<bool> {
+    pub fn set(&self, name: &str, changes: &SourceChanges) -> Result<bool> {
+        let SourceChanges {
+            cap,
+            rate,
+            notice_hours,
+            cutoff,
+        } = *changes;
         if !valid_name(name)
-            || (cap.is_none() && rate.is_none())
+            || (cap.is_none() && rate.is_none() && notice_hours.is_none() && cutoff.is_none())
             || cap.is_some_and(|v| !valid_cap(v))
             || rate.is_some_and(|v| !valid_rate(v))
+            || notice_hours.is_some_and(|v| !valid_notice_hours(v))
+            || cutoff.flatten().is_some_and(|at| at < 0)
         {
             return Ok(false);
         }
         let mut db = self.db()?;
         let tx = begin(&mut db)?;
         let changed = tx.execute(
-            "UPDATE sources SET daily_cap=COALESCE(?2,daily_cap),rate=COALESCE(?3,rate) WHERE name=?1",
-            params![name, cap, rate.map(|rate| rate as u8)],
+            "UPDATE sources SET daily_cap=COALESCE(?2,daily_cap),rate=COALESCE(?3,rate),
+             notice_hours=COALESCE(?4,notice_hours),cutoff=CASE WHEN ?5 THEN ?6 ELSE cutoff END
+             WHERE name=?1",
+            params![
+                name,
+                cap,
+                rate.map(|rate| rate as u8),
+                notice_hours,
+                cutoff.is_some(),
+                cutoff.flatten()
+            ],
         )?;
         tx.commit()?;
+        if changed == 1 && (notice_hours.is_some() || cutoff.is_some()) {
+            self.changed.send_replace(());
+        }
         Ok(changed == 1)
+    }
+
+    pub fn settings(&self, name: &str) -> Result<Option<SourceSettings>> {
+        let db = self.db()?;
+        require_plain_schema(&db)?;
+        Ok(db
+            .query_row(
+                &format!("SELECT {SETTINGS} FROM sources WHERE name=?1"),
+                [name],
+                settings,
+            )
+            .optional()?)
     }
 
     pub fn remove(&self, name: &str) -> Result<bool> {
@@ -412,6 +667,7 @@ impl Exchange {
         let tx = begin(&mut db)?;
         let changed = tx.execute("UPDATE sources SET active=0 WHERE name=?1", [name])?;
         tx.commit()?;
+        self.changed.send_replace(());
         Ok(changed == 1)
     }
 
@@ -419,7 +675,7 @@ impl Exchange {
         let db = self.db()?;
         require_plain_schema(&db)?;
         let mut statement = db.prepare(
-            "SELECT s.name,s.issuer_name,s.daily_cap,COALESCE(u.used,0),s.rate,s.active
+            "SELECT s.name,s.issuer_name,s.daily_cap,COALESCE(u.used,0),s.rate,s.active,s.notice_hours,s.cutoff
              FROM sources s LEFT JOIN usage u ON u.source=s.name AND u.day=?1 ORDER BY s.name",
         )?;
         let rows = statement.query_map([now.div_euclid(DAY)], |r| {
@@ -430,6 +686,8 @@ impl Exchange {
                 used: r.get(3)?,
                 rate: usize::from(r.get::<_, u8>(4)?),
                 active: r.get(5)?,
+                notice_hours: r.get(6)?,
+                cutoff: r.get(7)?,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -444,9 +702,11 @@ impl Exchange {
         db.query_row(
             "SELECT s.name,s.issuer_name,s.epoch,s.rate,k.spki,k.key_id
              FROM sources s JOIN source_keys k ON k.source=s.name
-             WHERE s.name=?1 AND s.active=1 AND k.retired_at IS NULL AND k.starts_at<=?2
-             ORDER BY k.starts_at DESC,k.installed_at DESC,k.key_id LIMIT 1",
-            params![name, now],
+              WHERE s.name=?1 AND s.active=1 AND k.retired_at IS NULL AND k.usable_at<=?2
+              AND k.starts_at<=?2 AND (s.cutoff IS NULL OR k.starts_at<s.cutoff)
+              AND (k.superseded_at IS NULL OR k.superseded_at>?3)
+              ORDER BY k.usable_at DESC,k.key_id LIMIT 1",
+            params![name, now, retirement_threshold(now)],
             source_key,
         )
         .optional()?
@@ -460,10 +720,26 @@ impl Exchange {
         let mut statement = db.prepare(
             "SELECT s.name,s.issuer_name,s.epoch,s.rate,k.spki,k.key_id
              FROM source_keys k JOIN sources s ON k.source=s.name
-             WHERE k.key_id=?1 AND s.active=1 AND k.retired_at IS NULL AND k.starts_at<=?2",
+             WHERE k.key_id=?1 AND s.active=1 AND k.retired_at IS NULL AND k.usable_at<=?2
+             AND k.starts_at<=?2 AND (s.cutoff IS NULL OR k.starts_at<s.cutoff)
+             AND (k.superseded_at IS NULL OR k.superseded_at>?3)",
         )?;
-        let rows = statement.query_map(params![id, now], source_key)?;
-        rows.map(|row| decode_key(row?)).collect()
+        let rows = statement.query_map(params![id, now, retirement_threshold(now)], source_key)?;
+        let sources: Vec<_> = rows.map(|row| decode_key(row?)).collect::<Result<_>>()?;
+        let unknown = sources.is_empty()
+            && !db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM source_keys k JOIN sources s ON k.source=s.name
+             WHERE k.key_id=?1 AND s.active=1 AND k.retired_at IS NULL
+             AND (k.superseded_at IS NULL OR k.superseded_at>?2))",
+                params![id, retirement_threshold(now)],
+                |r| r.get::<_, bool>(0),
+            )?;
+        drop(statement);
+        drop(db);
+        if unknown {
+            self.refetch.signal(tokio::time::Instant::now());
+        }
+        Ok(sources)
     }
 
     pub(crate) fn spend(
@@ -481,8 +757,16 @@ impl Exchange {
             .query_row(
                 "SELECT s.daily_cap,s.rate FROM sources s JOIN source_keys k ON k.source=s.name
              WHERE s.name=?1 AND s.active=1 AND s.epoch=?2 AND k.key_id=?3
-             AND k.retired_at IS NULL AND k.starts_at<=?4",
-                params![source.name, source.epoch, token.token_key_id, now],
+              AND k.retired_at IS NULL AND k.usable_at<=?4 AND k.starts_at<=?4
+              AND (s.cutoff IS NULL OR k.starts_at<s.cutoff)
+              AND (k.superseded_at IS NULL OR k.superseded_at>?5)",
+                params![
+                    source.name,
+                    source.epoch,
+                    token.token_key_id,
+                    now,
+                    retirement_threshold(now)
+                ],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?;
@@ -525,6 +809,7 @@ impl Exchange {
              ON CONFLICT(source,day) DO UPDATE SET used=used+1",
             params![source.name, day],
         )?;
+        prune(&tx, now)?;
         #[cfg(test)]
         self.before_commit();
         tx.commit()?;
@@ -589,6 +874,8 @@ pub(crate) mod tests {
             cap,
             rate,
             ca_pem: None,
+            notice_hours: None,
+            cutoff: None,
         }
     }
 
@@ -605,7 +892,7 @@ pub(crate) mod tests {
         let store = Exchange::open(path).unwrap();
         assert!(Exchange::open(path).is_err());
         let db = store.db().unwrap();
-        let insert = "INSERT INTO sources VALUES(?1,'source.test','https://source.test/directory',NULL,?2,?3,'ordinary',?4,1)";
+        let insert = "INSERT INTO sources VALUES(?1,'source.test','https://source.test/directory',NULL,?2,?3,'ordinary',?4,1,NULL,NULL)";
         for (name, cap, rate, epoch) in [
             ("-alpha", 1, 1, 32),
             ("a\0b", 1, 1, 32),
@@ -626,17 +913,17 @@ pub(crate) mod tests {
         assert!(db
             .execute("INSERT INTO usage VALUES('unknown',0,1)", [])
             .is_err());
-        db.execute_batch("PRAGMA user_version=2").unwrap();
+        db.execute_batch("PRAGMA user_version=1").unwrap();
         drop(db);
         drop(store);
-        assert!(Exchange::open(path).is_err());
+        assert_eq!(Exchange::open(path).err().unwrap().to_string(), V1_REFUSAL);
         let db = Connection::open(path.join(DB)).unwrap();
-        db.execute_batch("PRAGMA user_version=1; CREATE VIEW unexpected AS SELECT * FROM sources")
+        db.execute_batch("PRAGMA user_version=2; CREATE VIEW unexpected AS SELECT * FROM sources")
             .unwrap();
         assert!(Exchange::open(path).is_err());
         db.execute_batch("DROP VIEW unexpected").unwrap();
         let _tx = db.unchecked_transaction().unwrap();
-        db.execute("INSERT INTO sources VALUES('alpha','source.test','https://source.test/directory',NULL,1,1,'ordinary',zeroblob(32),1)", []).unwrap();
+        db.execute("INSERT INTO sources VALUES('alpha','source.test','https://source.test/directory',NULL,1,1,'ordinary',zeroblob(32),1,NULL,NULL)", []).unwrap();
         assert!(
             Exchange::open(path).is_err(),
             "external writer holds the SQLite lock"
@@ -686,7 +973,10 @@ pub(crate) mod tests {
         initialize(dir.path()).unwrap();
         let store = Exchange::open(dir.path()).unwrap();
         let public = secret().public_key().unwrap();
-        assert!(store.add(&source, public.to_spki(), 0).unwrap().is_none());
+        assert!(store
+            .add(&source, public.to_spki(), Start::first_seen(0), 0)
+            .unwrap()
+            .is_none());
         assert!(store.list(0).unwrap().is_empty());
     }
 
@@ -699,11 +989,15 @@ pub(crate) mod tests {
         let source = settings(2, 1);
         let public = secret().public_key().unwrap();
         let now = DAY * 20_000 + 4;
+        let start = Start::first_seen(now);
         assert_eq!(
-            store.add(&source, public.to_spki(), now).unwrap(),
+            store.add(&source, public.to_spki(), start, now).unwrap(),
             Some(public.key_id())
         );
-        assert_eq!(store.add(&source, public.to_spki(), now).unwrap(), None);
+        assert_eq!(
+            store.add(&source, public.to_spki(), start, now).unwrap(),
+            None
+        );
         let first = store.current("alpha", now).unwrap().unwrap();
         let token = Token {
             token_key_id: public.key_id(),
@@ -719,7 +1013,16 @@ pub(crate) mod tests {
             store.spend(&first, &token, 1, now).unwrap(),
             Spend::Forbidden
         );
-        assert!(store.set("alpha", Some(3), Some(2)).unwrap());
+        assert!(store
+            .set(
+                "alpha",
+                &SourceChanges {
+                    cap: Some(3),
+                    rate: Some(2),
+                    ..Default::default()
+                }
+            )
+            .unwrap());
         assert!(store.remove("alpha").unwrap());
         assert!(store.current("alpha", now).unwrap().is_none());
         assert_eq!(
@@ -729,7 +1032,12 @@ pub(crate) mod tests {
         let [row]: [_; 1] = store.list(now).unwrap().try_into().ok().unwrap();
         assert_eq!((row.cap, row.used, row.rate, row.active), (3, 1, 2, false));
         assert!(store
-            .add(&source, public.to_spki(), now + 1)
+            .add(
+                &source,
+                public.to_spki(),
+                Start::first_seen(now + 1),
+                now + 1
+            )
             .unwrap()
             .is_some());
         let renewed = store.current("alpha", now + 1).unwrap().unwrap();
@@ -741,5 +1049,75 @@ pub(crate) mod tests {
         assert_eq!(store.list(now + 1).unwrap()[0].used, 1);
         assert_eq!(store.list(now + DAY).unwrap()[0].used, 0);
         assert_eq!(store.spend_count(), 1);
+    }
+
+    #[test]
+    fn pruning_is_bounded_and_starts_at_retirement_plus_120_seconds() {
+        let _spawn_guard = crate::SPAWN_LOCK.blocking_read();
+        let dir = tempfile::tempdir().unwrap();
+        initialize(dir.path()).unwrap();
+        let store = Exchange::open(dir.path()).unwrap();
+        let source = settings(1, 1);
+        let first = secret().public_key().unwrap();
+        let other = SecretKey::generate().unwrap().public_key().unwrap();
+        store
+            .add(&source, first.to_spki(), Start::first_seen(0), 0)
+            .unwrap()
+            .unwrap();
+        store.remove("alpha").unwrap();
+        let retired = 3600;
+        store
+            .add(
+                &source,
+                other.to_spki(),
+                Start::first_seen(retired),
+                retired,
+            )
+            .unwrap()
+            .unwrap();
+        let mut db = store.db().unwrap();
+        let tx = begin(&mut db).unwrap();
+        for i in 0..257u32 {
+            let mut nonce = [0; 32];
+            nonce[..4].copy_from_slice(&i.to_be_bytes());
+            tx.execute(
+                "INSERT INTO spends VALUES(?1,zeroblob(32),?2,'alpha',1)",
+                params![first.key_id(), nonce],
+            )
+            .unwrap();
+        }
+        tx.execute(
+            "INSERT INTO spends VALUES(?1,zeroblob(32),zeroblob(32),'alpha',1)",
+            [other.key_id()],
+        )
+        .unwrap();
+        assert_eq!(prune(&tx, retired + 119).unwrap(), 0);
+        assert_eq!(prune(&tx, retired + 120).unwrap(), 256);
+        assert_eq!(prune(&tx, retired + 120).unwrap(), 1);
+        assert_eq!(prune(&tx, retired + DAY).unwrap(), 0);
+        tx.commit().unwrap();
+        drop(db);
+        assert_eq!(store.spend_count(), 1);
+        let key = other.key_id();
+        assert_eq!(
+            store
+                .db()
+                .unwrap()
+                .query_row("SELECT key_id FROM spends", [], |r| r.get::<_, [u8; 32]>(0))
+                .unwrap(),
+            key
+        );
+        store.remove("alpha").unwrap();
+        assert_eq!(
+            store
+                .add(
+                    &source,
+                    first.to_spki(),
+                    Start::first_seen(retired + 121),
+                    retired + 121
+                )
+                .unwrap(),
+            None
+        );
     }
 }
