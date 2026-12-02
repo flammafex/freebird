@@ -37,6 +37,7 @@ const SPEND_GRACE: i64 = 120;
 pub const MAX_CA_BYTES: usize = 8 * 1024;
 const MAX_URL_BYTES: usize = 2048;
 pub const MAX_RATE: usize = 64;
+pub(crate) const CHALLENGE_PREFIX: &str = "/freebird/exchange/";
 
 const SOURCES: &str = "CREATE TABLE sources (
     name TEXT PRIMARY KEY NOT NULL CHECK(length(name) BETWEEN 1 AND 64 AND instr(name,char(0))=0 AND name GLOB '[a-z0-9]*' AND name NOT GLOB '*[^a-z0-9-]*'),
@@ -826,6 +827,18 @@ impl Exchange {
         Ok(changed == 1)
     }
 
+    /// Disable every restored source and discard its spends and usage before rotating admission.
+    pub fn disable_all_for_restore(&self) -> Result<()> {
+        let mut db = self.db()?;
+        let tx = begin(&mut db)?;
+        tx.execute("UPDATE sources SET active=0", [])?;
+        tx.execute("DELETE FROM spends", [])?;
+        tx.execute("DELETE FROM usage", [])?;
+        trust::append(&tx)?;
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn list(&self, now: i64) -> Result<Vec<SourceRow>> {
         let db = self.db()?;
         require_plain_schema(&db)?;
@@ -1214,6 +1227,62 @@ pub(crate) mod tests {
         assert_eq!(store.list(now + 1).unwrap()[0].used, 1);
         assert_eq!(store.list(now + DAY).unwrap()[0].used, 0);
         assert_eq!(store.spend_count(), 1);
+    }
+
+    #[test]
+    fn recovery_disables_sources_and_clears_spend_and_usage_in_a_new_version() {
+        let _spawn_guard = crate::SPAWN_LOCK.blocking_read();
+        let dir = tempfile::tempdir().unwrap();
+        initialize(dir.path()).unwrap();
+        let store = Exchange::open(dir.path()).unwrap();
+        let name = "issuer.test";
+        store.record_issuer(name, 1).unwrap();
+        let public = secret().public_key().unwrap();
+        for (source, now) in [("alpha", 0), ("beta", DAY)] {
+            let settings = SourceSettings {
+                name: source.into(),
+                ..settings(3, 1)
+            };
+            assert_eq!(
+                store
+                    .add(&settings, public.to_spki(), Start::first_seen(now), now)
+                    .unwrap(),
+                Some(public.key_id())
+            );
+            let key = store.current(source, now).unwrap().unwrap();
+            let token = Token {
+                token_key_id: public.key_id(),
+                challenge_digest: [now.div_euclid(DAY) as u8; 32],
+                nonce: [2; 32],
+                authenticator: [0; 256],
+            };
+            assert_eq!(store.spend(&key, &token, 1, now).unwrap(), Spend::Accepted);
+        }
+        assert_eq!(store.spend_count(), 2);
+        assert!(store.remove("beta").unwrap());
+        let versions =
+            trust::verify(store.trust_document(name).unwrap().as_bytes(), name, None).unwrap();
+        let head = crate::key_status::parse_key_id(&versions.last().unwrap().chain).unwrap();
+        store.disable_all_for_restore().unwrap();
+        assert_eq!(store.spend_count(), 0);
+        for now in [0, DAY] {
+            let rows = store.list(now).unwrap();
+            assert_eq!(rows.len(), 2);
+            assert!(rows.iter().all(|r| !r.active && r.used == 0));
+        }
+        let after = trust::verify(
+            store.trust_document(name).unwrap().as_bytes(),
+            name,
+            Some(&head),
+        )
+        .unwrap();
+        assert_eq!(after.len(), versions.len() + 1);
+        assert!(after
+            .last()
+            .unwrap()
+            .sources
+            .iter()
+            .all(|s| !s.active && s.token_keys.is_empty()));
     }
 
     #[test]

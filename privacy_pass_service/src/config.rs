@@ -782,6 +782,8 @@ const CREDIT_LOCATION: &str = "    # A browser fetches the anonymous-credit chal
 const CREDIT_REFUND_LOCATION: &str = "    # A client collects the refund of an anonymous-credit spend whose response it lost.\n    location = /freebird/credit/refund {\n";
 const CREDIT_SETTLE_LOCATION: &str = "    # An application settles a held anonymous-credit spend with the amount it used.\n    # The endpoint does not allow CORS.\n    location = /freebird/app/credit/settle {\n";
 const STANDING_LOCATION: &str = "    # A browser or app fetches the standing-token challenge for one application.\n    location ^~ /freebird/standing/ {\n";
+const EXCHANGE_LOCATION: &str = "    # A client fetches the challenge for one exchange source.\n    location ^~ /freebird/exchange/ {\n";
+const EXCHANGE_SOURCES_LOCATION: &str = "    # The Issuer publishes its exchange trust-list history.\n    location = /freebird/exchange-sources {\n";
 const BLOCK_END: &str = "\n    }\n";
 
 // Placeholders hold each value until every template literal is replaced, so that a configured
@@ -799,12 +801,12 @@ const ORIGIN_LISTEN: &str = "\u{1}origin-listen\u{1}";
 
 /// Renders the nginx `conf.d` file for this configuration from the shipped template.
 /// It sets both server names, TLS ports, upstreams, the demo's CSP and Issuer, and omits the
-/// puzzle and app-admission routes unless the configuration enables them.
+/// optional routes unless the configuration enables them.
 pub fn render_nginx(config: &Config, source: &str) -> Result<String> {
     let issuer = PublicName::parse(&config.issuer_name)?;
     let origin = PublicName::parse(&config.origin_name)?;
     let mut text = TEMPLATE.to_owned();
-    let mut issuer_upstreams = 12;
+    let mut issuer_upstreams = 14;
     let origin_only = config.roles == Roles::Origin;
     if origin_only {
         // An Origin-only host serves no Issuer, so it drops both Issuer server blocks and the
@@ -846,6 +848,11 @@ pub fn render_nginx(config: &Config, source: &str) -> Result<String> {
     if !origin_only && !config.standing_tokens {
         text = remove_block(&text, STANDING_LOCATION, BLOCK_END)?;
         issuer_upstreams -= 1;
+    }
+    if !origin_only && !config.exchange {
+        text = remove_block(&text, EXCHANGE_LOCATION, BLOCK_END)?;
+        text = remove_block(&text, EXCHANGE_SOURCES_LOCATION, BLOCK_END)?;
+        issuer_upstreams -= 2;
     }
     if !origin_only && config.credit_amount == 0 {
         text = replace(&text, CREDIT_ZONE, "", 1)?;
@@ -1040,6 +1047,38 @@ mod tests {
     }
 
     #[test]
+    fn exchange_locations_render_only_on_the_enabled_issuer() {
+        let mut settings = Settings::new("issuer.test", "origin.test");
+        settings.issuer_listen = "127.0.0.1:8311".into();
+        for enabled in [false, true] {
+            settings.exchange = enabled;
+            let config = Config::from_settings(&settings, Path::new(".")).unwrap();
+            let text = render_nginx(&config, "freebird.conf").unwrap();
+            for location in [
+                "location ^~ /freebird/exchange/ {",
+                "location = /freebird/exchange-sources {",
+            ] {
+                if !enabled {
+                    assert!(!text.contains(location));
+                    continue;
+                }
+                let (before, after) = text.split_once(location).unwrap();
+                assert!(before
+                    .rsplit_once("\nserver {\n")
+                    .unwrap()
+                    .1
+                    .contains("server_name issuer.test;"));
+                assert_eq!(
+                    after.split_once(BLOCK_END).unwrap().0,
+                    "\n        if ($request_uri != $uri) { return 404; }\n\
+                     \x20       if ($request_method !~ ^(GET|OPTIONS)$) { return 405; }\n\
+                     \x20       proxy_pass http://127.0.0.1:8311;"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn token_lifetime_requires_metadata_and_zero_or_two_to_2160_hours() {
         let mut settings = Settings::new("issuer.test", "origin.test");
         assert_eq!(
@@ -1230,6 +1269,7 @@ mod tests {
         let mut settings = example_settings();
         settings.pow = true;
         settings.app_admission = true;
+        settings.exchange = true;
         settings.reverse_max_tokens = 1;
         settings.public_metadata = true;
         settings.standing_tokens = true;

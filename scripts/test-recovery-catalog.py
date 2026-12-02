@@ -5,6 +5,7 @@ The tests use the Python standard library, so they need no extra packages.
 """
 import json
 from contextlib import closing
+import hashlib
 import os
 from pathlib import Path
 import sqlite3
@@ -24,6 +25,7 @@ class CatalogTests(unittest.TestCase):
         root = Path(self.temp.name)
         self.issuer = root / "issuer" / "keys.db"
         self.origin = root / "origin" / "state.db"
+        self.exchange = self.issuer.with_name("exchange.sqlite")
         self.catalog = root / "external" / "catalog.json"
         for path in (self.issuer, self.origin, self.catalog):
             path.parent.mkdir()
@@ -61,6 +63,7 @@ class CatalogTests(unittest.TestCase):
         self.assertNotIn("PRIVATE", data)
         self.assertNotIn(str(self.issuer), data)
         self.assertEqual(json.loads(data)["format_version"], 1)
+        self.assertNotIn("issuer_exchange", json.loads(data))
         self.cli("check")
         self.cli("record", False)
         self.mutate(self.issuer, "UPDATE metadata SET high_water=0")
@@ -172,6 +175,94 @@ class CatalogTests(unittest.TestCase):
         credit.write_bytes(saved)
         self.cli("check")
         self.mutate(credit, "UPDATE metadata SET version=2")
+        self.cli("check", False)
+
+    def exchange_state(self, bound=True):
+        with closing(sqlite3.connect(self.exchange)) as db, db:
+            db.executescript("""
+                PRAGMA user_version=3;
+                CREATE TABLE issuer_identity(singleton INTEGER PRIMARY KEY, name TEXT);
+                CREATE TABLE trust_versions(version INTEGER PRIMARY KEY, sources TEXT);
+                CREATE TABLE sources(name TEXT PRIMARY KEY);
+                CREATE TABLE source_keys(source TEXT, key_id BLOB, retired_at INTEGER,
+                                         PRIMARY KEY(source,key_id));
+                INSERT INTO sources VALUES('a');
+            """)
+            if bound:
+                db.execute("INSERT INTO issuer_identity VALUES(1,'b.test')")
+            db.executemany("INSERT INTO source_keys VALUES('a',?,?)",
+                           [(b"\xab" * 32, None), (b"\xcd" * 32, 100)])
+            source = {"name": "a", "issuer-name": "a.test", "directory": "https://a.test/d",
+                      "rate": 1, "output": "scoped:s", "expires": 3600, "cutoff": None,
+                      "notice-hours": 2, "active": True, "token-keys": ["ab" * 32]}
+            db.execute("INSERT INTO trust_versions VALUES(1,?)", (json.dumps([source]),))
+
+    def append_exchange(self, db):
+        source = json.loads(db.execute("SELECT sources FROM trust_versions WHERE version=1")
+                            .fetchone()[0])[0]
+        source.update(active=False, **{"token-keys": []})
+        db.execute("INSERT INTO trust_versions VALUES(2,?)", (json.dumps([source]),))
+
+    def test_exchange_catalog_matches_and_refuses_rollback_and_fork(self):
+        self.cli("record")
+        self.exchange_state()
+        self.cli("check", False)
+        self.catalog.unlink()
+        self.cli("record")
+        self.cli("check")
+        # Match exchange/trust.rs's canonical vector, independently of the script encoder.
+        head = hashlib.sha256(
+            b"freebird-exchange-sources-v1\0\0\x06b.test"
+            b"\0\0\0\0\0\0\0\x01\0\0\0\x01"
+            b"\0\x01a\0\x06a.test\0\x10https://a.test/d\0\x01\0\x08scoped:s"
+            b"\x01\0\0\0\0\0\0\x0e\x10\0\x01\0\x02\x01\0\0\0\x01" + b"\xab" * 32
+        ).hexdigest()
+        self.assertEqual(json.loads(self.catalog.read_text())["issuer_exchange"], {
+            "issuer_name": "b.test", "head": head, "version_count": 1,
+            "sources": {"a": {"non_retired": ["ab" * 32], "retired": ["cd" * 32]}},
+        })
+
+        self.mutate(self.exchange, "UPDATE source_keys SET retired_at=NULL WHERE retired_at=100")
+        self.cli("check", False)
+        self.mutate(self.exchange, "UPDATE source_keys SET retired_at=100 WHERE key_id=x'" +
+                    "cd" * 32 + "'")
+        older = self.exchange.read_bytes()
+        with closing(sqlite3.connect(self.exchange)) as db, db:
+            self.append_exchange(db)
+            db.execute("UPDATE source_keys SET retired_at=101 WHERE retired_at IS NULL")
+        self.cli("check")  # strict extension and a forward key retirement
+
+        self.mutate(self.exchange, "DELETE FROM source_keys WHERE retired_at=100")
+        self.cli("check", False)  # the prefix alone cannot protect unpublished retired IDs
+        self.mutate(self.exchange, "INSERT INTO source_keys VALUES('a',x'" + "cd" * 32 + "',100)")
+        self.cli("check")
+        self.mutate(self.exchange, "UPDATE issuer_identity SET name='another.test'")
+        self.cli("check", False)
+        self.mutate(self.exchange, "UPDATE issuer_identity SET name='b.test'")
+        self.mutate(self.exchange, "UPDATE trust_versions SET sources='[]' WHERE version=1")
+        self.cli("check", False)  # longer, but a fork
+        self.exchange.write_bytes(older)
+        self.cli("check")
+        with closing(sqlite3.connect(self.exchange)) as db, db:
+            self.append_exchange(db)
+        self.catalog.unlink()
+        self.cli("record")
+        self.exchange.write_bytes(older)
+        self.cli("check", False)  # genuine prefix, but stale
+        self.exchange.unlink()
+        self.cli("check", False)
+
+    def test_exchange_catalog_accepts_first_binding_but_not_a_different_offline_prefix(self):
+        self.exchange_state(bound=False)
+        self.cli("record")
+        self.cli("check")
+        self.assertIsNone(json.loads(self.catalog.read_text())["issuer_exchange"]["issuer_name"])
+        self.mutate(self.exchange, "INSERT INTO issuer_identity VALUES(1,'b.test')")
+        self.cli("check")
+        with closing(sqlite3.connect(self.exchange)) as db, db:
+            self.append_exchange(db)
+        self.cli("check")
+        self.mutate(self.exchange, "UPDATE trust_versions SET sources='[]' WHERE version=1")
         self.cli("check", False)
 
     def test_origin_metadata_rows_are_checked_in_both_directions(self):

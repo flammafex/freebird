@@ -13,6 +13,7 @@ import socket
 import sqlite3
 import struct
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -279,16 +280,17 @@ def main():
             phase = "serve and exchange"
             b_child = start("serve-issuer", "--config", b_config)
             ready(b_port)
-            start("serve-origin", "--config", b_config)
+            b_origin_child = start("serve-origin", "--config", b_config)
             ready(b_origin)
             key = run([binary, "app-add", a_state, "exchange-test", "20"])
             require(re.fullmatch(rb"fba_[A-Za-z0-9_-]{43}\n", key), "app key missing")
             private(secrets, key)
             private(key_file, key)
             private(node_log)
-            output = run(["node", root / "interop/ts/exchange.mjs", a_base, b_base,
-                          f"http://127.0.0.1:{b_origin}", binary, b_state, key_file,
-                          genesis_id, secrets, node_log])
+            node_exchange = ["node", root / "interop/ts/exchange.mjs", a_base, b_base,
+                             f"http://127.0.0.1:{b_origin}", binary, b_state, key_file,
+                             genesis_id, secrets, node_log]
+            output = run(node_exchange)
             require(output == EXPECTED, "interop output mismatch")
             print(output.decode("ascii"), end="", flush=True)
 
@@ -300,6 +302,38 @@ def main():
             require(after[-1]["sources"] == before[-1]["sources"],
                     "changing a cap affected public source fields")
             print("exchange trust list: append, chain, and field whitelist passed", flush=True)
+
+            phase = "admission recovery"
+            recovery_file = tmp / "old-exchange-token"
+            run([*node_exchange, "before-recovery", recovery_file])
+            stop(b_child)
+            stop(b_origin_child)
+            catalog = tmp / "recovery-catalog.json"
+            catalog_command = [sys.executable, root / "scripts/recovery-catalog.py"]
+            catalog_args = [b_state / "issuer-keys.sqlite", tmp / "b-o/origin.sqlite", catalog]
+            run([*catalog_command, "record", *catalog_args])
+            trust = json.loads(catalog.read_text())["issuer_exchange"]
+            require(trust == {"issuer_name": "issuer-b.test", "version_count": len(after),
+                              "head": after[-1]["chain"], "sources": {
+                                  "alpha": {"non_retired": [genesis_id], "retired": []}}},
+                    "catalog did not match the served exchange head and keys")
+            require(run([binary, "recover-issuer-admission", b_state]) ==
+                    b"Exchange sources disabled; re-add them after recovery.\n",
+                    "missing exchange recovery notice")
+            run([*catalog_command, "check", *catalog_args])
+            b_child = start("serve-issuer", "--config", b_config)
+            b_origin_child = start("serve-origin", "--config", b_config)
+            ready(b_port)
+            ready(b_origin)
+            disabled = trust_list(b_port)
+            require(challenge_status(b_port) == 404 and disabled[:-1] == after
+                    and not disabled[-1]["sources"][0]["active"],
+                    "recovery did not disable the source in a new trust version")
+            require(run(add) == key_id, "could not re-add exchange source after recovery")
+            output = run([*node_exchange, "after-recovery", recovery_file])
+            require(output == b"exchange: old token after admission recovery 403; fresh token 200\n",
+                    "exchange recovery interop output mismatch")
+            print(output.decode("ascii"), end="", flush=True)
 
             phase = "follow a real scheduled rotation"
             # Hold a second view of A at a longer notice so we can prove refusal at

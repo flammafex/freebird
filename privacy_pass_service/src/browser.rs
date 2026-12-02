@@ -1,6 +1,7 @@
 //! Browser access lets one configured web page call the Issuer across origins.
 //! It is independent of every admission method: a page can use invitations, app admission,
 //! or the optional puzzle, and enabling CORS never enables the puzzle.
+use crate::exchange::CHALLENGE_PREFIX;
 use anyhow::{ensure, Context, Result};
 use axum::{
     extract::{Request, State},
@@ -76,6 +77,8 @@ pub(crate) async fn cors(
     let mut origins = request.headers().get_all(header::ORIGIN).iter();
     let allowed = origins.next() == Some(origin.header()) && origins.next().is_none();
     let preflight = request.method() == Method::OPTIONS;
+    let exchange_challenge =
+        request.method() == Method::GET && request.uri().path().starts_with(CHALLENGE_PREFIX);
     let mut response = if preflight {
         StatusCode::NO_CONTENT.into_response()
     } else {
@@ -92,7 +95,7 @@ pub(crate) async fn cors(
             );
             headers.insert(
                 header::ACCESS_CONTROL_ALLOW_HEADERS,
-                // `Authorization` carries a standing token on issuance (see standing.rs), and
+                // `Authorization` carries a standing or exchange token on issuance, and
                 // `Freebird-Scope` asks the puzzle challenge for a scoped code (see pow.rs).
                 HeaderValue::from_static(
                     "Content-Type, Freebird-Admission, Authorization, Freebird-Scope",
@@ -101,6 +104,11 @@ pub(crate) async fn cors(
             headers.insert(
                 header::ACCESS_CONTROL_MAX_AGE,
                 HeaderValue::from_static("600"),
+            );
+        } else if exchange_challenge && headers.contains_key(header::WWW_AUTHENTICATE) {
+            headers.insert(
+                header::ACCESS_CONTROL_EXPOSE_HEADERS,
+                HeaderValue::from_static("WWW-Authenticate"),
             );
         }
     }

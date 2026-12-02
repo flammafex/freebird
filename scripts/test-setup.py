@@ -336,10 +336,13 @@ def main():
                 tls_text = set_key(tls_config.read_text(), "issuer_listen",
                                    f"127.0.0.1:{nginx_issuer}")
                 tls_text = set_key(tls_text, "origin_listen", f"127.0.0.1:{nginx_origin}")
+                tls_text = re.sub(r"^exchange *=.*$", "exchange = true", tls_text,
+                                  flags=re.MULTILINE)
                 tls_text = re.sub(r"^batch_size *=.*$", "batch_size = 16", tls_text,
                                   flags=re.MULTILINE)
                 tls_config.write_text(tls_text)
                 tls_issuer_dir = tls_dir / "issuer-state"
+                run([binary, "init-issuer-exchange", tls_issuer_dir])
                 ca, cert, key = tmp / "ca.pem", tmp / "leaf.pem", tmp / "leaf.key"
                 run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
                      "-keyout", tmp / "ca.key", "-out", ca, "-days", "1",
@@ -398,8 +401,6 @@ def main():
                               f"https://issuer.test:{tls}", f"https://origin.test:{tls}"],
                              data=tls_invitation + b"\n")
                 require(output == EXPECTED, "TLS reference client status mismatch")
-                phase = "nginx TLS generic batching"
-
                 def tls_request(path, body=None, code=None):
                     args = ["curl", "--silent", "--show-error", "--noproxy", "*",
                             "--cacert", ca, "--resolve", f"issuer.test:{tls}:127.0.0.1",
@@ -412,6 +413,17 @@ def main():
                     payload, status, content_type = response.rsplit(b"\n", 2)
                     return payload, status, content_type.split(b";", 1)[0]
 
+                phase = "nginx TLS exchange trust list"
+                trust, status, content_type = tls_request("/freebird/exchange-sources")
+                require(status == b"200" and content_type == b"application/json",
+                        "exchange trust list did not pass through the Issuer proxy")
+                require(json.loads(trust) == {
+                    "format": "freebird-exchange-sources-v1", "issuer-name": f"issuer.test:{tls}",
+                    "versions": [], "head": None,
+                }, "unexpected exchange trust list")
+                print("setup nginx TLS exchange trust list: passed")
+
+                phase = "nginx TLS generic batching"
                 directory, status, _ = tls_request("/.well-known/private-token-issuer-directory")
                 require(status == b"200", "batch directory status mismatch")
                 encoded = json.loads(directory)["token-keys"][0]["token-key"]

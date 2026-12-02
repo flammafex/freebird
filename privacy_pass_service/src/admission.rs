@@ -285,7 +285,7 @@ impl AdmissionStore {
         Ok(mac.finalize().into_bytes().into())
     }
 
-    /// Rotates the generation to invalidate invitations from a restored database.
+    /// Rotates the generation to invalidate invitations and outstanding exchange challenges.
     /// Keep the issuer stopped during the restore. Once rotation starts writing state, the
     /// store stays disabled until both the generation update and the database commit succeed.
     pub fn rotate_generation_for_restore(&self) -> Result<()> {

@@ -3,7 +3,9 @@
 use super::*;
 use crate::{fsutil::hex, key_status::parse_key_id};
 use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 
 pub(crate) const PATH: &str = "/freebird/exchange-sources";
 const FORMAT: &str = "freebird-exchange-sources-v1";
@@ -155,11 +157,14 @@ fn chain_value(issuer_name: &str, previous: Option<[u8; 32]>, entry: &[u8]) -> [
     hash.finalize().into()
 }
 
-fn chain(issuer_name: &str, versions: &[Version]) -> Result<Vec<[u8; 32]>> {
+fn chain(issuer_name: Option<&str>, versions: &[Version]) -> Result<Vec<[u8; 32]>> {
     ensure!(
-        valid_issuer_name(issuer_name),
+        issuer_name.is_none_or(valid_issuer_name),
         "invalid exchange trust issuer name"
     );
+    // Offline versions can precede the first serve. The empty name is not a public identity;
+    // it gives recovery a provisional prefix to check even after the store is first bound.
+    let issuer_name = issuer_name.unwrap_or("");
     let mut values = Vec::with_capacity(versions.len());
     for (index, version) in versions.iter().enumerate() {
         ensure!(
@@ -184,7 +189,7 @@ pub fn verify(
         document.format == FORMAT && document.issuer_name == issuer_name,
         "invalid exchange trust identity"
     );
-    let values = chain(issuer_name, &document.versions)?;
+    let values = chain(Some(issuer_name), &document.versions)?;
     ensure!(
         document
             .versions
@@ -217,6 +222,61 @@ pub(super) fn load(db: &Connection) -> Result<Vec<Version>> {
         });
     }
     Ok(versions)
+}
+
+#[derive(Default, Serialize)]
+struct SourceKeys {
+    non_retired: Vec<String>,
+    retired: Vec<String>,
+}
+
+/// Reads a single committed snapshot, including the WAL, without taking the Issuer's lock.
+/// The shape and canonical head match `scripts/recovery-catalog.py`.
+pub(crate) fn catalog(dir: &Path) -> Result<Option<Value>> {
+    if !enabled(dir)? {
+        return Ok(None);
+    }
+    let mut db = Connection::open_with_flags(dir.join(DB), OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let tx = db.transaction()?;
+    require_plain_schema(&tx)?;
+    validate_schema(&tx)?;
+    let name = stored_name(&tx)?;
+    let versions = load(&tx)?;
+    let values = chain(name.as_deref(), &versions)?;
+    let mut keys: BTreeMap<String, SourceKeys> = BTreeMap::new();
+    let mut statement = tx.prepare(
+        "SELECT s.name,k.key_id,k.retired_at IS NOT NULL FROM sources s
+         LEFT JOIN source_keys k ON s.name=k.source ORDER BY s.name,k.key_id",
+    )?;
+    let mut rows = statement.query([])?;
+    while let Some(row) = rows.next()? {
+        let source = keys.entry(row.get(0)?).or_default();
+        if let Some(id) = row.get::<_, Option<[u8; 32]>>(1)? {
+            let ids = if row.get(2)? {
+                &mut source.retired
+            } else {
+                &mut source.non_retired
+            };
+            ids.push(hex(&id));
+        }
+    }
+    Ok(Some(json!({
+        "issuer_name": name,
+        "version_count": versions.len(),
+        "head": values.last().map(|value| hex(value)),
+        "sources": keys,
+    })))
+}
+
+fn stored_name(db: &Connection) -> Result<Option<String>> {
+    let name: Option<String> = db
+        .query_row("SELECT name FROM issuer_identity", [], |r| r.get(0))
+        .optional()?;
+    ensure!(
+        name.as_deref().is_none_or(valid_issuer_name),
+        "invalid exchange issuer identity"
+    );
+    Ok(name)
 }
 
 fn snapshot(tx: &Transaction<'_>) -> Result<String> {
@@ -307,14 +367,7 @@ impl Exchange {
     pub(crate) fn issuer_name(&self) -> Result<Option<String>> {
         let db = self.db()?;
         require_plain_schema(&db)?;
-        let name: Option<String> = db
-            .query_row("SELECT name FROM issuer_identity", [], |r| r.get(0))
-            .optional()?;
-        ensure!(
-            name.as_deref().is_none_or(valid_issuer_name),
-            "invalid exchange issuer identity"
-        );
-        Ok(name)
+        stored_name(&db)
     }
 
     pub(crate) fn trust_document(&self, issuer_name: &str) -> Result<String> {
@@ -323,7 +376,7 @@ impl Exchange {
             require_plain_schema(&db)?;
             load(&db)?
         };
-        let values = chain(issuer_name, &versions)?;
+        let values = chain(Some(issuer_name), &versions)?;
         for (version, value) in versions.iter_mut().zip(&values) {
             version.chain = hex(value);
         }

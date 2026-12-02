@@ -4,13 +4,14 @@
 //! it stages a key, installs it on the Origin first, and schedules the Issuer for the same
 //! whole hour. `backup` copies both stopped state directories and writes the key-history
 //! catalog that `scripts/recovery-catalog.py` checks. `due` tells a timer, without stopping
-//! anything, whether a retirement is due or the live key history differs from the last catalog.
+//! anything, whether a retirement is due or the live state differs from the last catalog.
 //!
 //! Every key change goes through the same store functions as the offline commands, so each
 //! refusal leaves the stores unchanged. A failure part way through a rotation leaves at most a
 //! staged or installed key, which the next run continues with.
 use crate::{
     config::Config,
+    exchange,
     fsutil::{hex, sync_dir},
     issuer::LiveSeries,
     key_store::{CreditKeyStore, CreditKind, KeyKind, KeyState, KeyStore, MetadataKeyStore, Store},
@@ -480,6 +481,13 @@ pub fn catalog(issuer_db: &Path, origin_db: &Path) -> Result<Value> {
     if credit.try_exists()? {
         catalog["issuer_credit"] = json!(history(&credit, true, CREDIT_VERSION)?);
     }
+    if let Some(exchange) = exchange::trust::catalog(
+        issuer_db
+            .parent()
+            .context("missing Issuer state directory")?,
+    )? {
+        catalog["issuer_exchange"] = exchange;
+    }
     Ok(catalog)
 }
 
@@ -538,7 +546,7 @@ pub fn backup(config: &Config, root: &Path, now: u64) -> Result<PathBuf> {
     )?;
     ensure!(
         copied == catalog(&issuer_db(config), &origin_db(config))?,
-        "the backup's key history differs from the live state"
+        "the backup's catalog differs from the live state"
     );
     let mut file = OpenOptions::new()
         .write(true)
@@ -578,7 +586,7 @@ pub fn latest_backup(root: &Path) -> Result<Option<(PathBuf, Value)>> {
         .transpose()
 }
 
-/// Takes a backup only if the live key history differs from the newest catalog. Returns the
+/// Takes a backup only if the live key history or exchange trust state differs from the newest catalog. Returns the
 /// backup directory and whether this call created it.
 pub fn backup_if_changed(config: &Config, root: &Path, now: u64) -> Result<(PathBuf, bool)> {
     let live = catalog(&issuer_db(config), &origin_db(config))?;
@@ -647,8 +655,8 @@ fn retirement_due_for(catalog: &Value, now: u64, metadata: bool) -> bool {
     issuer_due || origin_due || credit_due
 }
 
-/// Reports whether `retire` should run: a retirement is due, or the live key history differs
-/// from the newest catalog, for example after a following Origin changed its own keys.
+/// Reports whether `retire` should run: a retirement is due, or the live state differs
+/// from the newest catalog, including changes to followed Origin keys or exchange trust.
 pub fn due(config: &Config, root: &Path, now: u64) -> Result<bool> {
     let live = catalog(&issuer_db(config), &origin_db(config))?;
     let recorded = latest_backup(root)?.map(|(_, catalog)| catalog);
@@ -936,6 +944,88 @@ mod tests {
         )
         .unwrap();
         (dir, config)
+    }
+
+    #[test]
+    fn exchange_trust_catalog_and_wal_drive_due_and_changed_backups() {
+        use crate::exchange::{tests, Exchange, Start};
+
+        let _spawn_guard = crate::SPAWN_LOCK.blocking_read();
+        let (dir, config) = fixture();
+        let root = dir.path().join("backups");
+        DirBuilder::new().mode(0o700).create(&root).unwrap();
+        let read_catalog = || catalog(&issuer_db(&config), &origin_db(&config)).unwrap();
+        assert!(read_catalog().get("issuer_exchange").is_none());
+        exchange::initialize(&config.issuer_state).unwrap();
+        let store = Exchange::open(&config.issuer_state).unwrap();
+        assert_eq!(
+            read_catalog()["issuer_exchange"],
+            json!({"issuer_name": null, "version_count": 0, "head": null, "sources": {}})
+        );
+        store.record_issuer(&config.issuer_name, 1).unwrap();
+        let source = tests::settings(2, 1);
+        let old_key = tests::secret().public_key().unwrap();
+        store
+            .add(&source, old_key.to_spki(), Start::first_seen(0), 0)
+            .unwrap()
+            .unwrap();
+        store.remove(&source.name).unwrap();
+        let local_key = KeyStore::open(issuer_db(&config))
+            .unwrap()
+            .manifest(0)
+            .unwrap()
+            .keys
+            .remove(0);
+        store
+            .add(&source, &local_key.spki, Start::first_seen(1), 1)
+            .unwrap()
+            .unwrap();
+        let before = read_catalog();
+        let doc: Value =
+            serde_json::from_str(&store.trust_document(&config.issuer_name).unwrap()).unwrap();
+        assert_eq!(
+            before["issuer_exchange"],
+            json!({
+                "issuer_name": config.issuer_name,
+                "version_count": 3,
+                "head": doc["head"],
+                "sources": {"alpha":{
+                    "non_retired":[hex(&local_key.key_id)],
+                    "retired":[hex(&old_key.key_id())]
+                }}
+            })
+        );
+        let (first, changed) = backup_if_changed(&config, &root, T0).unwrap();
+        assert!(changed);
+        assert!(first.join("issuer-state/exchange.sqlite").is_file());
+        let wal = "exchange.sqlite-wal";
+        assert_eq!(
+            fs::read(first.join("issuer-state").join(wal)).unwrap(),
+            fs::read(config.issuer_state.join(wal)).unwrap()
+        );
+        assert!(!due(&config, &root, T0 + 1).unwrap());
+        assert_eq!(
+            backup_if_changed(&config, &root, T0 + 1).unwrap(),
+            (first, false)
+        );
+
+        store.remove(&source.name).unwrap();
+        let after = read_catalog();
+        assert_eq!(after["issuer"], before["issuer"]);
+        assert_eq!(after["origin"], before["origin"]);
+        assert_eq!(
+            after["issuer_exchange"]["sources"],
+            before["issuer_exchange"]["sources"]
+        );
+        assert_ne!(
+            after["issuer_exchange"]["head"],
+            before["issuer_exchange"]["head"]
+        );
+        assert!(due(&config, &root, T0 + 2).unwrap());
+        let (second, changed) = backup_if_changed(&config, &root, T0 + 2).unwrap();
+        assert!(changed);
+        assert_eq!(latest_backup(&root).unwrap(), Some((second, after)));
+        assert!(!due(&config, &root, T0 + 3).unwrap());
     }
 
     #[test]

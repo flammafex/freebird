@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { appendFile, readFile } from 'node:fs/promises';
+import { appendFile, readFile, writeFile } from 'node:fs/promises';
 import { promisify } from 'node:util';
 import { publicVerif, TokenChallenge, Extensions, Extension } from '@cloudflare/privacypass-ts';
 import { requestAdmission } from '../../packages/freebird-server/src/index.mjs';
@@ -19,7 +19,8 @@ async function request(base, path, options) {
   return fetch(new URL(path, base), { ...options, redirect: 'error', signal: AbortSignal.timeout(10000) });
 }
 
-async function main([aArg, bArg, originArg, binary, state, keyFile, sourceId, secrets, diagnostics]) {
+async function main([aArg, bArg, originArg, binary, state, keyFile, sourceId, secrets, diagnostics,
+  recoveryAction, recoveryFile]) {
   const a = loopbackBase(aArg);
   const b = loopbackBase(bArg);
   const origin = loopbackBase(originArg);
@@ -79,6 +80,29 @@ async function main([aArg, bArg, originArg, binary, state, keyFile, sourceId, se
     await appendFile(secrets, `${code}\n`);
     const prepared = await prepare(challenge);
     return finalize(await issue(a, prepared, { 'Freebird-Admission': code }), prepared.client);
+  }
+
+  if (recoveryAction) {
+    const current = await challenge(b, EXCHANGE, 'issuer-a.test', 'issuer-b.test');
+    if (recoveryAction === 'before-recovery') {
+      const unused = await sourceToken(current);
+      await writeFile(recoveryFile, JSON.stringify({
+        challenge: Buffer.from(current.bytes).toString('hex'),
+        authorization: unused,
+      }), { flag: 'wx', mode: 0o600 });
+    } else {
+      assert.equal(recoveryAction, 'after-recovery');
+      const previous = JSON.parse(await readFile(recoveryFile, 'utf8'));
+      assert.notEqual(Buffer.from(current.bytes).toString('hex'), previous.challenge);
+      const target = await challenge(origin, PROTECTED, 'issuer-b.test', 'origin-b.test');
+      assert.equal((await issue(b, await prepare(target), {
+        Authorization: previous.authorization,
+      })).status, 403);
+      const freshToken = await sourceToken(current);
+      assert.equal((await issue(b, await prepare(target), { Authorization: freshToken })).status, 200);
+      console.log('exchange: old token after admission recovery 403; fresh token 200');
+    }
+    return;
   }
 
   const old = await challenge(b, EXCHANGE, 'issuer-a.test', 'issuer-b.test');

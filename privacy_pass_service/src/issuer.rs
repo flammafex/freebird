@@ -2479,6 +2479,133 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn exchange_browser_cors_exposes_challenge_and_permits_authorized_issuance() {
+        use axum::http::Method;
+        use freebird_common::privacy_pass::build_authorization_header;
+        use tower::Service;
+
+        let _guard = crate::SPAWN_LOCK.read().await;
+        let dir = tempfile::tempdir().unwrap();
+        let issuer = Arc::new(exchange_fixture_at(dir.path(), 2, 1));
+        let origin = "https://origin.test";
+        let router = router_with(
+            issuer.clone(),
+            None,
+            Some(BrowserOrigin::parse(origin).unwrap()),
+        );
+        for (path, status) in [
+            ("/freebird/exchange/alpha", StatusCode::UNAUTHORIZED),
+            (crate::exchange::trust::PATH, StatusCode::OK),
+        ] {
+            for method in [Method::GET, Method::OPTIONS] {
+                let options = method == Method::OPTIONS;
+                let response = router
+                    .clone()
+                    .call(
+                        Request::builder()
+                            .uri(path)
+                            .method(method)
+                            .header(header::ORIGIN, origin)
+                            .header(header::ACCESS_CONTROL_REQUEST_METHOD, "GET")
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    response.headers()[header::ACCESS_CONTROL_ALLOW_ORIGIN],
+                    origin
+                );
+                assert_eq!(
+                    response.status(),
+                    if options {
+                        StatusCode::NO_CONTENT
+                    } else {
+                        status
+                    }
+                );
+                if options {
+                    assert_eq!(
+                        response.headers()[header::ACCESS_CONTROL_ALLOW_METHODS],
+                        "GET, POST"
+                    );
+                } else if status == StatusCode::UNAUTHORIZED {
+                    assert!(response.headers().contains_key(header::WWW_AUTHENTICATE));
+                    assert_eq!(
+                        response.headers()[header::ACCESS_CONTROL_EXPOSE_HEADERS],
+                        "WWW-Authenticate"
+                    );
+                }
+            }
+        }
+        let denied = router
+            .clone()
+            .call(
+                Request::builder()
+                    .uri("/freebird/exchange/alpha")
+                    .header(header::ORIGIN, "https://other.test")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert!(!denied
+            .headers()
+            .contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN));
+        assert!(!denied
+            .headers()
+            .contains_key(header::ACCESS_CONTROL_EXPOSE_HEADERS));
+        let preflight = router
+            .clone()
+            .call(
+                Request::builder()
+                    .uri("/private-token/issue")
+                    .method(Method::OPTIONS)
+                    .header(header::ORIGIN, origin)
+                    .header(header::ACCESS_CONTROL_REQUEST_METHOD, "POST")
+                    .header(
+                        header::ACCESS_CONTROL_REQUEST_HEADERS,
+                        "authorization, content-type",
+                    )
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(preflight.status(), StatusCode::NO_CONTENT);
+        assert_eq!(
+            preflight.headers()[header::ACCESS_CONTROL_ALLOW_ORIGIN],
+            origin
+        );
+        assert!(preflight.headers()[header::ACCESS_CONTROL_ALLOW_HEADERS]
+            .to_str()
+            .unwrap()
+            .split(", ")
+            .any(|name| name.eq_ignore_ascii_case("authorization")));
+        let token = source_token(&exchange_source(&issuer), 19);
+        let (public, request) = exchange_request(&issuer);
+        let response = router
+            .clone()
+            .call(
+                Request::builder()
+                    .uri("/private-token/issue")
+                    .method(Method::POST)
+                    .header(header::ORIGIN, origin)
+                    .header(header::AUTHORIZATION, build_authorization_header(&token))
+                    .header(header::CONTENT_TYPE, REQUEST_MEDIA)
+                    .body(Body::from(request.wire.clone()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            response.headers()[header::ACCESS_CONTROL_ALLOW_ORIGIN],
+            origin
+        );
+        assert_signed(response, &public, request).await;
+    }
+
+    #[tokio::test]
     async fn exchange_single_batch_replay_and_day_cap() {
         use freebird_common::privacy_pass::build_authorization_header;
 

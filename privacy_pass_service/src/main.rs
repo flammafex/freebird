@@ -118,7 +118,8 @@ Issuer's control socket, or run offline only when the Issuer is stopped.
 Exchange likewise uses the control socket or runs offline. exchange-add fetches
 the source directory and prints the installed public key ID. Positional
 serve-issuer enables exchange only if exchange.sqlite exists.
-recover-issuer-admission revokes EVERY application; re-add them with new keys.
+recover-issuer-admission revokes EVERY application and disables EVERY exchange source.
+Re-add applications with new keys, and re-add exchange sources.
 The -live key commands change a running Issuer through its control socket. They refuse with
 the offline commands' messages, and the Issuer reloads each change without a restart.
 issuer-key-status-live prints the lines that issuer-key-status prints. stage-issuer-key-live
@@ -1293,11 +1294,11 @@ fn rotation_due(path: &str) -> i32 {
             .clone()
             .ok_or("set backup_dir in the config file before rotating")?;
         rotation::due(&config, &root, unix_now()?)
-            .map_err(|error| leak_with("cannot check the key history", error))
+            .map_err(|error| leak_with("cannot check the recovery catalog", error))
     })();
     match result {
         Ok(true) => {
-            eprintln!("retire is due: a key retirement is due or the key history changed since the last backup");
+            eprintln!("retire is due: a key retirement is due or the catalog changed since the last backup");
             0
         }
         Ok(false) => {
@@ -2025,11 +2026,23 @@ async fn run(args: &[String]) -> Result<()> {
                     .and_then(|clients| clients.revoke_all_for_restore())
                     .map_err(|_| "app admission recovery refused; keep both services stopped")?;
             }
+            // Commit exchange disablement before rotating admission, just like app revocation.
+            let exchange = exchange::enabled(dir)
+                .map_err(|_| "exchange recovery refused; keep both services stopped")?;
+            if exchange {
+                Exchange::open(dir)
+                    .and_then(|store| store.disable_all_for_restore())
+                    .map_err(|_| "exchange recovery refused; keep both services stopped")?;
+            }
             pow::invalidate_for_restore(dir)
                 .map_err(|_| "PoW recovery refused; keep both services stopped")?;
             store
                 .rotate_generation_for_restore()
-                .map_err(|_| "admission recovery refused; keep both services stopped")
+                .map_err(|_| "admission recovery refused; keep both services stopped")?;
+            if exchange {
+                println!("Exchange sources disabled; re-add them after recovery.");
+            }
+            Ok(())
         }
         [command, flag, path] if command == "serve-issuer" && flag == "--config" => {
             let config = load_config(path)?;
