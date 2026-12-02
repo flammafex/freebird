@@ -42,6 +42,7 @@ jobs:
       - run: PYTHONDONTWRITEBYTECODE=1 python3 scripts/test-recovery.py
       - run: PYTHONDONTWRITEBYTECODE=1 python3 scripts/test-public-metadata.py
       - run: PYTHONDONTWRITEBYTECODE=1 python3 scripts/test-reverse-flow.py
+      - run: PYTHONDONTWRITEBYTECODE=1 python3 scripts/test-exchange.py
       - name: Exercise anonymous credits through nginx TLS
         run: PYTHONDONTWRITEBYTECODE=1 python3 scripts/test-credits.py
         env:

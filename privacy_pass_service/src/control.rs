@@ -5,6 +5,8 @@ use crate::admission::AdmissionStore;
 use crate::app_admission::{
     self, AppClients, AppRow, ExpiryRefusal, ScopedError, ScopedPolicy, MAX_DAILY_CAP,
 };
+use crate::config::PublicName;
+use crate::exchange::{self, Exchange, SourceSettings};
 use crate::issuer::{
     Issuer, LiveError, LiveSeries, CREDIT_NOT_BOUNDARY, CREDIT_OFF, CREDIT_STATUS_UNREADABLE,
     METADATA_OFF, METADATA_STATUS_UNREADABLE, RELOAD_FAILED,
@@ -13,6 +15,7 @@ use crate::key_status;
 use crate::key_store::{
     ACTIVATE_CANDIDATE_MISMATCH, ACTIVATE_REFUSED, RETIRE_REFUSED, STAGE_REFUSED, STATUS_UNREADABLE,
 };
+use base64ct::{Base64UrlUnpadded, Encoding};
 use freebird_common::privacy_pass::extensions::valid_scope;
 use std::{
     fs, io,
@@ -32,6 +35,8 @@ const REQUEST: &[u8] = b"provision\n";
 /// Caps request reads at 256 bytes: the longest `app-add` line is 80 bytes including its newline, and a
 /// `provision-scoped` line can carry a 128-byte scope, a space, and an expiry.
 const REQUEST_LIMIT: usize = 256;
+/// Only exchange-add needs the larger bound, for its encoded CA and fetched public key.
+const EXCHANGE_ADD_LIMIT: usize = 16 * 1024;
 /// Caps reply reads at 65,536 bytes, enough for an `app-list` reply with all 256 rows.
 const RESPONSE_LIMIT: u64 = 65_536;
 const ERROR: &str = "error\n";
@@ -40,6 +45,8 @@ pub const LIVE_ERROR: &str =
     "live provisioning failed; is the issuer running and are you its service user?";
 pub const APP_ERROR: &str =
     "app admission command failed; check arguments and state, and whether the issuer is running";
+pub const EXCHANGE_ERROR: &str =
+    "exchange command failed; check arguments and state, and the running issuer's batch_size";
 pub const SCOPE_ARGUMENT: &str = "--scope must be 1 to 128 visible ASCII characters with no spaces";
 pub const EXPIRES_ARGUMENT: &str =
     "--expires must be a nonzero whole hour as Unix seconds, such as 1798761600";
@@ -360,11 +367,152 @@ pub fn run_app(clients: &AppClients, command: AppCommand, now: i64) -> Option<St
     }
 }
 
-/// Stops reading after a chunk contains a newline or after `REQUEST_LIMIT` bytes.
+enum ExchangeCommand {
+    Add {
+        settings: SourceSettings,
+        spki: Vec<u8>,
+    },
+    Set {
+        name: String,
+        cap: Option<i64>,
+        rate: Option<usize>,
+    },
+    Remove {
+        name: String,
+    },
+    List,
+}
+
+pub fn parse_exchange_rate(text: &str) -> Option<usize> {
+    let rate: usize = text.parse().ok()?;
+    (rate.to_string() == text && exchange::valid_rate(rate)).then_some(rate)
+}
+
+pub fn parse_exchange_cap(text: &str) -> Option<i64> {
+    parse_cap(text)
+}
+
+fn exchange_add_request(settings: &SourceSettings, spki: &[u8]) -> String {
+    let ca = settings
+        .ca_pem
+        .as_deref()
+        .map_or_else(|| "-".to_owned(), Base64UrlUnpadded::encode_string);
+    let public = Base64UrlUnpadded::encode_string(spki);
+    format!(
+        "exchange-add {} {} {} {} {} {public} {ca}\n",
+        settings.name, settings.issuer_name, settings.directory_url, settings.cap, settings.rate,
+    )
+}
+
+fn parse_exchange(request: &[u8]) -> Option<ExchangeCommand> {
+    let limit = if request.starts_with(b"exchange-add ") {
+        EXCHANGE_ADD_LIMIT
+    } else {
+        REQUEST_LIMIT
+    };
+    if request.len() > limit {
+        return None;
+    }
+    let line = std::str::from_utf8(request.strip_suffix(b"\n")?).ok()?;
+    if line.contains('\n') {
+        return None;
+    }
+    let name = |text: &str| app_admission::valid_name(text).then(|| text.to_owned());
+    let fields: Vec<_> = line.split(' ').collect();
+    match fields.as_slice() {
+        ["exchange-add", source, issuer, url, cap, rate, spki, ca] => {
+            let settings = SourceSettings {
+                name: name(source)?,
+                issuer_name: (*issuer).to_owned(),
+                directory_url: (*url).to_owned(),
+                cap: parse_exchange_cap(cap)?,
+                rate: parse_exchange_rate(rate)?,
+                ca_pem: if *ca == "-" {
+                    None
+                } else {
+                    Some(Base64UrlUnpadded::decode_vec(ca).ok()?)
+                },
+            };
+            if !settings.valid() {
+                return None;
+            }
+            Some(ExchangeCommand::Add {
+                settings,
+                spki: Base64UrlUnpadded::decode_vec(spki).ok()?,
+            })
+        }
+        ["exchange-set", source, cap, rate] if (*cap, *rate) != ("-", "-") => {
+            Some(ExchangeCommand::Set {
+                name: name(source)?,
+                cap: if *cap == "-" {
+                    None
+                } else {
+                    Some(parse_exchange_cap(cap)?)
+                },
+                rate: if *rate == "-" {
+                    None
+                } else {
+                    Some(parse_exchange_rate(rate)?)
+                },
+            })
+        }
+        ["exchange-remove", source] => Some(ExchangeCommand::Remove {
+            name: name(source)?,
+        }),
+        ["exchange-list"] => Some(ExchangeCommand::List),
+        _ => None,
+    }
+}
+
+fn run_exchange(
+    store: &Exchange,
+    command: &ExchangeCommand,
+    now: i64,
+    max_rate: usize,
+) -> Option<String> {
+    match command {
+        ExchangeCommand::Add { settings, spki } if settings.rate <= max_rate => {
+            let id = store.add(settings, spki, now).ok()??;
+            Some(format!("ok {}\n", key_status::public_id(&id)))
+        }
+        ExchangeCommand::Set { name, cap, rate } if rate.is_none_or(|rate| rate <= max_rate) => {
+            store
+                .set(name, *cap, *rate)
+                .ok()?
+                .then(|| "ok\n".to_owned())
+        }
+        ExchangeCommand::Remove { name } => store.remove(name).ok()?.then(|| "ok\n".to_owned()),
+        ExchangeCommand::List => {
+            use std::fmt::Write;
+            let mut result = String::new();
+            for row in store.list(now).ok()? {
+                let state = if row.active { "active" } else { "removed" };
+                writeln!(
+                    result,
+                    "source {} {} {} {} {} ordinary {state}",
+                    row.name, row.issuer_name, row.cap, row.used, row.rate
+                )
+                .ok()?;
+            }
+            result.push_str("end\n");
+            Some(result)
+        }
+        _ => None,
+    }
+}
+
+/// Stops after a chunk contains a newline or after the command's byte limit.
 async fn read_request(stream: &mut UnixStream) -> io::Result<Vec<u8>> {
-    let mut buffer = [0; REQUEST_LIMIT];
+    let mut buffer = vec![0; REQUEST_LIMIT];
     let mut length = 0;
-    while length < buffer.len() {
+    loop {
+        if length == buffer.len() {
+            if length == REQUEST_LIMIT && buffer.starts_with(b"exchange-add ") {
+                buffer.resize(EXCHANGE_ADD_LIMIT, 0);
+            } else {
+                break;
+            }
+        }
         let read = stream.read(&mut buffer[length..]).await?;
         if read == 0 {
             break;
@@ -374,7 +522,8 @@ async fn read_request(stream: &mut UnixStream) -> io::Result<Vec<u8>> {
             break;
         }
     }
-    Ok(buffer[..length].to_vec())
+    buffer.truncate(length);
+    Ok(buffer)
 }
 
 async fn respond(
@@ -404,6 +553,19 @@ async fn respond(
             Some(issuer) => key_task(issuer, command).await,
             None => ERROR.to_owned(),
         };
+    }
+    if let Some(command) = parse_exchange(&request) {
+        let Some((exchange, batch_size)) = keys.and_then(|issuer| issuer.exchange_policy()) else {
+            return ERROR.to_owned();
+        };
+        return tokio::task::spawn_blocking(move || {
+            let now = app_admission::now_seconds()?;
+            run_exchange(&exchange, &command, now, batch_size)
+        })
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| ERROR.to_owned());
     }
     let (Some(apps), Some(command)) = (apps, parse_app(&request)) else {
         return ERROR.to_owned();
@@ -531,6 +693,86 @@ pub async fn app_command(dir: &Path, line: &str) -> Result<String, &'static str>
             offline_app(dir, command)
         }
         _ => Err(APP_ERROR),
+    }
+}
+
+fn valid_exchange_response(command: &ExchangeCommand, text: &str) -> bool {
+    match command {
+        ExchangeCommand::Add { .. } => text
+            .strip_prefix("ok ")
+            .and_then(|s| s.strip_suffix('\n'))
+            .and_then(key_status::parse_key_id)
+            .is_some(),
+        ExchangeCommand::Set { .. } | ExchangeCommand::Remove { .. } => text == "ok\n",
+        ExchangeCommand::List => text.strip_suffix("end\n").is_some_and(|rows| {
+            rows.split_inclusive('\n').all(|line| {
+                let Some(line) = line.strip_suffix('\n') else {
+                    return false;
+                };
+                let fields: Vec<_> = line.split(' ').collect();
+                let ["source", name, issuer_name, cap, used, rate, "ordinary", state] =
+                    fields.as_slice()
+                else {
+                    return false;
+                };
+                app_admission::valid_name(name)
+                    && PublicName::parse(issuer_name).is_ok()
+                    && parse_exchange_cap(cap).is_some()
+                    && (*used == "0" || parse_exchange_cap(used).is_some())
+                    && parse_exchange_rate(rate).is_some()
+                    && matches!(*state, "active" | "removed")
+            })
+        }),
+    }
+}
+
+pub async fn exchange_add(dir: &Path, settings: SourceSettings) -> Result<String, &'static str> {
+    let key = settings
+        .fetch_key()
+        .await
+        .map_err(|_| "cannot fetch a current type-2 exchange source key")?;
+    let reply = exchange_command(dir, &exchange_add_request(&settings, &key.spki)).await?;
+    Ok(reply[3..].to_owned())
+}
+
+/// Like an app command, never retry offline once the live socket has been reached.
+pub async fn exchange_command(dir: &Path, line: &str) -> Result<String, &'static str> {
+    let command = parse_exchange(line.as_bytes()).ok_or(EXCHANGE_ERROR)?;
+    match timeout(TIMEOUT, UnixStream::connect(dir.join(SOCKET))).await {
+        Ok(Ok(mut stream)) => {
+            timeout(TIMEOUT, stream.write_all(line.as_bytes()))
+                .await
+                .map_err(|_| EXCHANGE_ERROR)?
+                .map_err(|_| EXCHANGE_ERROR)?;
+            let mut response = String::new();
+            // Exchange does not cap the number of configured sources. The local socket is in
+            // the operator's private state directory. Validate every line before displaying it.
+            timeout(TIMEOUT, async {
+                if matches!(&command, ExchangeCommand::List) {
+                    stream.read_to_string(&mut response).await
+                } else {
+                    stream.take(128).read_to_string(&mut response).await
+                }
+            })
+            .await
+            .map_err(|_| EXCHANGE_ERROR)?
+            .map_err(|_| EXCHANGE_ERROR)?;
+            if !valid_exchange_response(&command, &response) {
+                return Err(EXCHANGE_ERROR);
+            }
+            Ok(response)
+        }
+        Ok(Err(error))
+            if matches!(
+                error.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+            ) =>
+        {
+            let store = Exchange::open(dir).map_err(|_| EXCHANGE_ERROR)?;
+            let now = app_admission::now_seconds().ok_or(EXCHANGE_ERROR)?;
+            run_exchange(&store, &command, now, exchange::MAX_RATE).ok_or(EXCHANGE_ERROR)
+        }
+        _ => Err(EXCHANGE_ERROR),
     }
 }
 
@@ -1301,6 +1543,120 @@ mod tests {
             issuer = issuer.with_metadata_keys(&path, 0).unwrap();
         }
         Arc::new(issuer)
+    }
+
+    #[tokio::test]
+    async fn exchange_commands_share_the_live_and_offline_store() {
+        let _spawn_guard = crate::SPAWN_LOCK.read().await;
+        let (dir, admission) = setup();
+        exchange::initialize(dir.path()).unwrap();
+        let public = exchange::tests::secret().public_key().unwrap();
+        let source = exchange::tests::settings(2, 2);
+        let add = exchange_add_request(&source, public.to_spki());
+        assert!(add.len() > REQUEST_LIMIT);
+        let id = format!("ok {}\n", key_status::public_id(&public.key_id()));
+        assert_eq!(exchange_command(dir.path(), &add).await.unwrap(), id);
+        assert_eq!(
+            exchange_command(dir.path(), &add).await,
+            Err(EXCHANGE_ERROR)
+        );
+        assert_eq!(
+            exchange_command(dir.path(), "exchange-remove alpha\n")
+                .await
+                .unwrap(),
+            "ok\n"
+        );
+
+        let key = dir.path().join("issuer-keys.sqlite");
+        Issuer::initialize_key(&key).unwrap();
+        let issuer = Arc::new(
+            Issuer::open(
+                &key,
+                admission.clone(),
+                "issuer.test",
+                "https://issuer.test/private-token/issue",
+                0,
+            )
+            .unwrap()
+            .with_exchange(Exchange::open(dir.path()).unwrap()),
+        );
+        let listener = ControlListener::bind(dir.path()).unwrap();
+        let server =
+            tokio::spawn(listener.serve(admission, None, ScopedPolicy::default(), Some(issuer)));
+        assert_eq!(
+            exchange_command(dir.path(), &add).await,
+            Err(EXCHANGE_ERROR),
+            "batch size is 1"
+        );
+        let add = exchange_add_request(&exchange::tests::settings(2, 1), public.to_spki());
+        assert_eq!(exchange_command(dir.path(), &add).await.unwrap(), id);
+        assert_eq!(
+            exchange_command(dir.path(), "exchange-set alpha 5 2\n").await,
+            Err(EXCHANGE_ERROR)
+        );
+        assert_eq!(
+            exchange_command(dir.path(), "exchange-set alpha 4 -\n")
+                .await
+                .unwrap(),
+            "ok\n"
+        );
+        assert_eq!(
+            exchange_command(dir.path(), "exchange-list\n")
+                .await
+                .unwrap(),
+            "source alpha source.test 4 0 1 ordinary active\nend\n"
+        );
+        assert_eq!(
+            exchange_command(dir.path(), "exchange-remove alpha\n")
+                .await
+                .unwrap(),
+            "ok\n"
+        );
+        server.abort();
+        assert!(server.await.unwrap_err().is_cancelled());
+        assert_eq!(
+            exchange_command(dir.path(), "exchange-set alpha - 64\n")
+                .await
+                .unwrap(),
+            "ok\n"
+        );
+        assert_eq!(
+            exchange_command(dir.path(), "exchange-list\n")
+                .await
+                .unwrap(),
+            "source alpha source.test 4 0 64 ordinary removed\nend\n"
+        );
+    }
+
+    #[test]
+    fn exchange_control_lines_and_replies_are_strict() {
+        for line in [
+            "exchange-remove -alpha\n",
+            "exchange-remove alpha \n",
+            "exchange-list",
+            "exchange-list\njunk\n",
+            "exchange-set alpha - -\n",
+            "exchange-set alpha 00 1\n",
+            "exchange-set alpha 100001 1\n",
+            "exchange-set alpha 1 +1\n",
+            "exchange-set alpha 1 65\n",
+            "exchange-add alpha source.test http://source.test/f 1 1 YQ -\n",
+            "exchange-add alpha source.test https://source.test/f 1 1 YQ fouled-pem\n",
+        ] {
+            assert!(parse_exchange(line.as_bytes()).is_none(), "{line:?}");
+        }
+        assert!(parse_exchange(
+            format!("exchange-add {}\n", "x".repeat(EXCHANGE_ADD_LIMIT)).as_bytes()
+        )
+        .is_none());
+        assert!(!valid_exchange_response(
+            &ExchangeCommand::List,
+            "source alpha source.test 1 0 1 ordinary active\n"
+        ));
+        assert!(!valid_exchange_response(
+            &ExchangeCommand::List,
+            "source alpha source.test 1 0 1 unknown active\nend\n"
+        ));
     }
 
     /// An Issuer whose first successor of each series started at hour 1, so the genesis keys are

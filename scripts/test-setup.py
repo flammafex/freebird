@@ -23,7 +23,7 @@ import tomllib
 EXPECTED = b"issuance: 200; redemption: 200; replay: 401; invitation retry: 403\n"
 DEFAULTS = {"browser_origin": "", "pow": False, "app_admission": False,
             "issuer_listen": "127.0.0.1:8081", "origin_listen": "127.0.0.1:8082"}
-KEYS = {"issuer_name", "origin_name", "browser_origin", "pow", "app_admission", "issuer_state",
+KEYS = {"issuer_name", "origin_name", "browser_origin", "pow", "app_admission", "exchange", "issuer_state",
         "origin_state", "issuer_listen", "origin_listen", "issuer_user", "origin_user",
         "follow_issuer", "issuer_directory", "key_notice_hours", "backup_dir", "batch_size",
         "public_metadata", "max_token_lifetime_hours", "reverse_max_tokens",
@@ -180,7 +180,8 @@ def main():
             parsed = tomllib.loads(config.read_text())
             require(set(parsed) <= KEYS, "setup wrote unexpected config keys")
             expected = {"issuer_name": "issuer.test", "origin_name": "origin.test",
-                        "browser_origin": "", "pow": True, "app_admission": False, "batch_size": 1,
+                         "browser_origin": "", "pow": True, "app_admission": False, "exchange": False,
+                         "batch_size": 1,
                         "issuer_state": "issuer-state", "origin_state": "origin-state",
                         "follow_issuer": True, "issuer_directory": "", "key_notice_hours": 1,
                         "backup_dir": ""}

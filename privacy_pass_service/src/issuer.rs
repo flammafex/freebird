@@ -4,6 +4,7 @@ use crate::admission::AdmissionStore;
 use crate::app_admission::valid_name;
 use crate::app_admission::AppAdmission;
 use crate::browser::{self, BrowserOrigin};
+use crate::exchange::{Exchange, SourceKey, Spend};
 use crate::key_history::{self, Entry};
 use crate::key_status;
 use crate::key_store::{
@@ -31,11 +32,12 @@ use freebird_common::privacy_pass::credit::{
 };
 use freebird_common::privacy_pass::{
     batch::{self, GenericRequestEntry},
-    build_challenge_header_with_extensions,
+    build_challenge_header_with_extensions, build_challenge_header_without_max_age,
     extensions::Extensions,
     parse_presented_token,
     public_metadata::{ExtendedTokenRequest, METADATA_TOKEN_TYPE},
-    TokenRequest, TokenResponse, TOKEN_REQUEST_LEN,
+    PresentedToken, Token, TokenChallenge, TokenRequest, TokenResponse, TOKEN_REQUEST_LEN,
+    TOKEN_TYPE,
 };
 use freebird_crypto::credit::{request_context, validate_request, CreditParams, CREDIT_BITS};
 use std::{
@@ -208,6 +210,7 @@ pub struct Issuer {
     max_token_lifetime: u64,
     /// Standing tokens, when enabled. They are checked before the request's admission code.
     standing: Option<Arc<Standing>>,
+    exchange: Option<Arc<Exchange>>,
     pub(crate) credit: Option<CreditIssuing>,
     /// The spend state for anonymous credits, opened at startup when credits are on.
     pub(crate) credit_db: Option<Arc<crate::credit_spend::CreditDb>>,
@@ -222,6 +225,15 @@ impl Issuer {
     pub fn with_standing(mut self, standing: Standing) -> Self {
         self.standing = Some(Arc::new(standing));
         self
+    }
+
+    pub fn with_exchange(mut self, exchange: Exchange) -> Self {
+        self.exchange = Some(Arc::new(exchange));
+        self
+    }
+
+    pub(crate) fn exchange_policy(&self) -> Option<(Arc<Exchange>, usize)> {
+        Some((self.exchange.clone()?, self.batch_size))
     }
 
     /// The live key holder, for the reverse and standing state that reads the same records.
@@ -383,6 +395,7 @@ impl Issuer {
             batch_size: 1,
             max_token_lifetime: 0,
             standing: None,
+            exchange: None,
             credit: None,
             credit_db: None,
         })
@@ -822,11 +835,17 @@ impl Issuer {
 
     /// Dispatches on the media type: a single RFC 9578 request, or a generic batch when enabled.
     pub async fn issue_at(&self, parts: &Parts, bytes: &[u8], now: u64) -> Response {
-        // A standing token takes the place of an admission code only when no code is sent,
-        // so every request that carries `Freebird-Admission` follows the code path below.
-        if let Some(standing) = &self.standing {
-            if parts.headers.get("freebird-admission").is_none() {
-                if let Some(authorization) = sole_authorization(parts) {
+        // Any admission header takes precedence, even if malformed or repeated.
+        if !parts.headers.contains_key("freebird-admission") {
+            if let Some(authorization) = sole_authorization(parts) {
+                if let Some(exchange) = &self.exchange {
+                    if let Some(token) = exchange_token(authorization) {
+                        return self
+                            .issue_exchange_at(exchange.clone(), token, parts, bytes, now)
+                            .await;
+                    }
+                }
+                if let Some(standing) = &self.standing {
                     return self
                         .issue_standing_at(standing.clone(), authorization, parts, bytes, now)
                         .await;
@@ -848,6 +867,147 @@ impl Issuer {
             self.issue_batch_at(parts, bytes, now, None).await
         } else {
             StatusCode::UNSUPPORTED_MEDIA_TYPE.into_response()
+        }
+    }
+
+    fn exchange_challenge(
+        admission: &AdmissionStore,
+        issuer_name: &str,
+        source: &SourceKey,
+    ) -> Result<TokenChallenge> {
+        let context = admission.exchange_context(&source.name, &source.epoch)?;
+        Ok(TokenChallenge::new_typed(
+            TOKEN_TYPE,
+            &source.issuer_name,
+            &context,
+            issuer_name,
+        )?)
+    }
+
+    async fn exchange_challenge_at(&self, name: String, now: u64) -> Response {
+        let Some(exchange) = self.exchange.clone() else {
+            return StatusCode::NOT_FOUND.into_response();
+        };
+        let admission = self.admission.clone();
+        let issuer_name = self.issuer_name.clone();
+        let response = tokio::task::spawn_blocking(move || -> Result<Option<HeaderValue>> {
+            let Some(source) = exchange.current(&name, i64::try_from(now)?)? else {
+                return Ok(None);
+            };
+            let challenge = Self::exchange_challenge(&admission, &issuer_name, &source)?;
+            let value = build_challenge_header_without_max_age(&challenge, source.public.to_spki());
+            Ok(Some(HeaderValue::from_str(&value)?))
+        })
+        .await;
+        match response {
+            Ok(Ok(Some(value))) => crate::fsutil::no_store((
+                StatusCode::UNAUTHORIZED,
+                [(header::WWW_AUTHENTICATE, value)],
+            )),
+            Ok(Ok(None)) => StatusCode::NOT_FOUND.into_response(),
+            _ => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        }
+    }
+
+    async fn issue_exchange_at(
+        &self,
+        exchange: Arc<Exchange>,
+        token: Token,
+        parts: &Parts,
+        bytes: &[u8],
+        now: u64,
+    ) -> Response {
+        let (batch, entries) = match exchange_requests(parts, bytes, self.batch_size) {
+            Ok(requests) => requests,
+            Err(status) => return status.into_response(),
+        };
+        let keys = self.snapshot();
+        let index = self.selected(&keys, now);
+        let batch_size = self.batch_size;
+        let admission = self.admission.clone();
+        let issuer_name = self.issuer_name.clone();
+        let signers = self.signers.clone();
+        let result = tokio::task::spawn_blocking(move || -> Result<Response, StatusCode> {
+            let unavailable = |_| StatusCode::SERVICE_UNAVAILABLE;
+            let now = i64::try_from(now).map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+            let mut sources = exchange
+                .sources_for_key(&token.token_key_id, now)
+                .map_err(unavailable)?;
+            // Normally the full key ID uniquely identifies the source. If an operator trusts
+            // the same key under two names, the fixed challenge identifies the intended source.
+            let mut matched_digest = false;
+            let source = if sources.len() == 1 {
+                sources.pop().ok_or(StatusCode::FORBIDDEN)?
+            } else {
+                let mut matched = None;
+                for source in sources {
+                    if Self::exchange_challenge(&admission, &issuer_name, &source)
+                        .map_err(unavailable)?
+                        .digest()
+                        == token.challenge_digest
+                    {
+                        matched = Some(source);
+                        break;
+                    }
+                }
+                matched_digest = true;
+                matched.ok_or(StatusCode::FORBIDDEN)?
+            };
+            let count = entries.len();
+            if count > source.rate || count > batch_size {
+                return Err(StatusCode::BAD_REQUEST);
+            }
+            if (!matched_digest
+                && Self::exchange_challenge(&admission, &issuer_name, &source)
+                    .map_err(unavailable)?
+                    .digest()
+                    != token.challenge_digest)
+                || source
+                    .public
+                    .verify(&token.token_input(), &token.authenticator)
+                    .is_err()
+            {
+                return Err(StatusCode::FORBIDDEN);
+            }
+            let index = index.ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+            let selected = keys.blind[index].public.key_id()[31];
+            let requests: Vec<_> = entries
+                .into_iter()
+                .map(|entry| (entry.truncated_token_key_id == selected).then_some(entry))
+                .collect();
+            if requests.iter().all(Option::is_none) {
+                return Err(StatusCode::UNPROCESSABLE_ENTITY);
+            }
+            // No spend on overload. The blocking job keeps the permit through commit and signing,
+            // even if the connection is lost while the exchange is in progress.
+            let _permit = signers
+                .try_acquire_owned()
+                .map_err(|_| StatusCode::TOO_MANY_REQUESTS)?;
+            match exchange
+                .spend(&source, &token, count, now)
+                .map_err(unavailable)?
+            {
+                Spend::Accepted => {}
+                Spend::Forbidden => return Err(StatusCode::FORBIDDEN),
+                Spend::Rate => return Err(StatusCode::BAD_REQUEST),
+                Spend::Capped { retry_after } => {
+                    return Ok((
+                        StatusCode::TOO_MANY_REQUESTS,
+                        [(header::RETRY_AFTER, retry_after.to_string())],
+                    )
+                        .into_response())
+                }
+            }
+            Ok(blind_response(
+                batch,
+                sign_requests(&keys, index, requests)?,
+            ))
+        })
+        .await;
+        match result {
+            Ok(Ok(response)) => response,
+            Ok(Err(status)) => status.into_response(),
+            Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
         }
     }
 
@@ -961,17 +1121,7 @@ impl Issuer {
             .sign(parts, keys, index, vec![Some(token_request)], now, standing)
             .await
         {
-            Ok(mut signatures) => match signatures.pop().flatten() {
-                Some(signature) => (
-                    [
-                        (header::CONTENT_TYPE, "application/private-token-response"),
-                        (header::CACHE_CONTROL, "no-store"),
-                    ],
-                    Body::from(signature.to_vec()),
-                )
-                    .into_response(),
-                None => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
-            },
+            Ok(signatures) => blind_response(false, signatures),
             Err(status) => status.into_response(),
         }
     }
@@ -1011,20 +1161,7 @@ impl Issuer {
             return StatusCode::UNPROCESSABLE_ENTITY.into_response();
         }
         match self.sign(parts, keys, index, requests, now, standing).await {
-            Ok(signatures) => {
-                let responses: Vec<Option<TokenResponse>> = signatures
-                    .into_iter()
-                    .map(|signature| signature.map(|blind_sig| TokenResponse { blind_sig }))
-                    .collect();
-                (
-                    [
-                        (header::CONTENT_TYPE, batch::RESPONSE_MEDIA_TYPE),
-                        (header::CACHE_CONTROL, "no-store"),
-                    ],
-                    Body::from(batch::generic_batch_response(&responses)),
-                )
-                    .into_response()
-            }
+            Ok(signatures) => blind_response(true, signatures),
             Err(status) => status.into_response(),
         }
     }
@@ -1189,17 +1326,7 @@ impl Issuer {
         now: u64,
         standing: Option<StandingSpend>,
     ) -> std::result::Result<Vec<Option<[u8; 256]>>, StatusCode> {
-        let sign = move || {
-            requests
-                .into_iter()
-                .map(|request| {
-                    request
-                        .map(|request| keys.blind[index].secret.blind_sign(&request.blinded_msg))
-                        .transpose()
-                        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
-                })
-                .collect()
-        };
+        let sign = move || sign_requests(&keys, index, requests);
         match standing {
             None => self.consume_and_sign(parts, now, None, sign).await,
             Some(spend) => self.spend_and_sign(spend, now, sign).await,
@@ -1271,6 +1398,86 @@ impl Issuer {
     }
 }
 
+fn exchange_requests(
+    parts: &Parts,
+    bytes: &[u8],
+    batch_size: usize,
+) -> Result<(bool, Vec<TokenRequest>), StatusCode> {
+    let malformed = |_| StatusCode::UNPROCESSABLE_ENTITY;
+    if only_media(parts, REQUEST_MEDIA) {
+        if bytes.starts_with(&METADATA_TOKEN_TYPE.to_be_bytes()) {
+            ExtendedTokenRequest::from_bytes(bytes).map_err(malformed)?;
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        return Ok((
+            false,
+            vec![TokenRequest::from_bytes(bytes).map_err(malformed)?],
+        ));
+    }
+    if only_media(parts, CREDIT_REQUEST_MEDIA) {
+        CreditTokenRequest::from_bytes(bytes).map_err(|_| StatusCode::UNPROCESSABLE_ENTITY)?;
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    if only_media(parts, batch::REQUEST_MEDIA_TYPE) {
+        let entries = batch::parse_generic_batch_request(bytes).map_err(malformed)?;
+        if batch_size == 1 {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        let requests = entries
+            .into_iter()
+            .map(|entry| match entry {
+                GenericRequestEntry::BlindRsa(request) => Ok(*request),
+                GenericRequestEntry::Unsupported { .. } => Err(StatusCode::BAD_REQUEST),
+            })
+            .collect::<Result<_, _>>()?;
+        return Ok((true, requests));
+    }
+    Err(StatusCode::UNSUPPORTED_MEDIA_TYPE)
+}
+
+type BlindSignatures = Vec<Option<[u8; 256]>>;
+
+fn sign_requests(
+    keys: &Keys,
+    index: usize,
+    requests: Vec<Option<TokenRequest>>,
+) -> Result<BlindSignatures, StatusCode> {
+    requests
+        .into_iter()
+        .map(|request| {
+            request
+                .map(|request| keys.blind[index].secret.blind_sign(&request.blinded_msg))
+                .transpose()
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+        })
+        .collect()
+}
+
+fn blind_response(batch: bool, mut signatures: BlindSignatures) -> Response {
+    let (media, body) = if batch {
+        let responses: Vec<_> = signatures
+            .into_iter()
+            .map(|signature| signature.map(|blind_sig| TokenResponse { blind_sig }))
+            .collect();
+        (
+            batch::RESPONSE_MEDIA_TYPE,
+            batch::generic_batch_response(&responses),
+        )
+    } else if let Some(signature) = signatures.pop().flatten() {
+        ("application/private-token-response", signature.to_vec())
+    } else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+    (
+        [
+            (header::CONTENT_TYPE, media),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        Body::from(body),
+    )
+        .into_response()
+}
+
 /// Schedules `key_id` for `at` in one series, with the offline activation's candidate check and
 /// refusals. The candidate is the staged key, or else the scheduled key.
 fn schedule_in<K: KeyKind>(
@@ -1302,7 +1509,7 @@ fn schedule_in<K: KeyKind>(
 }
 
 pub fn router(issuer: Arc<Issuer>) -> Router {
-    Router::new()
+    let router = Router::new()
         .route(
             "/.well-known/private-token-issuer-directory",
             get(directory),
@@ -1311,8 +1518,23 @@ pub fn router(issuer: Arc<Issuer>) -> Router {
         .route("/freebird/key-history", get(key_history))
         .route("/freebird/standing/:name", get(standing_challenge))
         .route("/freebird/credit/challenge", get(credit_challenge))
-        .route("/freebird/credit/refund", post(crate::credit_spend::refund))
-        .with_state(issuer)
+        .route("/freebird/credit/refund", post(crate::credit_spend::refund));
+    let router = if issuer.exchange.is_some() {
+        router.route("/freebird/exchange/:name", get(exchange_challenge))
+    } else {
+        router
+    };
+    router.with_state(issuer)
+}
+
+async fn exchange_challenge(
+    State(issuer): State<Arc<Issuer>>,
+    RoutePath(name): RoutePath<String>,
+) -> Response {
+    let Some(now) = unix_now() else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    issuer.exchange_challenge_at(name, now).await
 }
 
 async fn credit_challenge(State(issuer): State<Arc<Issuer>>) -> Response {
@@ -1337,6 +1559,13 @@ fn sole_authorization(parts: &Parts) -> Option<&HeaderValue> {
     let mut values = parts.headers.get_all(header::AUTHORIZATION).iter();
     let value = values.next()?;
     values.next().is_none().then_some(value)
+}
+
+fn exchange_token(authorization: &HeaderValue) -> Option<Token> {
+    match parse_presented_token(authorization.to_str().ok()?).ok()? {
+        PresentedToken::Blind(token) => Some(token),
+        PresentedToken::Metadata(..) => None,
+    }
 }
 
 /// Adds the optional puzzle routes and the optional browser CORS layer. The two are independent:
@@ -1420,7 +1649,19 @@ async fn key_history(State(issuer): State<Arc<Issuer>>) -> Response {
 async fn issue(State(issuer): State<Arc<Issuer>>, request: Request) -> Response {
     let (parts, body) = request.into_parts();
     // Limit the request body before checking the media type so that unsupported types are bounded too.
-    let bytes = match to_bytes(body, issuer.body_limit()).await {
+    let mut limit = issuer.body_limit();
+    if issuer.exchange.is_some()
+        && !parts.headers.contains_key("freebird-admission")
+        && only_media(&parts, batch::REQUEST_MEDIA_TYPE)
+        && sole_authorization(&parts)
+            .and_then(exchange_token)
+            .is_some()
+    {
+        // Let the exchange branch return 400 for an over-rate batch even when the
+        // configured batch_size is the maximum rate. Keep other request limits unchanged.
+        limit = limit.max(8 + (crate::exchange::MAX_RATE + 1) * TOKEN_REQUEST_LEN);
+    }
+    let bytes = match to_bytes(body, limit).await {
         Ok(bytes) => bytes,
         Err(_) => return StatusCode::PAYLOAD_TOO_LARGE.into_response(),
     };
@@ -1960,6 +2201,582 @@ mod tests {
         public.verify(&request.input, &signature).unwrap();
     }
 
+    fn exchange_fixture_at(dir: &Path, cap: i64, rate: usize) -> Issuer {
+        let admission = admission(dir);
+        let key = dir.join("issuer-keys.sqlite");
+        Issuer::initialize_key(&key).unwrap();
+        crate::exchange::initialize(dir).unwrap();
+        let store = Exchange::open(dir).unwrap();
+        let public = crate::exchange::tests::secret().public_key().unwrap();
+        assert!(store
+            .add(
+                &crate::exchange::tests::settings(cap, rate),
+                public.to_spki(),
+                T0 as i64
+            )
+            .unwrap()
+            .is_some());
+        open_at(&key, admission, T0)
+            .unwrap()
+            .with_exchange(store)
+            .with_batch_size(4)
+    }
+
+    fn exchange_source(issuer: &Issuer) -> TokenChallenge {
+        let source = issuer
+            .exchange
+            .as_ref()
+            .unwrap()
+            .current("alpha", T0 as i64)
+            .unwrap()
+            .unwrap();
+        Issuer::exchange_challenge(&issuer.admission, &issuer.issuer_name, &source).unwrap()
+    }
+
+    fn source_token(challenge: &TokenChallenge, nonce: u8) -> Token {
+        let signer = crate::exchange::tests::secret();
+        let public = signer.public_key().unwrap();
+        let mut token = Token {
+            nonce: [nonce; 32],
+            challenge_digest: challenge.digest(),
+            token_key_id: public.key_id(),
+            authenticator: [0; 256],
+        };
+        let (request, state) = public.blind(&token.token_input()).unwrap();
+        token.authenticator = public
+            .finalize(state, &signer.blind_sign(&request).unwrap())
+            .unwrap();
+        token
+    }
+
+    fn exchange_parts(auth: &str, media: &str, code: Option<&str>) -> Parts {
+        let mut builder = Request::builder()
+            .method("POST")
+            .uri("/private-token/issue")
+            .header(header::AUTHORIZATION, auth)
+            .header(header::CONTENT_TYPE, media);
+        if let Some(code) = code {
+            builder = builder.header("freebird-admission", code);
+        }
+        builder.body(Body::empty()).unwrap().into_parts().0
+    }
+
+    fn exchange_request(issuer: &Issuer) -> (PublicKey, Blinded) {
+        let spki = issuer.snapshot().blind[0].public.to_spki().to_vec();
+        let public = PublicKey::from_spki(&spki).unwrap();
+        let request = blinded(&public, &public.key_id());
+        (public, request)
+    }
+
+    #[tokio::test]
+    async fn exchange_challenge_is_fixed_and_routes_refuse_missing_sources() {
+        use hmac::{Hmac, Mac};
+        use sha2::Sha256;
+        use tower::Service;
+
+        let _guard = crate::SPAWN_LOCK.read().await;
+        let dir = tempfile::tempdir().unwrap();
+        let issuer = Arc::new(exchange_fixture_at(dir.path(), 2, 1));
+        let store = issuer.exchange.as_ref().unwrap();
+        let source = store.current("alpha", T0 as i64).unwrap().unwrap();
+        let generation = fs::read(dir.path().join("generation")).unwrap();
+        let mut mac = Hmac::<Sha256>::new_from_slice(&generation).unwrap();
+        mac.update(
+            &[
+                b"freebird-exchange-v1".as_slice(),
+                &source.epoch,
+                b"\x05alpha",
+            ]
+            .concat(),
+        );
+        let expected = TokenChallenge::new_typed(
+            2,
+            "source.test",
+            &mac.finalize().into_bytes(),
+            "issuer.test",
+        )
+        .unwrap();
+        let expected_header = format!(
+            "PrivateToken challenge=\"{}\", token-key=\"{}\"",
+            Base64Url::encode_string(&expected.serialize()),
+            Base64Url::encode_string(source.public.to_spki())
+        );
+        for now in [T0, T0 + 43_200] {
+            let response = issuer.exchange_challenge_at("alpha".into(), now).await;
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+            assert_eq!(
+                response.headers()[header::WWW_AUTHENTICATE],
+                expected_header
+            );
+            assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+        }
+        assert_eq!(
+            issuer
+                .exchange_challenge_at("alpha".into(), T0 - 1)
+                .await
+                .status(),
+            StatusCode::NOT_FOUND
+        );
+        let router = router(issuer.clone());
+        for (name, status) in [
+            ("missing", StatusCode::NOT_FOUND),
+            ("alpha", StatusCode::UNAUTHORIZED),
+        ] {
+            let request = Request::builder()
+                .uri(format!("/freebird/exchange/{name}"))
+                .body(Body::empty())
+                .unwrap();
+            assert_eq!(router.clone().call(request).await.unwrap().status(), status);
+        }
+        store.remove("alpha").unwrap();
+        assert_eq!(
+            issuer
+                .exchange_challenge_at("alpha".into(), T0)
+                .await
+                .status(),
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(store.spend_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn exchange_single_batch_replay_and_day_cap() {
+        use freebird_common::privacy_pass::build_authorization_header;
+
+        let _guard = crate::SPAWN_LOCK.read().await;
+        let dir = tempfile::tempdir().unwrap();
+        let issuer = exchange_fixture_at(dir.path(), 2, 2);
+        let challenge = exchange_source(&issuer);
+        let (public, request) = exchange_request(&issuer);
+        let media = REQUEST_MEDIA;
+        let single = exchange_parts(
+            &build_authorization_header(&source_token(&challenge, 1)),
+            media,
+            None,
+        );
+        let response = issuer.issue_at(&single, &request.wire, T0).await;
+        let replay = request.wire.clone();
+        assert_signed(response, &public, request).await;
+        assert_eq!(
+            issuer.issue_at(&single, &replay, T0).await.status(),
+            StatusCode::FORBIDDEN
+        );
+
+        let targets = [
+            blinded(&public, &public.key_id()),
+            blinded(&public, &public.key_id()),
+        ];
+        let wire = batch::generic_batch_request(
+            &targets
+                .each_ref()
+                .map(|r| TokenRequest::from_bytes(&r.wire).unwrap()),
+        );
+        let multi = exchange_parts(
+            &build_authorization_header(&source_token(&challenge, 2)),
+            batch::REQUEST_MEDIA_TYPE,
+            None,
+        );
+        let response = issuer.issue_at(&multi, &wire, T0).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers()[header::CONTENT_TYPE],
+            batch::RESPONSE_MEDIA_TYPE
+        );
+        let bytes = to_bytes(response.into_body(), 1024).await.unwrap();
+        let signatures = batch::parse_generic_batch_response(&bytes).unwrap();
+        assert_eq!(signatures.len(), 2);
+        for (signature, request) in signatures.into_iter().zip(targets) {
+            let signed = public
+                .finalize(request.state, &signature.unwrap().blind_sig)
+                .unwrap();
+            public.verify(&request.input, &signed).unwrap();
+        }
+
+        let store = issuer.exchange.as_ref().unwrap();
+        let last = exchange_parts(
+            &build_authorization_header(&source_token(&challenge, 3)),
+            media,
+            None,
+        );
+        let response = issuer.issue_at(&last, &replay, SECONDS_PER_DAY - 2).await;
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(response.headers()[header::RETRY_AFTER], "2");
+        assert_eq!(
+            store.spend_count(),
+            2,
+            "each source token costs one exchange, including the batch"
+        );
+        assert_eq!(
+            issuer
+                .issue_at(&last, &replay, SECONDS_PER_DAY)
+                .await
+                .status(),
+            StatusCode::OK
+        );
+    }
+
+    #[tokio::test]
+    async fn exchange_refuses_malformed_wrong_output_and_over_rate_without_spending() {
+        use freebird_common::privacy_pass::build_authorization_header;
+
+        let _guard = crate::SPAWN_LOCK.read().await;
+        let dir = tempfile::tempdir().unwrap();
+        let issuer = exchange_fixture_at(dir.path(), 3, 1);
+        let auth = build_authorization_header(&source_token(&exchange_source(&issuer), 4));
+        let (_, request) = exchange_request(&issuer);
+        let ordinary = TokenRequest::from_bytes(&request.wire).unwrap();
+        let metadata = ExtendedTokenRequest {
+            request: MetadataTokenRequest {
+                truncated_token_key_id: 0,
+                blinded_msg: [0; 256],
+            },
+            extensions: Extensions::scope(b"ballot").unwrap(),
+        }
+        .to_bytes();
+        let credit = CreditTokenRequest {
+            truncated_issuer_key_id: 0,
+            encoded_request: vec![0x80],
+        }
+        .to_bytes();
+        let over_rate = batch::generic_batch_request(&[ordinary.clone(), ordinary]);
+        let mut wrong_target = request.wire.clone();
+        wrong_target[2] ^= 1;
+
+        for (media, wire, status) in [
+            (
+                REQUEST_MEDIA,
+                &b"truncated"[..],
+                StatusCode::UNPROCESSABLE_ENTITY,
+            ),
+            (
+                REQUEST_MEDIA,
+                &wrong_target,
+                StatusCode::UNPROCESSABLE_ENTITY,
+            ),
+            (
+                batch::REQUEST_MEDIA_TYPE,
+                &b"\x01\x00"[..],
+                StatusCode::UNPROCESSABLE_ENTITY,
+            ),
+            (REQUEST_MEDIA, &metadata, StatusCode::BAD_REQUEST),
+            (CREDIT_REQUEST_MEDIA, &credit, StatusCode::BAD_REQUEST),
+            (
+                batch::REQUEST_MEDIA_TYPE,
+                &over_rate,
+                StatusCode::BAD_REQUEST,
+            ),
+        ] {
+            let parts = exchange_parts(&auth, media, None);
+            assert_eq!(issuer.issue_at(&parts, wire, T0).await.status(), status);
+        }
+        let parts = exchange_parts(&auth, REQUEST_MEDIA, None);
+        let store = issuer.exchange.as_ref().unwrap();
+        assert_eq!(store.spend_count(), 0);
+        assert_eq!(store.list(T0 as i64).unwrap()[0].used, 0);
+        assert_eq!(
+            issuer.issue_at(&parts, &request.wire, T0).await.status(),
+            StatusCode::OK
+        );
+    }
+
+    #[tokio::test]
+    async fn exchange_rejects_unknown_key_wrong_challenge_bad_signature_and_old_epoch() {
+        use freebird_common::privacy_pass::build_authorization_header;
+
+        let _guard = crate::SPAWN_LOCK.read().await;
+        let dir = tempfile::tempdir().unwrap();
+        let issuer = exchange_fixture_at(dir.path(), 2, 1);
+        let (_, request) = exchange_request(&issuer);
+        let challenge = exchange_source(&issuer);
+        let wrong_origin =
+            TokenChallenge::new("source.test", challenge.redemption_context(), "other.test")
+                .unwrap();
+        let wrong_issuer =
+            TokenChallenge::new("other.test", challenge.redemption_context(), "issuer.test")
+                .unwrap();
+        let valid = source_token(&challenge, 5);
+        let mut unknown = valid.clone();
+        unknown.token_key_id[0] ^= 1;
+        let mut bad = valid.clone();
+        bad.authenticator[0] ^= 1;
+        for token in [
+            unknown,
+            bad,
+            source_token(&wrong_origin, 6),
+            source_token(&wrong_issuer, 7),
+        ] {
+            let parts = exchange_parts(&build_authorization_header(&token), REQUEST_MEDIA, None);
+            assert_eq!(
+                issuer.issue_at(&parts, &request.wire, T0).await.status(),
+                StatusCode::FORBIDDEN
+            );
+        }
+        let store = issuer.exchange.as_ref().unwrap();
+        let old = exchange_parts(&build_authorization_header(&valid), REQUEST_MEDIA, None);
+        store.remove("alpha").unwrap();
+        assert_eq!(
+            issuer.issue_at(&old, &request.wire, T0).await.status(),
+            StatusCode::FORBIDDEN
+        );
+        let settings = crate::exchange::tests::settings(2, 1);
+        let public = crate::exchange::tests::secret().public_key().unwrap();
+        store
+            .add(&settings, public.to_spki(), T0 as i64)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            issuer.issue_at(&old, &request.wire, T0).await.status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(store.spend_count(), 0);
+        let fresh = source_token(&exchange_source(&issuer), 5);
+        let parts = exchange_parts(&build_authorization_header(&fresh), REQUEST_MEDIA, None);
+        assert_eq!(
+            issuer.issue_at(&parts, &request.wire, T0).await.status(),
+            StatusCode::OK
+        );
+    }
+
+    #[tokio::test]
+    async fn exchange_admission_precedence_and_disabled_behavior() {
+        use freebird_common::privacy_pass::build_authorization_header;
+        use tower::Service;
+
+        let _guard = crate::SPAWN_LOCK.read().await;
+        let dir = tempfile::tempdir().unwrap();
+        let mut issuer = exchange_fixture_at(dir.path(), 2, 1);
+        let auth = build_authorization_header(&source_token(&exchange_source(&issuer), 8));
+        let (_, request) = exchange_request(&issuer);
+        let invalid = exchange_parts(&auth, REQUEST_MEDIA, Some("invalid"));
+        assert_eq!(
+            issuer.issue_at(&invalid, &request.wire, T0).await.status(),
+            StatusCode::BAD_REQUEST
+        );
+        let code = issuer.admission.provision(T0 as i64).unwrap();
+        let parts = exchange_parts(&auth, REQUEST_MEDIA, Some(&code));
+        assert_eq!(
+            issuer.issue_at(&parts, &request.wire, T0).await.status(),
+            StatusCode::OK
+        );
+        assert!(!issuer.admission.consume(&code, T0 as i64).unwrap());
+        let exchange = issuer.exchange.take().unwrap();
+        assert_eq!(exchange.spend_count(), 0);
+        let no_code = exchange_parts(&auth, REQUEST_MEDIA, None);
+        assert_eq!(
+            issuer.issue_at(&no_code, &request.wire, T0).await.status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            issuer.issue_at(&no_code, &[], T0).await.status(),
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+        let get = Request::builder()
+            .uri("/freebird/exchange/alpha")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            router(Arc::new(issuer)).call(get).await.unwrap().status(),
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(exchange.spend_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn exchange_and_standing_keep_separate_admission_and_caps() {
+        use crate::{app_admission::AppClients, reverse::ReverseDb};
+        use freebird_common::privacy_pass::{
+            build_authorization_header, build_metadata_authorization_header,
+            public_metadata::MetadataToken,
+        };
+
+        let _guard = crate::SPAWN_LOCK.read().await;
+        let (dir, issuer) = metadata_fixture(false);
+        crate::app_admission::initialize(dir.path()).unwrap();
+        crate::reverse::initialize(dir.path()).unwrap();
+        crate::exchange::initialize(dir.path()).unwrap();
+        let clients = Arc::new(AppClients::open(dir.path()).unwrap());
+        clients.add("alpha", 1).unwrap().unwrap();
+        let reverse = Arc::new(ReverseDb::open(dir.path(), &issuer, T0).unwrap());
+        let standing = Standing::new(
+            reverse,
+            clients.clone(),
+            issuer.admission.clone(),
+            &issuer.issuer_name,
+        );
+        let store = Exchange::open(dir.path()).unwrap();
+        let public = crate::exchange::tests::secret().public_key().unwrap();
+        store
+            .add(
+                &crate::exchange::tests::settings(1, 1),
+                public.to_spki(),
+                T0 as i64,
+            )
+            .unwrap()
+            .unwrap();
+        let issuer = issuer.with_standing(standing).with_exchange(store);
+        let (_, request) = exchange_request(&issuer);
+        let auth = build_authorization_header(&source_token(&exchange_source(&issuer), 11));
+        let parts = exchange_parts(&auth, REQUEST_MEDIA, None);
+        assert_eq!(
+            issuer.issue_at(&parts, &request.wire, T0).await.status(),
+            StatusCode::OK
+        );
+
+        let secret = metadata_secret(false);
+        let public = secret.public_key().unwrap();
+        let scope = scope_for("alpha");
+        let extensions = Extensions::scope(scope.as_bytes()).unwrap();
+        let context = issuer.admission.standing_context(scope.as_bytes()).unwrap();
+        let challenge =
+            TokenChallenge::new_typed(METADATA_TOKEN_TYPE, "issuer.test", &context, "issuer.test")
+                .unwrap();
+        let mut token = MetadataToken {
+            nonce: [11; 32],
+            challenge_digest: challenge.digest(),
+            token_key_id: public.key_id(),
+            authenticator: [0; 256],
+        };
+        let extension_bytes = extensions.serialize();
+        let (blind, state) = public
+            .blind(&extension_bytes, &token.token_input())
+            .unwrap();
+        token.authenticator = public
+            .finalize(state, &secret.blind_sign(&extension_bytes, &blind).unwrap())
+            .unwrap();
+        let auth = build_metadata_authorization_header(&token, &extensions);
+        let parts = exchange_parts(&auth, REQUEST_MEDIA, None);
+        assert_eq!(
+            issuer.issue_at(&parts, &request.wire, T0).await.status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            issuer.issue_at(&parts, &request.wire, T0).await.status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(issuer.exchange.as_ref().unwrap().spend_count(), 1);
+        assert_eq!(clients.list(T0 as i64).unwrap()[0].issued, 0);
+    }
+
+    #[tokio::test]
+    async fn exchange_concurrent_spend_only_signs_once_and_commit_failure_does_not_sign() {
+        use freebird_common::privacy_pass::build_authorization_header;
+
+        let _guard = crate::SPAWN_LOCK.read().await;
+        let dir = tempfile::tempdir().unwrap();
+        let issuer = exchange_fixture_at(dir.path(), 3, 1);
+        let auth = build_authorization_header(&source_token(&exchange_source(&issuer), 9));
+        let (_, request) = exchange_request(&issuer);
+        let parts = exchange_parts(&auth, REQUEST_MEDIA, None);
+        let store = issuer.exchange.as_ref().unwrap();
+        store.fail_commit(true);
+        let response = issuer.issue_at(&parts, &request.wire, T0).await;
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(to_bytes(response.into_body(), 1).await.unwrap().is_empty());
+        store.fail_commit(false);
+        assert_eq!(store.spend_count(), 0);
+        assert_eq!(store.list(T0 as i64).unwrap()[0].used, 0);
+        let (first, second) = tokio::join!(
+            issuer.issue_at(&parts, &request.wire, T0),
+            issuer.issue_at(&parts, &request.wire, T0),
+        );
+        let statuses = [first.status(), second.status()];
+        assert!(statuses.contains(&StatusCode::OK) && statuses.contains(&StatusCode::FORBIDDEN));
+        assert_eq!(store.spend_count(), 1);
+        assert_eq!(store.list(T0 as i64).unwrap()[0].used, 1);
+    }
+
+    #[tokio::test]
+    async fn exchange_crash_child() {
+        let Some(dir) = std::env::var_os("FREEBIRD_EXCHANGE_CRASH_DIR") else {
+            return;
+        };
+        let dir = Path::new(&dir);
+        let admission = Arc::new(
+            AdmissionStore::open(dir.join("admission.sqlite"), dir.join("generation")).unwrap(),
+        );
+        let store = Exchange::open(dir).unwrap();
+        store.pause_before_commit(dir.join("exchange-ready"));
+        let issuer = open_at(&dir.join("issuer-keys.sqlite"), admission, T0)
+            .unwrap()
+            .with_exchange(store);
+        let auth = fs::read_to_string(dir.join("exchange-auth")).unwrap();
+        let wire = fs::read(dir.join("exchange-request")).unwrap();
+        let parts = exchange_parts(&auth, REQUEST_MEDIA, None);
+        let _ = issuer.issue_at(&parts, &wire, T0).await;
+        panic!("exchange returned without reaching the crash checkpoint");
+    }
+
+    #[tokio::test]
+    async fn exchange_crash_before_commit_rolls_back_spend_and_allows_retry() {
+        use freebird_common::privacy_pass::build_authorization_header;
+        use std::{
+            io::Write,
+            os::unix::fs::OpenOptionsExt,
+            process::{Child, Command, Stdio},
+            time::{Duration, Instant},
+        };
+        struct KillOnDrop(Child);
+        impl Drop for KillOnDrop {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+
+        let _guard = crate::SPAWN_LOCK.write().await;
+        let dir = tempfile::tempdir().unwrap();
+        let issuer = exchange_fixture_at(dir.path(), 2, 1);
+        let auth = build_authorization_header(&source_token(&exchange_source(&issuer), 10));
+        let (public, request) = exchange_request(&issuer);
+        drop(issuer);
+        for (name, contents) in [
+            ("exchange-auth", auth.as_bytes()),
+            ("exchange-request", request.wire.as_slice()),
+        ] {
+            fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(dir.path().join(name))
+                .unwrap()
+                .write_all(contents)
+                .unwrap();
+        }
+        let mut child = KillOnDrop(
+            Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "issuer::tests::exchange_crash_child"])
+                .env("FREEBIRD_EXCHANGE_CRASH_DIR", dir.path())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !dir.path().join("exchange-ready").exists() {
+            assert!(
+                child.0.try_wait().unwrap().is_none(),
+                "child exited before checkpoint"
+            );
+            assert!(Instant::now() < deadline, "exchange checkpoint timed out");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        child.0.kill().unwrap();
+        child.0.wait().unwrap();
+        let path = dir.path();
+        let admission = Arc::new(
+            AdmissionStore::open(path.join("admission.sqlite"), path.join("generation")).unwrap(),
+        );
+        let store = Exchange::open(path).unwrap();
+        assert_eq!(store.spend_count(), 0);
+        assert_eq!(store.list(T0 as i64).unwrap()[0].used, 0);
+        let issuer = open_at(&path.join("issuer-keys.sqlite"), admission, T0)
+            .unwrap()
+            .with_exchange(store);
+        let parts = exchange_parts(&auth, REQUEST_MEDIA, None);
+        let response = issuer.issue_at(&parts, &request.wire, T0).await;
+        assert_signed(response, &public, request).await;
+    }
+
     /// Checks that every directory entry has token type 2, and returns the decoded public keys
     /// in directory order.
     fn advertised(body: &str) -> Vec<Vec<u8>> {
@@ -2069,6 +2886,7 @@ mod tests {
             batch_size: 1,
             max_token_lifetime: 0,
             standing: None,
+            exchange: None,
             credit_store: None,
             credit: None,
             credit_db: None,

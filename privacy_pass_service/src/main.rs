@@ -8,6 +8,7 @@ use freebird_privacy_pass_service::{
     config::{self, Config, Roles, Settings},
     control::{self, ControlListener},
     credit_spend::{self, CreditDb},
+    exchange::{self, Exchange, SourceSettings},
     follow::{self, Follower},
     issuer::{self, Issuer, LiveSeries},
     key_status::{self, StatusRow},
@@ -21,7 +22,7 @@ use freebird_privacy_pass_service::{
 use std::{
     ffi::CString,
     fs::{self, DirBuilder, File, OpenOptions},
-    io::{self, BufRead, Write},
+    io::{self, BufRead, Read, Write},
     net::SocketAddr,
     os::unix::fs::{DirBuilderExt, OpenOptionsExt},
     path::Path,
@@ -36,12 +37,17 @@ Usage:
   freebird-privacy-pass-service init-issuer-public-metadata <issuer-state-dir>
   freebird-privacy-pass-service init-issuer-pow <issuer-state-dir>
   freebird-privacy-pass-service init-issuer-app-admission <issuer-state-dir>
+  freebird-privacy-pass-service init-issuer-exchange <issuer-state-dir>
   freebird-privacy-pass-service provision <issuer-state-dir>
   freebird-privacy-pass-service provision-live <issuer-state-dir> [--scope <scope> [--expires <unix>]]
   freebird-privacy-pass-service app-add <issuer-state-dir> <name> <daily-cap>
   freebird-privacy-pass-service app-revoke <issuer-state-dir> <name>
   freebird-privacy-pass-service app-cap <issuer-state-dir> <name> <daily-cap>
   freebird-privacy-pass-service app-list <issuer-state-dir>
+  freebird-privacy-pass-service exchange-add <issuer-state-dir> <name> <source-issuer-name> <directory-url> <daily-cap> [--ca <pem-file>] [--rate <n>]
+  freebird-privacy-pass-service exchange-set <issuer-state-dir> <name> [--cap <n>] [--rate <n>]
+  freebird-privacy-pass-service exchange-remove <issuer-state-dir> <name>
+  freebird-privacy-pass-service exchange-list <issuer-state-dir>
   freebird-privacy-pass-service recover-issuer-admission <issuer-state-dir>
   freebird-privacy-pass-service stage-issuer-key <issuer-state-dir>
   freebird-privacy-pass-service export-issuer-spki <issuer-state-dir> <key-id-hex> <new-output-path>
@@ -76,8 +82,8 @@ and, as root, gives each state directory to its service user. It refuses if
 either state directory exists. setup-origin asks four questions instead and
 writes an Origin-only config (roles = origin); setup with such a config
 initializes the Origin from the remote Issuer's directory over HTTPS.
-render-nginx prints the nginx file for the config. With --config, `pow` and
-`app_admission` in the file decide which admission routes exist, and an
+render-nginx prints the nginx file for the config. With --config, `pow`,
+`app_admission`, and `exchange` in the file decide which admission routes exist, and an
 enabled one refuses to start without its state.
 rotate (both services stopped) retires due keys, stages a key, installs it on the
 Origin first, schedules the Issuer at the first whole hour key_notice_hours plus
@@ -109,6 +115,9 @@ refuses to start if that state is invalid or already owned. app-add prints the
 key once on stdout: store it securely; the Issuer keeps only its digest. Each
 application gets an admission cap per UTC day. app-* commands use a running
 Issuer's control socket, or run offline only when the Issuer is stopped.
+Exchange likewise uses the control socket or runs offline. exchange-add fetches
+the source directory and prints the installed public key ID. Positional
+serve-issuer enables exchange only if exchange.sqlite exists.
 recover-issuer-admission revokes EVERY application; re-add them with new keys.
 The -live key commands change a running Issuer through its control socket. They refuse with
 the offline commands' messages, and the Issuer reloads each change without a restart.
@@ -376,6 +385,28 @@ fn print_app(text: &str) -> Result<()> {
         .map_err(|_| control::APP_ERROR)
 }
 
+fn print_exchange(text: &str) -> Result<()> {
+    let mut stdout = io::stdout().lock();
+    stdout
+        .write_all(text.as_bytes())
+        .and_then(|()| stdout.flush())
+        .map_err(|_| "exchange output failed; no automatic retry")
+}
+
+fn read_exchange_ca(path: &Path) -> Result<Vec<u8>> {
+    const ERROR: &str = "cannot read an exchange CA PEM of at most 8 KiB";
+    let mut pem = Vec::new();
+    File::open(path)
+        .map_err(|_| ERROR)?
+        .take(exchange::MAX_CA_BYTES as u64 + 1)
+        .read_to_end(&mut pem)
+        .map_err(|_| ERROR)?;
+    if pem.is_empty() || pem.len() > exchange::MAX_CA_BYTES {
+        return Err(ERROR);
+    }
+    Ok(pem)
+}
+
 fn unix_now() -> Result<u64> {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -534,7 +565,7 @@ fn load_config(path: &str) -> Result<Config> {
     Config::load(Path::new(path)).map_err(leak)
 }
 
-/// Describes one Issuer start. `pow` and `app` are `None` for the positional form, where each
+/// Describes one Issuer start. `pow`, `app`, and `exchange` are `None` for the positional form, where each
 /// admission method follows its state, and `Some` for `--config`, where the file decides.
 struct IssuerRun<'a> {
     dir: &'a Path,
@@ -544,6 +575,7 @@ struct IssuerRun<'a> {
     browser: Option<BrowserOrigin>,
     pow: Option<bool>,
     app: Option<bool>,
+    exchange: Option<bool>,
     public_metadata: Option<bool>,
     /// The most tokens per admission in a generic batch; 1 turns batching off.
     batch_size: usize,
@@ -558,6 +590,7 @@ struct IssuerRun<'a> {
 
 const POW_STATE: &str =
     "cannot open PoW state (missing, invalid, or already owned); initialize explicitly";
+const EXCHANGE_STATE: &str = "cannot open exchange state (invalid or already owned)";
 
 async fn serve_issuer(run: IssuerRun<'_>) -> Result<()> {
     let uri: axum::http::Uri = run
@@ -642,6 +675,30 @@ async fn serve_issuer(run: IssuerRun<'_>) -> Result<()> {
             }
             app_clients(dir)?
         }
+    };
+    let exchange_on = match run.exchange {
+        Some(false) => false,
+        mode => {
+            let exists = exchange::enabled(dir).map_err(|_| EXCHANGE_STATE)?;
+            if mode == Some(true) && !exists {
+                return Err(
+                    "config enables exchange but its state is missing; run init-issuer-exchange",
+                );
+            }
+            exists
+        }
+    };
+    let issuer = if exchange_on {
+        let exchange = Exchange::open(dir).map_err(|_| EXCHANGE_STATE)?;
+        let now = i64::try_from(now).map_err(|_| "invalid system clock")?;
+        for source in exchange.list(now).map_err(|_| EXCHANGE_STATE)? {
+            if source.rate > run.batch_size {
+                eprintln!("warning: an exchange source's rate exceeds the issuer's batch_size");
+            }
+        }
+        issuer.with_exchange(exchange)
+    } else {
+        issuer
     };
     // The reverse state is opened from the Issuer's schedule before the Issuer is shared, and the
     // standing checks use the same state, so the two cannot disagree about a key's window.
@@ -1484,6 +1541,10 @@ fn setup_both(path: &Path, config: &Config, created: bool) -> Result<()> {
         app_admission::initialize(issuer)
             .map_err(|_| "app admission initialization failed; partial state retained")?;
     }
+    if config.exchange {
+        exchange::initialize(issuer)
+            .map_err(|_| "exchange initialization failed; partial state retained")?;
+    }
     if config.reverse_max_tokens > 0 {
         reverse::initialize(issuer)
             .map_err(|_| "reverse initialization failed; partial state retained")?;
@@ -1772,6 +1833,82 @@ async fn run(args: &[String]) -> Result<()> {
             let reply = control::app_command(Path::new(dir), "app-list\n").await?;
             print_app(&reply)
         }
+        [command, dir] if command == "init-issuer-exchange" => {
+            let dir = Path::new(dir);
+            reject_legacy(dir)?;
+            exchange::initialize(dir)
+                .map_err(|_| "exchange initialization refused or failed; partial state retained")
+        }
+        [command, dir, name, issuer_name, url, cap, options @ ..] if command == "exchange-add" => {
+            let mut source = SourceSettings {
+                name: name.clone(),
+                issuer_name: issuer_name.clone(),
+                directory_url: url.clone(),
+                cap: control::parse_exchange_cap(cap).ok_or(control::EXCHANGE_ERROR)?,
+                rate: 1,
+                ca_pem: None,
+            };
+            let mut have_rate = false;
+            for option in options.chunks(2) {
+                match option {
+                    [flag, path] if flag == "--ca" && source.ca_pem.is_none() => {
+                        source.ca_pem = Some(read_exchange_ca(Path::new(path))?);
+                    }
+                    [flag, rate] if flag == "--rate" && !have_rate => {
+                        source.rate =
+                            control::parse_exchange_rate(rate).ok_or(control::EXCHANGE_ERROR)?;
+                        have_rate = true;
+                    }
+                    _ => return Err(control::EXCHANGE_ERROR),
+                }
+            }
+            if !source.valid() {
+                return Err(control::EXCHANGE_ERROR);
+            }
+            let id = control::exchange_add(Path::new(dir), source).await?;
+            print_exchange(&id)
+        }
+        [command, dir, name, options @ ..] if command == "exchange-set" => {
+            if !app_admission::valid_name(name) || options.is_empty() {
+                return Err(control::EXCHANGE_ERROR);
+            }
+            let (mut cap, mut rate) = ("-", "-");
+            for option in options.chunks(2) {
+                match option {
+                    [flag, value]
+                        if flag == "--cap"
+                            && cap == "-"
+                            && control::parse_exchange_cap(value).is_some() =>
+                    {
+                        cap = value
+                    }
+                    [flag, value]
+                        if flag == "--rate"
+                            && rate == "-"
+                            && control::parse_exchange_rate(value).is_some() =>
+                    {
+                        rate = value
+                    }
+                    _ => return Err(control::EXCHANGE_ERROR),
+                }
+            }
+            let reply = control::exchange_command(
+                Path::new(dir),
+                &format!("exchange-set {name} {cap} {rate}\n"),
+            )
+            .await?;
+            print_exchange(&reply)
+        }
+        [command, dir, name] if command == "exchange-remove" => {
+            let reply =
+                control::exchange_command(Path::new(dir), &format!("exchange-remove {name}\n"))
+                    .await?;
+            print_exchange(&reply)
+        }
+        [command, dir] if command == "exchange-list" => {
+            let reply = control::exchange_command(Path::new(dir), "exchange-list\n").await?;
+            print_exchange(&reply)
+        }
         [command, dir] if command == "provision" => {
             let store = admission(Path::new(dir))?;
             let now = i64::try_from(unix_now()?).map_err(|_| "invalid system clock")?;
@@ -1833,6 +1970,7 @@ async fn run(args: &[String]) -> Result<()> {
                 browser: config.browser_origin.clone(),
                 pow: Some(config.pow),
                 app: Some(config.app_admission),
+                exchange: Some(config.exchange),
                 public_metadata: Some(config.public_metadata),
                 batch_size: config.batch_size,
                 max_token_lifetime_hours: config.max_token_lifetime_hours,
@@ -1894,6 +2032,7 @@ async fn run(args: &[String]) -> Result<()> {
                 browser,
                 pow: None,
                 app: None,
+                exchange: None,
                 public_metadata: None,
                 batch_size: 1,
                 max_token_lifetime_hours: 0,
@@ -1990,6 +2129,7 @@ mod tests {
             browser: None,
             pow: Some(false),
             app: Some(false),
+            exchange: Some(false),
             public_metadata: Some(false),
             batch_size: 1,
             max_token_lifetime_hours: 0,
@@ -2025,6 +2165,7 @@ mod tests {
             browser: None,
             pow: Some(false),
             app: Some(false),
+            exchange: Some(false),
             public_metadata: Some(false),
             batch_size: 1,
             max_token_lifetime_hours: 0,

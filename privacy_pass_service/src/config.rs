@@ -38,7 +38,7 @@ pub enum Roles {
 }
 
 /// Settings that configure the local Issuer. An Origin-only file refuses them.
-const ISSUER_ONLY: [&str; 12] = [
+const ISSUER_ONLY: [&str; 13] = [
     "reverse_max_tokens",
     "standing_tokens",
     "credit_amount",
@@ -46,6 +46,7 @@ const ISSUER_ONLY: [&str; 12] = [
     "browser_origin",
     "pow",
     "app_admission",
+    "exchange",
     "batch_size",
     "issuer_state",
     "issuer_listen",
@@ -63,6 +64,7 @@ pub struct Settings {
     pub browser_origin: String,
     pub pow: bool,
     pub app_admission: bool,
+    pub exchange: bool,
     /// The most tokens one admission can buy in a generic batch; 1 turns batching off.
     pub batch_size: u64,
     /// Type `0xDA7A` tokens that carry their scope as public metadata (experimental).
@@ -104,6 +106,7 @@ impl Settings {
             browser_origin: String::new(),
             pow: false,
             app_admission: false,
+            exchange: false,
             batch_size: 1,
             public_metadata: false,
             max_token_lifetime_hours: 0,
@@ -158,6 +161,9 @@ browser_origin = "{browser_origin}"
 # `setup` creates. Setting one to false turns it off even if its state exists.
 pow = {pow}
 app_admission = {app_admission}
+# Exchange between Issuers (experimental). Accept tokens from trusted Issuers in place of
+# admission codes. Initialize the state with `setup` or `init-issuer-exchange`.
+exchange = {exchange}
 # The most tokens that one admission can buy in a single generic batch request, following
 # draft-ietf-privacypass-batched-tokens-10 (experimental). 1 turns batching off.
 batch_size = {batch_size}
@@ -209,6 +215,7 @@ backup_dir = "{backup_dir}"
             browser_origin = self.browser_origin,
             pow = self.pow,
             app_admission = self.app_admission,
+            exchange = self.exchange,
             batch_size = self.batch_size,
             public_metadata = self.public_metadata,
             max_token_lifetime_hours = self.max_token_lifetime_hours,
@@ -292,6 +299,7 @@ pub struct Config {
     pub browser_origin: Option<BrowserOrigin>,
     pub pow: bool,
     pub app_admission: bool,
+    pub exchange: bool,
     pub batch_size: usize,
     pub public_metadata: bool,
     pub max_token_lifetime_hours: u64,
@@ -361,6 +369,7 @@ impl Config {
                 ("browser_origin", Value::Text(v)) => settings.browser_origin = v,
                 ("pow", Value::Flag(v)) => settings.pow = v,
                 ("app_admission", Value::Flag(v)) => settings.app_admission = v,
+                ("exchange", Value::Flag(v)) => settings.exchange = v,
                 ("batch_size", Value::Number(v)) => settings.batch_size = v,
                 ("public_metadata", Value::Flag(v)) => settings.public_metadata = v,
                 ("max_token_lifetime_hours", Value::Number(v)) => {
@@ -389,6 +398,7 @@ impl Config {
                     | "browser_origin"
                     | "pow"
                     | "app_admission"
+                    | "exchange"
                     | "issuer_state"
                     | "origin_state"
                     | "issuer_listen"
@@ -424,6 +434,10 @@ impl Config {
     }
 
     pub fn from_settings(settings: &Settings, base: &Path) -> Result<Self> {
+        ensure!(
+            settings.roles != Roles::Origin || !settings.exchange,
+            "`exchange` configures an Issuer, which this host does not run"
+        );
         ensure!(
             settings.reverse_max_tokens <= 64,
             "`reverse_max_tokens` must be between 0 and 64"
@@ -547,6 +561,7 @@ impl Config {
             browser_origin,
             pow: settings.pow,
             app_admission: settings.app_admission,
+            exchange: settings.exchange,
             batch_size: usize::try_from(settings.batch_size)?,
             public_metadata: settings.public_metadata,
             max_token_lifetime_hours: settings.max_token_lifetime_hours,
@@ -997,6 +1012,33 @@ mod tests {
     use super::*;
 
     #[test]
+    fn exchange_is_an_issuer_only_boolean_that_defaults_off() {
+        let dir = Path::new(".");
+        let names = "issuer_name = \"issuer.test\"\norigin_name = \"origin.test\"\n";
+        assert!(!Config::parse(names, dir).unwrap().exchange);
+        assert!(Settings::new("issuer.test", "origin.test")
+            .file_text()
+            .contains("exchange = false\n"));
+        assert!(
+            Config::parse(&format!("{names}exchange = true\n"), dir)
+                .unwrap()
+                .exchange
+        );
+        for tail in [
+            "exchange = \"true\"",
+            "exchange = 1",
+            "exchange = true\nexchange = false",
+            "roles = \"origin\"\nexchange = false",
+            "roles = \"origin\"\nexchange = true",
+        ] {
+            assert!(Config::parse(&format!("{names}{tail}\n"), dir).is_err());
+        }
+        assert!(!Settings::origin_only("issuer.test", "origin.test")
+            .file_text()
+            .contains("exchange ="));
+    }
+
+    #[test]
     fn token_lifetime_requires_metadata_and_zero_or_two_to_2160_hours() {
         let mut settings = Settings::new("issuer.test", "origin.test");
         assert_eq!(
@@ -1284,7 +1326,7 @@ mod tests {
         // Settings for the local Issuer are refused on an Origin-only host.
         for key in ISSUER_ONLY {
             let value = match key {
-                "pow" | "app_admission" | "standing_tokens" => "false",
+                "pow" | "app_admission" | "exchange" | "standing_tokens" => "false",
                 "batch_size" | "reverse_max_tokens" | "credit_amount" | "credit_epoch_days" => "1",
                 "issuer_listen" => "\"127.0.0.1:9000\"",
                 "browser_origin" => "\"\"",

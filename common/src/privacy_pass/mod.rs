@@ -238,10 +238,19 @@ pub fn build_challenge_header(
     max_age: u64,
 ) -> String {
     format!(
-        "PrivateToken challenge=\"{}\", token-key=\"{}\", max-age={}",
+        "{}, max-age={max_age}",
+        build_challenge_header_without_max_age(challenge, advertised_spki)
+    )
+}
+
+pub fn build_challenge_header_without_max_age(
+    challenge: &TokenChallenge,
+    advertised_spki: &[u8],
+) -> String {
+    format!(
+        "PrivateToken challenge=\"{}\", token-key=\"{}\"",
         Base64Url::encode_string(&challenge.serialize()),
         Base64Url::encode_string(advertised_spki),
-        max_age
     )
 }
 fn tchar(b: u8) -> bool {

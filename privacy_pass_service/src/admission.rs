@@ -260,6 +260,21 @@ impl AdmissionStore {
         Ok(mac.finalize().into_bytes().into())
     }
 
+    /// The fixed redemption context for a source's current exchange epoch.
+    pub fn exchange_context(&self, name: &str, epoch: &[u8; 32]) -> Result<[u8; 32]> {
+        ensure!(
+            crate::app_admission::valid_name(name),
+            "invalid exchange source name"
+        );
+        let state = self.state()?;
+        let mut mac = Hmac::<Sha256>::new_from_slice(&state.generation)?;
+        mac.update(b"freebird-exchange-v1");
+        mac.update(epoch);
+        mac.update(&[u8::try_from(name.len())?]);
+        mac.update(name.as_bytes());
+        Ok(mac.finalize().into_bytes().into())
+    }
+
     /// The credential context for anonymous credits issued in `epoch`. It is keyed by the
     /// generation secret, so recovery's generation rotation invalidates every credit credential.
     pub fn credit_context(&self, epoch: u64) -> Result<[u8; 32]> {
