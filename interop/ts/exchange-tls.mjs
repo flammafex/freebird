@@ -13,6 +13,7 @@ import { fetchTrustList, requestAdmission, verifyTrustList } from '../../package
 const ISSUE = '/private-token/issue';
 const EXCHANGE = '/freebird/exchange/alpha';
 const PROTECTED = '/private-token/protected';
+const DIRECTORY = '/.well-known/private-token-issuer-directory';
 let stage = 'peer';
 
 function tlsFetch(ca, allowed) {
@@ -43,7 +44,7 @@ function tlsFetch(ca, allowed) {
   };
 }
 
-async function main([aName, bName, originName, caFile, keyFile, binary, state, sourceId]) {
+async function main([aName, bName, aOriginName, originName, caFile, keyFile, binary, state, sourceId]) {
   const entry = nodeModule.createRequire(import.meta.url).resolve('@cloudflare/privacypass-ts');
   if (typeof nodeModule.registerHooks === 'function') {
     hook.setPeerEntry(entry);
@@ -69,6 +70,14 @@ async function main([aName, bName, originName, caFile, keyFile, binary, state, s
     .split(',').map(value => value.trim()).includes(name);
 
   stage = 'CORS';
+  for (const page of [`https://${aOriginName}`, origin, 'https://unconfigured.test']) {
+    const response = await direct(a, DIRECTORY, { headers: { Origin: page } });
+    assert.equal(response.headers.get('access-control-allow-origin'),
+      page === 'https://unconfigured.test' ? null : page);
+    assert.ok(permits(response, 'vary', 'origin'));
+    await status(response, 200);
+  }
+  console.log('exchange TLS: source Issuer allows both page origins and refuses a third');
   const challenge = await direct(b, EXCHANGE, { headers: { Origin: origin } });
   assert.equal(challenge.headers.get('access-control-allow-origin'), origin);
   assert.ok(permits(challenge, 'access-control-expose-headers', 'www-authenticate'));

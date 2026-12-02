@@ -163,8 +163,9 @@ the Origin refuses the retry,
 `fetchWithToken` throws an error with stage `access`. It does not retry
 with the same code or log codes or tokens.
 
-Set `browser_origin` in `/etc/freebird/freebird.conf` to the page's origin
-so that the browser can contact the Issuer. This enables CORS only. The
+Set `browser_origin` in `/etc/freebird/freebird.conf` to the page's origin,
+or to a space-separated list of up to 16 origins, so that the browser can
+contact the Issuer. This enables CORS only. The
 puzzle stays off unless `pow = true`, so the page can use app-admission codes
 alone. Allow `connect-src` to the Issuer in the page's Content Security
 Policy. The [browser demo](demo.md) uses the same package.
@@ -255,10 +256,10 @@ token. Your Issuer learns that the user came from community A, but your
 Origin does not.
 
 In a browser, the page calls both Issuers across origins. Your Issuer allows
-it through `browser_origin`. The source Issuer must also allow your page's
-origin, and an Issuer allows only one browser origin, so browser pages can
-exchange tokens only with a source configured for them. Programs outside a
-browser have no such limit.
+it through `browser_origin`, and the source Issuer must list your page's
+origin in its own `browser_origin` too. An Issuer can list up to 16 origins,
+so community A can allow its own page and the pages of the communities that
+accept its members. Programs outside a browser need no such setting.
 
 ## Obtain several tokens for one admission code.
 

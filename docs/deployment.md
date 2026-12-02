@@ -86,7 +86,7 @@ If the file is absent, `setup` asks seven questions and writes it with mode
 | --- | --- | --- |
 | Issuer public name | none | Sets `issuer_name`, the nginx name, and the advertised `https://<name>/private-token/issue`. |
 | Origin public name | none | Sets `origin_name`. It must use a different host from the Issuer. |
-| Browser origin | none | Lets one web page, such as the demo at `https://<origin_name>`, call the Issuer. This enables CORS only. |
+| Browser origins | none | Lets up to 16 web pages, given as space-separated origins such as the demo at `https://<origin_name>`, call the Issuer. This enables CORS only. |
 | Proof-of-work puzzle | no | Creates the puzzle state and serves `/freebird/pow/` to anyone. |
 | App admission | no | Creates the application store and serves `/freebird/app/admission`. |
 | Issuer state directory | `/var/lib/freebird-issuer/state` | Holds the private key, invitations, and optional admission state. |
@@ -262,7 +262,8 @@ off. To change methods later, stop the Issuer and edit the file:
 - **Turn app admission on** by running
   `runuser -u freebird-issuer -- "$bin" init-issuer-app-admission "$issuer"`,
   then setting `app_admission = true`.
-- **Allow or change the browser page** by setting `browser_origin`.
+- **Allow or change the browser pages** by setting `browser_origin` to one
+  origin or a space-separated list of up to 16.
 - **Let one admission buy several tokens** by setting `batch_size` above 1.
   The Issuer then accepts experimental generic batches. Each app's daily cap
   then counts batches, not tokens.

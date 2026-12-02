@@ -1,4 +1,4 @@
-//! Browser access lets one configured web page call the Issuer across origins.
+//! Browser access lets configured web pages call the Issuer across origins.
 //! It is independent of every admission method: a page can use invitations, app admission,
 //! or the optional puzzle, and enabling CORS never enables the puzzle.
 use crate::exchange::CHALLENGE_PREFIX;
@@ -12,7 +12,9 @@ use axum::{
     middleware::Next,
     response::{IntoResponse, Response},
 };
-use std::net::Ipv6Addr;
+use std::{fmt, net::Ipv6Addr, sync::Arc};
+
+const MAX_BROWSER_ORIGINS: usize = 16;
 
 /// Stores one validated HTTPS origin for CORS and excludes wildcards and credentials.
 #[derive(Clone)]
@@ -61,24 +63,68 @@ impl BrowserOrigin {
         Ok(Self(HeaderValue::from_str(value)?))
     }
 
-    pub(crate) fn header(&self) -> &HeaderValue {
-        &self.0
-    }
-
     /// Returns the origin text. `parse` accepted only visible ASCII, so the conversion cannot fail.
     pub fn as_str(&self) -> &str {
         self.0.to_str().unwrap_or_default()
     }
 }
 
-/// Answers preflights and adds `Access-Control-Allow-Origin` only for the exact configured origin.
+pub(crate) fn origin_entries(text: &str) -> impl Iterator<Item = &str> {
+    text.split(' ').filter(|entry| !entry.is_empty())
+}
+
+/// A nonempty list of distinct HTTPS origins. Cloning shares the immutable CORS state.
+#[derive(Clone)]
+pub struct BrowserOrigins(Arc<[BrowserOrigin]>);
+
+impl BrowserOrigins {
+    pub fn parse(text: &str) -> std::result::Result<Option<Self>, &'static str> {
+        let mut origins: Vec<BrowserOrigin> = Vec::new();
+        for entry in origin_entries(text) {
+            if origins.len() == MAX_BROWSER_ORIGINS {
+                return Err("at most 16 browser origins are allowed");
+            }
+            let origin = BrowserOrigin::parse(entry).map_err(|_| {
+                "invalid browser origin (expected https://host[:port] without a path)"
+            })?;
+            if origins.iter().any(|existing| existing.0 == origin.0) {
+                return Err("duplicate browser origin");
+            }
+            origins.push(origin);
+        }
+        Ok((!origins.is_empty()).then(|| Self(origins.into())))
+    }
+}
+
+impl From<BrowserOrigin> for BrowserOrigins {
+    fn from(origin: BrowserOrigin) -> Self {
+        Self(Arc::new([origin]))
+    }
+}
+
+impl fmt::Display for BrowserOrigins {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for (index, origin) in self.0.iter().enumerate() {
+            if index != 0 {
+                f.write_str(" ")?;
+            }
+            f.write_str(origin.as_str())?;
+        }
+        Ok(())
+    }
+}
+
+/// Answers preflights and echoes the exact request origin only if it is configured.
 pub(crate) async fn cors(
-    State(origin): State<BrowserOrigin>,
+    State(allowed_origins): State<BrowserOrigins>,
     request: Request,
     next: Next,
 ) -> Response {
     let mut origins = request.headers().get_all(header::ORIGIN).iter();
-    let allowed = origins.next() == Some(origin.header()) && origins.next().is_none();
+    let allowed = origins.next().filter(|origin| {
+        origins.next().is_none() && allowed_origins.0.iter().any(|allowed| allowed.0 == *origin)
+    });
+    let allowed = allowed.cloned();
     let preflight = request.method() == Method::OPTIONS;
     // A page reads these challenges from `WWW-Authenticate`, which browsers hide from
     // cross-origin scripts unless the response exposes it.
@@ -93,8 +139,8 @@ pub(crate) async fn cors(
     };
     let headers = response.headers_mut();
     headers.append(header::VARY, HeaderValue::from_static("Origin"));
-    if allowed {
-        headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, origin.header().clone());
+    if let Some(origin) = allowed {
+        headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, origin);
         if preflight {
             headers.insert(
                 header::ACCESS_CONTROL_ALLOW_METHODS,
@@ -135,7 +181,9 @@ pub(crate) async fn cors(
 
 #[cfg(test)]
 mod tests {
-    use super::BrowserOrigin;
+    use super::*;
+    use axum::{body::Body, middleware, routing::get, Router};
+    use tower::Service;
 
     #[test]
     fn browser_origin_is_one_strict_https_authority() {
@@ -164,6 +212,78 @@ mod tests {
             "https://origin.example https://other.example",
         ] {
             assert!(BrowserOrigin::parse(origin).is_err(), "{origin}");
+        }
+    }
+
+    #[tokio::test]
+    async fn cors_echoes_only_one_configured_origin_and_always_varies() {
+        let a = "https://a.example";
+        let b = "https://b.example:8443";
+        let router = Router::new()
+            .route(
+                "/freebird/exchange/alpha",
+                get(|| async {
+                    (
+                        StatusCode::UNAUTHORIZED,
+                        [
+                            (header::WWW_AUTHENTICATE, "PrivateToken"),
+                            (header::RETRY_AFTER, "30"),
+                            (header::VARY, "Accept"),
+                        ],
+                    )
+                }),
+            )
+            .route_layer(middleware::from_fn_with_state(
+                BrowserOrigins::parse(&format!("{a} {b}")).unwrap().unwrap(),
+                cors,
+            ));
+        for method in [Method::GET, Method::OPTIONS] {
+            let preflight = method == Method::OPTIONS;
+            for (origins, expected) in [
+                (&[a][..], Some(a)),
+                (&[b][..], Some(b)),
+                (&["https://other.example"][..], None),
+                (&[a, b][..], None),
+                (&[b, b][..], None),
+                (&[][..], None),
+            ] {
+                let mut request = Request::builder()
+                    .method(method.clone())
+                    .uri("/freebird/exchange/alpha");
+                for origin in origins {
+                    request = request.header(header::ORIGIN, *origin);
+                }
+                let response = router
+                    .clone()
+                    .call(request.body(Body::empty()).unwrap())
+                    .await
+                    .unwrap();
+                let headers = response.headers();
+                assert_eq!(
+                    headers
+                        .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                        .map(|value| value.to_str().unwrap()),
+                    expected
+                );
+                let vary: Vec<_> = headers.get_all(header::VARY).iter().collect();
+                if preflight {
+                    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+                    assert_eq!(vary, ["Origin"]);
+                    assert_eq!(
+                        headers.contains_key(header::ACCESS_CONTROL_ALLOW_METHODS),
+                        expected.is_some()
+                    );
+                } else {
+                    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+                    assert_eq!(vary, ["Accept", "Origin"]);
+                    assert_eq!(
+                        headers
+                            .get(header::ACCESS_CONTROL_EXPOSE_HEADERS)
+                            .map(|value| value.to_str().unwrap()),
+                        expected.map(|_| "WWW-Authenticate, Retry-After")
+                    );
+                }
+            }
         }
     }
 }

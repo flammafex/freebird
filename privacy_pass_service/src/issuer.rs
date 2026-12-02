@@ -3,7 +3,7 @@
 use crate::admission::AdmissionStore;
 use crate::app_admission::valid_name;
 use crate::app_admission::AppAdmission;
-use crate::browser::{self, BrowserOrigin};
+use crate::browser::{self, BrowserOrigin, BrowserOrigins};
 use crate::exchange::{Exchange, Output, SourceKey, Spend};
 use crate::key_history::{self, Entry};
 use crate::key_status;
@@ -1690,20 +1690,29 @@ fn exchange_token(authorization: &HeaderValue) -> Option<Token> {
     }
 }
 
-/// Adds the optional puzzle routes and the optional browser CORS layer. The two are independent:
-/// a browser page can use invitations or app admission without the puzzle, and the puzzle can
-/// serve same-origin or non-browser clients without CORS. Issuance and admission checks are unchanged.
+/// Adds optional puzzle routes and optional browser CORS for one page origin.
 pub fn router_with(
     issuer: Arc<Issuer>,
     pow: Option<Arc<Pow>>,
     browser: Option<BrowserOrigin>,
+) -> Router {
+    router_with_browser_origins(issuer, pow, browser.map(BrowserOrigins::from))
+}
+
+/// Adds the optional puzzle routes and the optional browser CORS layer. The two are independent:
+/// a browser page can use invitations or app admission without the puzzle, and the puzzle can
+/// serve same-origin or non-browser clients without CORS. Issuance and admission checks are unchanged.
+pub fn router_with_browser_origins(
+    issuer: Arc<Issuer>,
+    pow: Option<Arc<Pow>>,
+    browser: Option<BrowserOrigins>,
 ) -> Router {
     let router = match pow {
         Some(pow) => router(issuer).merge(crate::pow::router(pow)),
         None => router(issuer),
     };
     match browser {
-        Some(origin) => router.route_layer(middleware::from_fn_with_state(origin, browser::cors)),
+        Some(origins) => router.route_layer(middleware::from_fn_with_state(origins, browser::cors)),
         None => router,
     }
 }

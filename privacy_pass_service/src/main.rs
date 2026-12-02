@@ -4,7 +4,7 @@ use freebird_crypto::privacy_pass::PublicKey;
 use freebird_privacy_pass_service::{
     admission::AdmissionStore,
     app_admission::{self, AppAdmission, AppClients},
-    browser::BrowserOrigin,
+    browser::BrowserOrigins,
     config::{self, Config, Roles, Settings},
     control::{self, ControlListener},
     credit_spend::{self, CreditDb},
@@ -61,7 +61,7 @@ Usage:
   freebird-privacy-pass-service rotate-live <config-file>
   freebird-privacy-pass-service retire-live <config-file>
   freebird-privacy-pass-service serve-issuer <issuer-state-dir> <issuer-name> <https-request-url> <loopback-bind>
-  freebird-privacy-pass-service serve-issuer <issuer-state-dir> <issuer-name> <https-request-url> <loopback-bind> <browser-origin>
+  freebird-privacy-pass-service serve-issuer <issuer-state-dir> <issuer-name> <https-request-url> <loopback-bind> <browser-origins>
   freebird-privacy-pass-service init-origin <origin-state-dir> <genesis-spki-der-path> <key-id-hex>
   freebird-privacy-pass-service install-origin-key <origin-state-dir> <spki-der-path> <key-id-hex> <activation-unix-seconds>
   freebird-privacy-pass-service origin-key-status <origin-state-dir>
@@ -97,7 +97,8 @@ every five minutes, installs each announced key (RFC 9578 not-before) that is
 at least key_notice_hours away, and retires the old key after its tokens expire.
 Listeners are loopback HTTP ONLY, not production TLS. The HTTPS request URL
 describes an external endpoint; this runner does not provide TLS.
-The browser origin enables CORS for one page and never enables the puzzle.
+The browser-origins argument enables CORS and never enables the puzzle. Pass up to
+16 space-separated HTTPS origins in one quoted argument (or an empty argument for none).
 In the positional serve-issuer form, the puzzle is OFF unless init-issuer-pow
 created its state.
 init-issuer-public-metadata enables the optional metadata key series; key generation
@@ -575,7 +576,7 @@ struct IssuerRun<'a> {
     name: &'a str,
     request_url: &'a str,
     bind: SocketAddr,
-    browser: Option<BrowserOrigin>,
+    browser: Option<BrowserOrigins>,
     pow: Option<bool>,
     app: Option<bool>,
     exchange: Option<bool>,
@@ -788,7 +789,7 @@ async fn serve_issuer(run: IssuerRun<'_>) -> Result<()> {
     // The control socket keeps its own handle, so that live key changes reach the running Issuer.
     let live_issuer = issuer.clone();
     // Browser access and the puzzle are independent; either can be on without the other.
-    let router = issuer::router_with(issuer, pow.clone(), run.browser);
+    let router = issuer::router_with_browser_origins(issuer, pow.clone(), run.browser);
     // Merge the application route after browser CORS so that server-to-server replies have no CORS headers.
     let router = issuer::with_app_admission(router, app);
     let router = match reverse {
@@ -947,19 +948,16 @@ fn guided(path: &Path, input: &mut impl BufRead) -> Result<String> {
         },
     )?;
     eprintln!(
-        "  A browser origin lets one web page call the Issuer, for example the demo at https://{origin_name}.\n  It enables CORS only. Leave it empty if no browser page needs tokens."
+        "  Allow up to 16 browser origins, for example the demo at https://{origin_name}.\n  This enables CORS only. Leave it empty if no browser page needs tokens."
     );
     let browser_origin = ask(
         input,
-        "3/7 Browser origin (https://host[:port], empty for none)",
+        "3/7 Browser origins (space-separated https://host[:port], empty for none)",
         Some(""),
         |answer: &str| {
-            if answer.is_empty() {
-                return Ok(String::new());
-            }
-            BrowserOrigin::parse(answer)
+            BrowserOrigins::parse(answer)
                 .map(|_| answer.to_owned())
-                .map_err(|_| "use https://host[:port] with no path, or leave it empty".into())
+                .map_err(str::to_owned)
         },
     )?;
     let pow = ask(
@@ -1650,7 +1648,7 @@ fn setup_both(path: &Path, config: &Config, created: bool) -> Result<()> {
     let browser = config
         .browser_origin
         .as_ref()
-        .map_or("none", BrowserOrigin::as_str);
+        .map_or_else(|| "none".to_owned(), ToString::to_string);
     let mut summary = String::new();
     if created {
         summary.push_str(&format!("Wrote configuration: {}\n", path.display()));
@@ -2104,14 +2102,7 @@ async fn run(args: &[String]) -> Result<()> {
         [command, dir, name, request_url, bind] | [command, dir, name, request_url, bind, _]
             if command == "serve-issuer" =>
         {
-            let browser = args
-                .get(5)
-                .map(|origin| {
-                    BrowserOrigin::parse(origin).map_err(|_| {
-                        "invalid browser origin (expected https://host[:port] without a path)"
-                    })
-                })
-                .transpose()?;
+            let browser = BrowserOrigins::parse(args.get(5).map_or("", String::as_str))?;
             serve_issuer(IssuerRun {
                 dir: Path::new(dir),
                 name,
@@ -2175,6 +2166,47 @@ async fn main() {
 #[cfg(test)]
 mod tests {
     use super::{loopback_bind, parse_key_id, parse_seconds, public_id};
+
+    #[tokio::test]
+    async fn positional_serve_issuer_validates_the_browser_origins_argument() {
+        let args = [
+            "serve-issuer",
+            "/unused",
+            "issuer.test",
+            "https://issuer.test/private-token/issue",
+            "invalid-bind",
+        ];
+        let bind_error = "invalid bind address (expected a loopback IP:port)";
+        for (origins, expected) in [
+            (None, bind_error),
+            (Some(""), bind_error),
+            (Some("https://a.test"), bind_error),
+            (Some("https://a.test  https://b.test:8443"), bind_error),
+            (
+                Some("https://a.test https://a.test"),
+                "duplicate browser origin",
+            ),
+            (
+                Some("https://a.test https://b.test/path"),
+                "invalid browser origin (expected https://host[:port] without a path)",
+            ),
+        ] {
+            let args = args
+                .into_iter()
+                .chain(origins)
+                .map(str::to_owned)
+                .collect::<Vec<_>>();
+            assert_eq!(super::run(&args).await, Err(expected));
+        }
+    }
+
+    #[test]
+    fn guided_setup_accepts_a_browser_origin_list() {
+        let mut answers =
+            &b"issuer.test\norigin.test\n https://origin.test   https://b.test:8443 \n\n\n\n\n"[..];
+        let text = super::guided(std::path::Path::new("freebird.conf"), &mut answers).unwrap();
+        assert!(text.contains("browser_origin = \"https://origin.test https://b.test:8443\"\n"));
+    }
 
     #[test]
     fn only_numeric_loopback_listeners() {

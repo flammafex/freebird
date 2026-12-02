@@ -4,7 +4,7 @@
 //! per line, `#` comments, double-quoted printable-ASCII strings without escapes, and `true` or
 //! `false`. Tables, arrays, other value types, unknown keys, and repeated keys are refused.
 //! The file holds public names, paths, and switches only, never invitations or keys.
-use crate::browser::BrowserOrigin;
+use crate::browser::{origin_entries, BrowserOrigins};
 use anyhow::{bail, ensure, Context, Result};
 use std::{
     collections::HashSet,
@@ -61,7 +61,7 @@ pub struct Settings {
     pub roles: Roles,
     pub issuer_name: String,
     pub origin_name: String,
-    /// An empty string disables browser CORS.
+    /// Space-separated HTTPS origins. An empty string disables browser CORS.
     pub browser_origin: String,
     pub pow: bool,
     pub app_admission: bool,
@@ -154,7 +154,7 @@ impl Settings {
 issuer_name = "{issuer_name}"
 origin_name = "{origin_name}"
 
-# The one browser page that may call the Issuer across origins, or "" for none.
+# Space-separated HTTPS origins of browser pages that may call the Issuer (up to 16), or "" for none.
 # This enables CORS only. It does not enable the puzzle.
 browser_origin = "{browser_origin}"
 
@@ -213,7 +213,9 @@ backup_dir = "{backup_dir}"
 "#,
             issuer_name = self.issuer_name,
             origin_name = self.origin_name,
-            browser_origin = self.browser_origin,
+            browser_origin = origin_entries(&self.browser_origin)
+                .collect::<Vec<_>>()
+                .join(" "),
             pow = self.pow,
             app_admission = self.app_admission,
             exchange = self.exchange,
@@ -297,7 +299,7 @@ pub struct Config {
     pub roles: Roles,
     pub issuer_name: String,
     pub origin_name: String,
-    pub browser_origin: Option<BrowserOrigin>,
+    pub browser_origin: Option<BrowserOrigins>,
     pub pow: bool,
     pub app_admission: bool,
     pub exchange: bool,
@@ -475,12 +477,8 @@ impl Config {
             issuer.host != origin.host,
             "`issuer_name` and `origin_name` must use different hosts"
         );
-        let browser_origin = match settings.browser_origin.as_str() {
-            "" => None,
-            value => Some(BrowserOrigin::parse(value).context(
-                "invalid `browser_origin` (expected https://host[:port] without a path)",
-            )?),
-        };
+        let browser_origin = BrowserOrigins::parse(&settings.browser_origin)
+            .map_err(|reason| anyhow::anyhow!("invalid `browser_origin`: {reason}"))?;
         let both = settings.roles == Roles::Both;
         let issuer_listen = loopback(&settings.issuer_listen).context("invalid `issuer_listen`")?;
         let origin_listen = loopback(&settings.origin_listen).context("invalid `origin_listen`")?;
@@ -1220,6 +1218,67 @@ mod tests {
         assert!(config.browser_origin.is_some());
         assert_eq!(config.issuer_state, Path::new("/srv/fb/trial/issuer"));
         assert_eq!(config.origin_state, Path::new("/srv/fb/trial/origin"));
+    }
+
+    #[test]
+    fn browser_origin_list_is_validated_and_rendered_with_single_spaces() {
+        let base = Path::new("/etc/freebird");
+        let parse = |value: &str| {
+            Config::parse(
+                &EXAMPLE.replace(
+                    "browser_origin = \"\"",
+                    &format!("browser_origin = \"{value}\""),
+                ),
+                base,
+            )
+        };
+        let a = "https://a.example";
+        let b = "https://b.example:8443";
+        assert!(parse("").unwrap().browser_origin.is_none());
+        assert!(parse("   ").unwrap().browser_origin.is_none());
+        assert_eq!(parse(a).unwrap().browser_origin.unwrap().to_string(), a);
+
+        let mut settings = example_settings();
+        settings.browser_origin = format!("  {a}   {b} ");
+        let normalized = format!("{a} {b}");
+        let config = parse(&settings.browser_origin).unwrap();
+        assert_eq!(
+            config.browser_origin.as_ref().unwrap().to_string(),
+            normalized
+        );
+        assert!(settings
+            .file_text()
+            .contains(&format!("browser_origin = \"{normalized}\"\n")));
+        assert_eq!(
+            render_nginx(&config, "freebird.conf").unwrap(),
+            render_nginx(&parse("").unwrap(), "freebird.conf").unwrap()
+        );
+
+        let limit = (1..=16)
+            .map(|n| format!("https://site-{n}.example"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert_eq!(
+            parse(&limit).unwrap().browser_origin.unwrap().to_string(),
+            limit
+        );
+        for (text, expected) in [
+            (format!("{a} {b} {a}"), "duplicate browser origin"),
+            (
+                format!("{a} {b}/"),
+                "invalid browser origin (expected https://host[:port] without a path)",
+            ),
+            (
+                format!("{limit} https://site-17.example"),
+                "at most 16 browser origins are allowed",
+            ),
+        ] {
+            assert_eq!(
+                parse(&text).err().unwrap().to_string(),
+                format!("invalid `browser_origin`: {expected}")
+            );
+        }
+        assert!(parse(&format!("{a}\t{b}")).is_err());
     }
 
     #[test]

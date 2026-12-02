@@ -154,9 +154,9 @@ def main():
                         time.sleep(.05)
                 raise RuntimeError("issuer readiness timeout")
 
-            def preflights(number, targets):
+            def preflights(number, targets, allowed_origins=(allowed,)):
                 for path in targets:
-                    for origin in (allowed, "https://other.example"):
+                    for origin in (*allowed_origins, "https://other.example"):
                         status, headers, _ = request(number, "OPTIONS", path, origin=origin, headers={
                             "Access-Control-Request-Method": "POST",
                             "Access-Control-Request-Headers": "Content-Type, Freebird-Admission",
@@ -164,8 +164,8 @@ def main():
                         require(status == 204, "preflight status")
                         require(headers.get("vary") == "Origin", "preflight Vary")
                         require("access-control-allow-credentials" not in headers, "credentials forbidden")
-                        if origin == allowed:
-                            require(headers.get("access-control-allow-origin") == allowed, "preflight origin")
+                        if origin in allowed_origins:
+                            require(headers.get("access-control-allow-origin") == origin, "preflight origin")
                             require(headers.get("access-control-allow-methods") == "GET, POST", "preflight methods")
                             require(headers.get("access-control-allow-headers") ==
                                     "Content-Type, Freebird-Admission, Authorization, Freebird-Scope",
@@ -331,6 +331,18 @@ def main():
                     "headless admission reusable")
             check_scoped_issuance(headless[1]["admission"])
             require(child.poll() is None, "issuer stopped serving")
+            phase = "two browser origins"
+            stop()
+            number = port()
+            second = "https://second.example:8443"
+            start([*arguments_for(number), f"{allowed} {second}"], "issuer-two-origins.diagnostic")
+            wait_ready(number)
+            preflights(number, paths, (allowed, second))
+            for origin in (allowed, second, "https://other.example"):
+                status, headers, _ = request(number, "GET", paths[2], origin=origin)
+                expected = origin if origin in (allowed, second) else None
+                require(status == 200 and headers.get("access-control-allow-origin") == expected
+                        and headers.get("vary") == "Origin", "two-origin directory CORS")
             phase = "without browser origin"
             stop()
             number = port()
@@ -354,7 +366,7 @@ def main():
                     "PoW test failed: sensitive diagnostics detected; contents suppressed")
     print("PoW headless ALTCHA: unscoped and scoped admission passed issuance.")
     print("PoW: ALTCHA solved; admission accepted once; replay refused; "
-          "scoped puzzle admitted once for its scope; single-origin CORS; "
+          "scoped puzzle admitted once for its scope; single- and two-origin CORS; "
           "puzzle routes absent without state; "
           "no CORS without browser origin; diagnostics secret-free.")
 

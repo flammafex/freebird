@@ -11,6 +11,7 @@ import tempfile
 import time
 
 EXPECTED = (
+    b"exchange TLS: source Issuer allows both page origins and refuses a third\n"
     b"exchange TLS: redemption 200; Origin replay 401\n"
     b"exchange TLS: source replay 403; unknown source 404\n"
     b"exchange TLS: cap 429 with Retry-After\n"
@@ -103,14 +104,17 @@ def main():
             tls, http, port_a, port_b, port_origin, unused = ports(6)
             # The exchange follower has no DNS override, so A uses an IP SAN and a numeric
             # public name. B's two DNS names use the same TLS listener via the Node fetch mapping.
-            issuer_a, issuer_b, origin_b = f"127.0.0.1:{tls}", f"issuer-b.test:{tls}", f"origin-b.test:{tls}"
+            issuer_a, issuer_b = f"127.0.0.1:{tls}", f"issuer-b.test:{tls}"
+            origin_a, origin_b = f"origin-a.test:{tls}", f"origin-b.test:{tls}"
             config_a, config_b = tmp / "a.toml", tmp / "b.toml"
-            for label, issuer, issuer_port, origin_port, config in (
-                ("a", issuer_a, port_a, unused, config_a), ("b", issuer_b, port_b, port_origin, config_b)
+            for label, issuer, origin, issuer_port, origin_port, config in (
+                ("a", issuer_a, origin_a, port_a, unused, config_a),
+                ("b", issuer_b, origin_b, port_b, port_origin, config_b),
             ):
+                browser_origins = f"https://{origin_a} https://{origin_b}" if label == "a" else f"https://{origin_b}"
                 config.write_text(
-                    f'issuer_name = "{issuer}"\norigin_name = "{origin_b}"\n'
-                    f'browser_origin = "https://{origin_b}"\n'
+                    f'issuer_name = "{issuer}"\norigin_name = "{origin}"\n'
+                    f'browser_origin = "{browser_origins}"\n'
                     f'issuer_state = "{label}-i"\norigin_state = "{label}-o"\n'
                     f'issuer_listen = "127.0.0.1:{issuer_port}"\norigin_listen = "127.0.0.1:{origin_port}"\n'
                     + ("app_admission = true\n" if label == "a" else "exchange = true\n")
@@ -161,7 +165,7 @@ def main():
                 stream.write(app_key)
 
             phase = "Node drill"
-            output = run(["node", root / "interop/ts/exchange-tls.mjs", issuer_a, issuer_b, origin_b,
+            output = run(["node", root / "interop/ts/exchange-tls.mjs", issuer_a, issuer_b, origin_a, origin_b,
                           ca, key_file, binary, b_state, source_id.decode("ascii")])
             require(output == EXPECTED, "unexpected Node drill output")
             print(output.decode("ascii"), end="", flush=True)

@@ -30,8 +30,8 @@ yields at most one invitation, and each invitation permits at most one
 signing attempt.
 
 The page runs Privacy Pass in JavaScript because browsers do not implement
-it natively. The Issuer allows cross-origin requests from exactly one
-configured browser origin. Browser access and the puzzle are separate
+it natively. The Issuer allows cross-origin requests only from the
+configured browser origins. Browser access and the puzzle are separate
 switches: a page can call the Issuer without the puzzle, and the puzzle never
 enables cross-origin access.
 

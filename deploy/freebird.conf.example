@@ -7,7 +7,7 @@
 issuer_name = "issuer.example.org"
 origin_name = "origin.example.org"
 
-# The one browser page that may call the Issuer across origins, or "" for none.
+# Space-separated HTTPS origins of browser pages that may call the Issuer (up to 16), or "" for none.
 # This enables CORS only. It does not enable the puzzle.
 browser_origin = ""
 

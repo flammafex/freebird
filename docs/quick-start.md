@@ -110,7 +110,8 @@ state that exists instead of from config switches. The puzzle routes exist
 exactly when `init-issuer-pow` has created `pow-key` or `pow.sqlite`. The
 app-admission route exists exactly when `init-issuer-app-admission` has
 created `app-clients.sqlite`. An optional final argument after the listener
-sets the browser origin, which enables CORS for that page only. Batches, the
+sets the browser origins, up to 16 separated by spaces in one argument, which
+enables CORS for those pages only. Batches, the
 reverse flow, standing tokens, and anonymous credits need a config file.
 
 The protected route returns an RFC 9577 `PrivateToken` challenge. Run the

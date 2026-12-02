@@ -137,9 +137,10 @@ trusted origins.
   them only in a [token store](#keep-tokens-for-later-in-a-token-store). Use
   secure, configured Issuer and protected origins. Do not derive them from
   untrusted input.
-- Set **`browser_origin`** in the Issuer's config file to the page's origin.
-  The Issuer then allows the `Content-Type` and `Freebird-Admission` request
-  headers from that origin only. This does not turn on the proof-of-work
+- Set **`browser_origin`** in the Issuer's config file to the page's origin,
+  or to a space-separated list of up to 16 origins. The Issuer then allows the
+  `Content-Type`, `Freebird-Admission`, `Authorization`, and `Freebird-Scope`
+  request headers from those origins only. This does not turn on the proof-of-work
   puzzle. If the protected resource is cross-origin, configure it to allow
   `Authorization` and expose `WWW-Authenticate`.
 
@@ -416,8 +417,9 @@ of the source token (400, 403, or 429 with `retryAfter`) throw a
 Codes and tokens are never logged.
 
 In a browser, the page calls both Issuers across origins. Your Issuer allows
-it through `browser_origin`; the source Issuer must also allow your page's
-origin. Programs outside a browser have no such limit.
+it through `browser_origin`, and the source Issuer must list your page's
+origin in its own `browser_origin` too; an Issuer can list up to 16.
+Programs outside a browser need no such setting.
 
 ## Anonymous credits: spend credits from a wallet (experimental, unaudited)
 
