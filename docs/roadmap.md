@@ -44,9 +44,11 @@ The Issuer's directory announces each scheduled key with its RFC 9578 `not-befor
 Freebird builds only from source until the independent review passes. After the review, the plan is to publish release binaries with checksums, a container image, and the browser and server packages.
 The release workflow and CI checks block every form of publishing until then. The evaluation stack in `deploy/container/` builds its image locally and is not a release artifact.
 
-## Exchange between Issuers is planned
+## Exchange between Issuers is implemented as an experimental option
 
-An Issuer will be able to accept a token from another Issuer that it trusts, in place of an admission code, and issue its own tokens, a batch, or a credit credential in exchange. Origins keep trusting one Issuer, so they never learn which community a user came from. Sources are managed like applications, with a daily cap, a rate, an output kind, and an optional key cutoff for each, and the Issuer publishes its trust list with a hash chain. Clout's federation between communities and Rendezvous's federation between servers motivate the feature. The [design proposal](design/issuer-exchange.md) describes it and lists the acceptance checklist for implementation.
+An Issuer with `exchange = true` accepts a token from another Issuer that it trusts, in place of an admission code, and issues its own tokens, a scoped token, or a credit credential in return. Origins keep trusting one Issuer, so they never learn which community a user came from. Sources are managed like applications, with a daily cap, a rate, an output, notice hours, and an optional key cutoff for each. The Issuer follows each source's keys and publishes its trust list with a hash chain. Clout's federation between communities and Rendezvous's federation between servers motivated the feature. The [protocol contract](protocol/contract.md#exchange-between-issuers-is-freebirds-own-extension) specifies it, and the [design](design/issuer-exchange.md) explains its choices.
+
+Two follow-ups remain. Serving exchange challenges from the Origin's host, so that Safari treats them as first-party, waits for a live Safari test. An Issuer also allows only one browser origin, so a browser page can exchange tokens only if the source Issuer allows that page's origin.
 
 ## Application demand would justify trust in multiple Issuers
 

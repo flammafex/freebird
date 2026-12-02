@@ -1,6 +1,6 @@
 # Design: exchange between Issuers
 
-**Status: accepted design, implementation in progress.** This page describes a planned feature. Nothing here works yet, and details may still change during implementation. The [protocol contract](../protocol/contract.md) will describe the feature once it exists.
+**Status: implemented as an experimental option.** The [protocol contract](../protocol/contract.md#exchange-between-issuers-is-freebirds-own-extension) specifies the behavior, and the [deployment guide](../deployment.md#accept-tokens-from-other-issuers) shows how to run it. This page keeps the rationale behind the design's choices.
 
 ## Summary
 
@@ -180,7 +180,7 @@ Timing can still link the steps. A client that obtains an A token and exchanges 
 
 ## SDK additions
 
-- **Browser package:** `exchangeTokens({ source: { issuer, admission | standing }, target: { issuer, name }, count? })` fetches B's exchange challenge and checks that it names the source and a key from the source's directory. It obtains the source token, presents it at B, and returns B's tokens or credential. An admission callback in `fetchWithToken` can use it.
+- **Browser package:** an `exchange: { name, source: { issuer, admission | standing }, expires? }` option, accepted wherever `admission` and `standing` are, makes B's tokens come from an exchange. B's tokens must be bound to an Origin's challenge for B, so exchange is an admission method rather than a separate call. The client fetches B's exchange challenge, checks that it names the source and a key from the source's directory, obtains the source token with the source admission, and presents it at B.
 - **Server package:** `fetchTrustList` and `verifyTrustList({ issuerName, previousHead })` check the published trust list, as `fetchKeyHistory` and `verifyKeyHistory` do for key history.
 
 ## Accepting tokens from public Issuers
@@ -199,9 +199,9 @@ A live test should come before any commitment. It would check first-party naviga
 
 Serving exchange challenges from the Origin's host, so that Safari treats them as first-party, waits for the live Safari test described above. It does not block the rest of the feature.
 
-## Acceptance checklist for implementation
+## Acceptance criteria
 
-The implementation phase is complete when all of these hold:
+The implementation meets these criteria:
 
 1. `init-issuer-exchange` and `exchange = true` create and serve the routes. The Issuer refuses to start if the switch is on and the store is missing or invalid.
 2. `exchange-add`, `exchange-set`, `exchange-remove`, and `exchange-list` work offline and over the control socket. Removal takes effect immediately.

@@ -3,9 +3,9 @@
 This experimental Node.js ESM package runs on your application server. It
 requests Freebird admission codes for users that your application approves,
 asks a co-located Origin to check and spend tokens that arrive in your own
-messages, verifies the Issuer's published key history and tokens offline, and
-handles the server side of the experimental reverse flow and anonymous
-credits. It
+messages, verifies the Issuer's published key history and tokens offline,
+verifies Issuers' exchange trust lists, and handles the server side of the
+experimental reverse flow and anonymous credits. It
 has no dependencies and requires **Node.js 20 or later**. Use it from a Git
 checkout because it is **private and unpublished**.
 
@@ -213,6 +213,40 @@ A fetch-ahead token carries `[Expiration, Scope]` extensions, with precision
 signed expiry, not the old key's 300-second grace, is the upper time bound.
 Omitting `at` checks the signature and extension structure, not whether the
 token has expired. Scoped tokens have the same limits as ordinary tokens.
+
+## Verify an Issuer's exchange trust list (experimental)
+
+An Issuer with [exchange between Issuers](../../docs/deployment.md#accept-tokens-from-other-issuers)
+publishes the Issuers that it trusts as a hash-chained trust list. Check it
+the way you check the key history:
+
+```js
+import { fetchTrustList, verifyTrustList } from './packages/freebird-server/src/index.mjs';
+
+const doc = await fetchTrustList({ issuer: 'https://issuer.example' });
+const list = verifyTrustList(doc, { issuerName: 'issuer.example', previousHead: savedHead });
+// list.latest.sources: who this Issuer trusts now, and on what terms.
+```
+
+`fetchTrustList({ issuer, fetch?, allowInsecureLoopback? })` fetches
+`GET /freebird/exchange-sources` with the same URL rules, redirect refusal,
+timeout, and 1 MiB limit as `fetchKeyHistory`. It returns the parsed document,
+not a verified list.
+
+`verifyTrustList(doc, { issuerName, previousHead? })` checks the format and
+the Issuer's name, re-encodes every version exactly as the Issuer does, and
+recomputes the chain and head. With `previousHead`, it also requires that head
+to appear in the chain, so the list extends the one that you saw before. It
+returns `{ head, versions, latest }`, where `latest` is the newest version or
+`null`. Each version lists `sources` with `name`, `issuerName`, `directory`,
+`rate`, `output`, `expires`, `cutoff`, `noticeHours` (`null` when the Issuer
+recorded the version before it knew its default notice), `active`, and
+`keyIds` in lowercase hex. Daily caps are never published. Invalid data and
+integers too large for JavaScript to represent exactly throw.
+
+The chain shows that a list extends an earlier one. It cannot stop an Issuer
+from showing different lists to different readers; save heads and compare
+them, or submit them to a Witness network, to detect that.
 
 ## Refund or return tokens after serving a request (reverse flow, experimental)
 

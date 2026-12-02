@@ -229,6 +229,37 @@ which it can publish and others can
 [verify offline](#verify-old-tokens-offline-from-the-published-key-history).
 For ordinary HTTP routes, nginx remains the simpler choice.
 
+## Accept members of another community.
+
+An Issuer with [exchange](deployment.md#accept-tokens-from-other-issuers)
+enabled accepts a token from another Issuer that it trusts in place of an
+admission code. A user admitted by community A can then get your tokens
+without a code from your application, and your Origin keeps trusting only
+your Issuer. In the browser package, pass `exchange` instead of `admission`:
+
+```js
+const response = await fetchWithToken('https://app.example.org/post', {
+  issuer: 'https://issuer.example.org',
+  exchange: {
+    name: 'community-a',   // The source's name in your Issuer's exchange-list.
+    source: { issuer: 'https://issuer.community-a.example', admission: codeFromCommunityA },
+  },
+  init: { method: 'POST', body },
+});
+```
+
+The client fetches your Issuer's exchange challenge for that source, checks
+that it names the source and one of the source's published keys, obtains a
+source token with community A's admission code, and exchanges it for your
+token. Your Issuer learns that the user came from community A, but your
+Origin does not.
+
+In a browser, the page calls both Issuers across origins. Your Issuer allows
+it through `browser_origin`. The source Issuer must also allow your page's
+origin, and an Issuer allows only one browser origin, so browser pages can
+exchange tokens only with a source configured for them. Programs outside a
+browser have no such limit.
+
 ## Obtain several tokens for one admission code.
 
 When the Issuer sets `batch_size` above 1, `obtainTokens` in the browser

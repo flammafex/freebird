@@ -95,6 +95,7 @@ The core follows published RFCs. The optional features follow IETF Internet-Draf
 | **Refunds** *(experimental)* | Let your application give a token back, or several, after serving a request. | draft-meunier-privacypass-reverse-flow-07 |
 | **Standing tokens** *(experimental)* | Let your application vouch for a well-behaved user, who then gets new tokens without a new code. | The reverse flow above |
 | **Anonymous credits** *(experimental)* | Let an admission buy a balance that the user spends route by route. | draft-schlesinger-privacypass-act-01 |
+| **Exchange between Issuers** *(experimental)* | Let communities honor each other's members: an Issuer accepts a trusted Issuer's token in place of an admission code, and its Origins still trust only it. | Freebird-specific, after the reverse-flow draft's feedback loop |
 
 The [roadmap](docs/roadmap.md) describes each draft in more detail and lists what is planned next.
 

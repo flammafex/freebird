@@ -266,6 +266,10 @@ off. To change methods later, stop the Issuer and edit the file:
 - **Let one admission buy several tokens** by setting `batch_size` above 1.
   The Issuer then accepts experimental generic batches. Each app's daily cap
   then counts batches, not tokens.
+- **Accept tokens from other Issuers** by running
+  `runuser -u freebird-issuer -- "$bin" init-issuer-exchange "$issuer"`, then
+  setting `exchange = true`, as the
+  [next section](#accept-tokens-from-other-issuers) describes.
 
 **Token refunds** (`reverse_max_tokens`, experimental) need `app_admission`
 and state that `setup` creates. Set the option before `setup` to let
@@ -295,6 +299,77 @@ expire, so rotations happen at most once every `max_token_lifetime_hours`.
 The Issuer refuses to start if the file enables a method whose state is
 missing. Render the nginx file again, run `nginx -t`, reload nginx, and start
 the Issuer.
+
+## Accept tokens from other Issuers.
+
+With the experimental `exchange = true`, the Issuer accepts a token from
+another Issuer that it trusts, in place of an admission code, and issues its
+own tokens in return. The Origin is unchanged and keeps trusting only this
+Issuer. The [design](design/issuer-exchange.md) explains the trust model, and
+the [protocol contract](protocol/contract.md#exchange-between-issuers-is-freebirds-own-extension)
+specifies it.
+
+Enable it like the other admission methods: set `exchange = true` in the
+config file before `setup`, or stop the Issuer, run
+`runuser -u freebird-issuer -- "$bin" init-issuer-exchange "$issuer"`, and set
+`exchange = true`. The Issuer reads each source's directory, key history,
+and trust list over HTTPS, so install the egress drop-in and render the nginx
+file again:
+
+```sh
+install -d /etc/systemd/system/freebird-issuer.service.d
+install -o root -g root -m 0644 deploy/systemd/freebird-issuer-exchange-sources.conf \
+  /etc/systemd/system/freebird-issuer.service.d/exchange-sources.conf
+systemctl daemon-reload
+"$bin" render-nginx /etc/freebird/freebird.conf > /etc/nginx/conf.d/freebird.conf
+nginx -t && systemctl reload nginx
+```
+
+The rendered file serves `/freebird/exchange/` and
+`/freebird/exchange-sources` without a rate limit. Add each trusted Issuer as
+a source while the Issuer serves:
+
+```sh
+runuser -u freebird-issuer -- "$bin" exchange-add "$issuer" community-a \
+  issuer.community-a.example \
+  https://issuer.community-a.example/.well-known/private-token-issuer-directory 500
+```
+
+The command reads the source's directory, installs its current key, and
+prints the key ID. Confirm that ID with the source's operator, because the
+command trusts the directory as served. Use these options when adding or
+changing a source with `exchange-set`:
+
+- **`--rate <n>`** sets how many tokens one exchanged token buys, up to
+  `batch_size`. Use 1 for any partner that also trusts this Issuer: with
+  rates whose product exceeds 1, users could multiply tokens by exchanging
+  back and forth, so the command refuses that unless you pass
+  `--allow-amplification`.
+- **`--output scoped:<scope>`** issues one scoped token for that scope
+  instead, and **`--expires <unix>`** fixes its expiry. **`--output credit`**
+  issues one credit credential. Both need rate 1 and the matching Issuer
+  setting.
+- **`--notice-hours <n>`** sets how far ahead the source must announce a new
+  key. Use 0 only for an Issuer that replaces keys without announcing them,
+  such as one outside Freebird; a takeover of that source's directory then
+  gets a key accepted at once, limited only by the daily cap.
+- **`--cutoff <unix>`** accepts only source keys that started signing before
+  that time. Use it to migrate users from an Issuer that is shutting down, or
+  to refuse keys after a source's compromise. The command warns if the source
+  publishes no key history to prove start times.
+- **`--ca <pem-file>`** trusts only that CA for the source's certificate.
+
+`exchange-list` prints each source's name, issuer name, cap, today's use, rate,
+output, state, notice hours, cutoff, and expiry. `exchange-remove` stops
+accepting a source at once. Re-adding a source gives it a new challenge, so
+tokens obtained for the old one stop working.
+
+The Issuer follows each source's keys and logs each change with the prefix
+`exchange follower:`. It publishes its sources at `/freebird/exchange-sources`
+as a hash-chained trust list without daily caps. Save its `head` and compare
+it later, or submit it to a Witness network, to detect a rewritten list.
+Exchange changes also change the recovery catalog, so the retire timer writes
+a fresh backup after them.
 
 ## Rotate keys with one command.
 

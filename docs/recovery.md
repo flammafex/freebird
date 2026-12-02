@@ -157,7 +157,9 @@ python3 "$repo/scripts/recovery-catalog.py" check \
 Require a successful catalog check before invalidating credentials. The
 Issuer's published key history comes from the same key store, so a stale
 store would also publish a shorter history whose head no longer extends the
-one that auditors saved. A backup
+one that auditors saved. With exchange enabled, the check also compares the
+exchange trust list in `exchange.sqlite` with the catalog, for the same
+reason. A backup
 that predates a rotation or retirement is incompatible. Do not run `init-*`,
 reinstall a retired key, or change the catalog to make the check pass. Find a
 compatible backup or consider a separate deployment with a separate trust
@@ -181,7 +183,10 @@ runuser -u freebird-origin -- "$bin" origin-key-status "$next_origin"
 every restored invitation. If proof-of-work is enabled, it also rotates
 `pow-key` and clears the table of spent challenges. If app admission is
 enabled, it revokes every application key. Run `app-add` for each application
-after recovery to give it a replacement key.
+after recovery to give it a replacement key. If exchange is enabled, it
+disables every exchange source and clears exchange spends. Run `exchange-add`
+for each source after recovery; the new challenge refuses tokens obtained
+before the restore.
 
 `recover-origin-context` replaces the context secret and clears all restored
 challenges and spent rows in one transaction. It preserves the key history,

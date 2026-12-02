@@ -107,7 +107,7 @@ one core.
 
 Check the exported `FreebirdError` for `stage` and `reason`, and for `status`
 when available. The `stage` can be `directory`, `challenge`, `admission`,
-`issuance`, `access`, or `storage`. The `reason` can be `http`, `protocol`, `network`,
+`issuance`, `access`, `storage`, or `exchange`. The `reason` can be `http`, `protocol`, `network`,
 `timeout`, or `aborted`. HTTP status codes distinguish the following cases.
 
 | Status | Meaning |
@@ -118,7 +118,8 @@ when available. The `stage` can be `directory`, `challenge`, `admission`,
 | `401` at `access` | The Origin refused the token. No further retry is made. |
 
 The `retryAfter` property can also be set on `503`. A cross-origin endpoint
-must expose `Retry-After` for the client to read it. Invalid caller
+must expose `Retry-After` for the client to read it; Freebird's Issuer exposes it to
+its configured `browser_origin`. Invalid caller
 configuration throws `TypeError`. Errors from admission and stage callbacks
 that you provide propagate to the caller.
 
@@ -349,7 +350,7 @@ To spend a standing token, pass it as `standing` instead of `admission` to `obta
 `Authorization: PrivateToken token="…", extensions="…"` instead of `Freebird-Admission`.
 Each standing token buys what one code buys: one type-2 token, or a batch of up to the Issuer's
 `batch_size` with `obtainTokens`. A reuse fails with an `issuance` error and status 403.
-Exactly one of `admission` and `standing` must be given. Otherwise the call throws a `TypeError`
+Exactly one of `admission`, `standing`, and `exchange` must be given. Otherwise the call throws a `TypeError`
 before any request. A standing token cannot buy a scoped (0xDA7A) token.
 
 ```js
@@ -367,6 +368,56 @@ standing token under the Issuer's origin. Take it with
 the entry as `standing`.
 
 Keep standing tokens as private as admission codes: a holder can buy tokens once for each one.
+
+## Get tokens through another Issuer (exchange, experimental)
+
+When your Issuer accepts tokens from another Issuer through
+[exchange between Issuers](../../docs/deployment.md#accept-tokens-from-other-issuers),
+pass `exchange` instead of `admission` or `standing`. It works with
+`obtainToken`, `obtainTokens`, `fetchWithToken`, `obtainCredential`, and
+`fetchWithCredits`:
+
+```js
+const response = await fetchWithToken('https://app.example/post', {
+  issuer: 'https://issuer.example',
+  exchange: {
+    name: 'community-a',
+    source: { issuer: 'https://issuer.community-a.example', admission: () => codeFromCommunityA() },
+  },
+  init: { method: 'POST', body },
+});
+```
+
+`exchange` is `{ name, source: { issuer, admission | standing }, expires? }`.
+After it validates your Origin's challenge, the client:
+
+1. fetches your Issuer's challenge for the source `name`, and requires a
+   type-2 challenge that names the source as its Issuer, your Issuer as its
+   Origin, and a usable key from the source's directory;
+2. calls the source `admission` at most once, after both challenges and both
+   directories check out, and obtains one source token from the source Issuer
+   with it, or with a `standing` token;
+3. sends your Issuer its usual issuance request, a single request, a batch of
+   `count`, a scoped request, or a credential request, with
+   `Authorization: PrivateToken token="…"` carrying the source token and no
+   `Freebird-Admission`.
+
+The source Issuer receives only the source admission. Your Issuer receives
+only the source token. For a scoped output, give the expiry that your Issuer
+requires as `exchange.expires` or the usual `expires` option; if you give both,
+they must match. A token taken from a [token store](#keep-tokens-for-later-in-a-token-store),
+a token that you supply, or a wallet that can already pay skips the exchange.
+A credit exchange does not retry after an epoch change, so the source
+admission is never used twice.
+
+An invalid exchange challenge, an unknown source, and your Issuer's refusals
+of the source token (400, 403, or 429 with `retryAfter`) throw a
+`FreebirdError` with stage `exchange`. Other failures keep their usual stages.
+Codes and tokens are never logged.
+
+In a browser, the page calls both Issuers across origins. Your Issuer allows
+it through `browser_origin`; the source Issuer must also allow your page's
+origin. Programs outside a browser have no such limit.
 
 ## Anonymous credits: spend credits from a wallet (experimental, unaudited)
 
