@@ -189,15 +189,37 @@ Apple's Private Access Tokens are type-2 tokens. If B accepts a Private Access T
 
 - **The protocol allows it.** RFC 9578 Section 6 says any Origin can choose a publicly verifiable Issuer and verify its tokens with the public key, without the Issuer's permission. Apple's [WWDC22 session](https://developer.apple.com/videos/play/wwdc2022/10077/) specifies type `0x0002` and names the challenge's issuer by hostname.
 - **The public Issuers are for testing.** Apple names Cloudflare (`demo-pat.issuer.cloudflare.com`) and Fastly (`demo-issuer.private-access-tokens.fastly.com`) as test Issuers. Their directories use the older path `/.well-known/token-issuer-directory`, and their format must be checked against RFC 9578. Cloudflare's [production Issuers](https://developers.cloudflare.com/privacy-pass/production-deployment-testing/) are managed engagements, and Fastly describes its public endpoint as for development only. New Private Access Token Issuers register with Apple, so a Freebird Issuer cannot become one on its own.
-- **Safari's behavior limits it.** Safari and apps that use `URLSession` answer challenges automatically, but only for a challenge from a **first-party domain**, with the user signed in to an Apple ID and Automatic Verification on (the default). A failure leaves the original 401. Apple publishes no rate limits and does not promise to answer every challenge. In Freebird's usual layout, the page and the Issuer are on different hosts, so B's exchange challenge would have to be served from the page's own domain, for example through nginx on the Origin host. Whether Safari also expects the challenge's `origin_info` to name the page's host is unknown. Because the challenge is fixed and stateless, `render-nginx` can be taught to serve it from the Origin's host once a live test settles this.
+- **Safari's behavior shapes it.** Safari and apps that use `URLSession` answer challenges automatically, with the user signed in to an Apple ID and Automatic Verification on (the default). A failure leaves the original 401. Apple publishes no rate limits and does not promise to answer every challenge.
 - **Cloudflare's research Issuer is also verifiable.** `pp-issuer-public.research.cloudflare.com` publishes an RFC 9578 directory with a type-2 key. Clients obtain its tokens through an attestation step such as Turnstile or the Silk browser extension. Cloudflare calls it experimental.
 - **No published terms forbid exchanging these tokens**, but that is not permission. Confirm with each Issuer's operator before relying on it.
 
-A live test should come before any commitment. It would check first-party navigation and `fetch()` in current Safari on iOS and macOS, repeated challenges, the test Issuers' directory format, and the fallback when Safari does not answer.
+### A live test with Safari
 
-## Deferred until a live test
+In December 2026, Safari 27.2 on macOS 27.2.1 was tested on a MacBook Air against Cloudflare's test Issuer, with pages and Issuers on loopback (`localhost` and `127.0.0.1`) over plain HTTP:
 
-Serving exchange challenges from the Origin's host, so that Safari treats them as first-party, waits for the live Safari test described above. It does not block the rest of the feature.
+| Case | Safari's answer |
+| --- | --- |
+| Top-level navigation, `origin_info` equal to the request's host | Token |
+| `origin_info` empty | Token |
+| `origin_info` naming another host | No token |
+| `origin_info` with the request's port appended | No token |
+| Same-origin `fetch()` | Token |
+| Cross-origin `fetch()` to the challenging host, after a CORS preflight | Token |
+| `POST` with a body | Token on a retry with the identical body |
+
+Every token verified against Cloudflare's key and was bound to the served challenge. Freebird's own `exchange-add` read Cloudflare's directory, including its relative `issuer-request-uri`, and installed its key with 0 notice hours. A token that Safari produced for a real Freebird exchange challenge, captured by a test page, was exchanged at that Issuer (200), and the resulting token was redeemed at its Origin (200), with the replay refused (401) and a second exchange of the same Safari token refused (403).
+
+Three consequences follow:
+
+- **The challenge must come from the host that its `origin_info` names.** Freebird's exchange challenge names this Issuer, so a page must fetch it from the Issuer's own host, which the existing route already does. Serving it from the Origin's host is unnecessary.
+- **The Issuer's name must not include a port**, because Safari compares `origin_info` with the host alone.
+- **Safari attaches the token only to its own retry**, which scripts cannot read. The request that receives the 401 must therefore complete the exchange itself. Today's challenge route ignores a token on the retry, so a page cannot yet use Safari's token. A `POST /freebird/exchange/<name>` route that answers 401 with the source's challenge and, on Safari's retry, exchanges the token for the blinded request in the same body would close that gap, with a browser-package option that lets the browser obtain the source token natively.
+
+The test did not cover iOS, real cross-site domains, or Apple's rate limits.
+
+## Next step for Private Access Tokens
+
+The live test showed that serving challenges from the Origin's host is unnecessary. What a page still needs is the `POST /freebird/exchange/<name>` route and browser-package option described above, so that Safari's own retry completes the exchange.
 
 ## Acceptance criteria
 

@@ -48,7 +48,7 @@ The release workflow and CI checks block every form of publishing until then. Th
 
 An Issuer with `exchange = true` accepts a token from another Issuer that it trusts, in place of an admission code, and issues its own tokens, a scoped token, or a credit credential in return. Origins keep trusting one Issuer, so they never learn which community a user came from. Sources are managed like applications, with a daily cap, a rate, an output, notice hours, and an optional key cutoff for each. The Issuer follows each source's keys and publishes its trust list with a hash chain. Clout's federation between communities and Rendezvous's federation between servers motivated the feature. The [protocol contract](protocol/contract.md#exchange-between-issuers-is-freebirds-own-extension) specifies it, and the [design](design/issuer-exchange.md) explains its choices.
 
-Two follow-ups remain. Serving exchange challenges from the Origin's host, so that Safari treats them as first-party, waits for a live Safari test. An Issuer also allows only one browser origin, so a browser page can exchange tokens only if the source Issuer allows that page's origin.
+An Issuer can allow up to 16 browser origins, so a source Issuer can allow the pages of the communities that accept its members. A live Safari test showed that Safari's Private Access Tokens can be exchanged at a Freebird Issuer. One step remains before a page can use them: a `POST /freebird/exchange/<name>` route that completes the exchange on Safari's own retry, as the [design](design/issuer-exchange.md#a-live-test-with-safari) describes.
 
 ## Application demand would justify trust in multiple Issuers
 
