@@ -780,7 +780,7 @@ const CREDIT_LOCATION: &str = "    # A browser fetches the anonymous-credit chal
 const CREDIT_REFUND_LOCATION: &str = "    # A client collects the refund of an anonymous-credit spend whose response it lost.\n    location = /freebird/credit/refund {\n";
 const CREDIT_SETTLE_LOCATION: &str = "    # An application settles a held anonymous-credit spend with the amount it used.\n    # The endpoint does not allow CORS.\n    location = /freebird/app/credit/settle {\n";
 const STANDING_LOCATION: &str = "    # A browser or app fetches the standing-token challenge for one application.\n    location ^~ /freebird/standing/ {\n";
-const EXCHANGE_LOCATION: &str = "    # A client fetches the challenge for one exchange source.\n    location ^~ /freebird/exchange/ {\n";
+const EXCHANGE_LOCATION: &str = "    # A client fetches the challenge for one exchange source, or posts an issuance request that a\n    # browser completes on its own retry with a source token.\n    location ^~ /freebird/exchange/ {\n";
 const EXCHANGE_SOURCES_LOCATION: &str = "    # The Issuer publishes its exchange trust-list history.\n    location = /freebird/exchange-sources {\n";
 const BLOCK_END: &str = "\n    }\n";
 
@@ -878,6 +878,7 @@ pub fn render_nginx(config: &Config, source: &str) -> Result<String> {
         )?;
     }
     if !origin_only && batch_body > 4096 {
+        // The exchange route accepts the same issuance bodies as `/private-token/issue`.
         text = replace(
             &text,
             "        client_max_body_size 4k;\n",
@@ -885,7 +886,7 @@ pub fn render_nginx(config: &Config, source: &str) -> Result<String> {
                 "        client_max_body_size {}k;\n",
                 batch_body.div_ceil(1024)
             ),
-            1,
+            if config.exchange { 2 } else { 1 },
         )?;
     }
     // Give each TLS server block its own port before the names that identify the blocks change.
@@ -1066,14 +1067,29 @@ mod tests {
                     .unwrap()
                     .1
                     .contains("server_name issuer.test;"));
-                assert_eq!(
-                    after.split_once(BLOCK_END).unwrap().0,
+                // The exchange route also takes issuance bodies, as `/private-token/issue` does.
+                let expected = if location.contains("exchange/") {
+                    "\n        if ($request_uri != $uri) { return 404; }\n\
+                     \x20       if ($request_method !~ ^(GET|POST|OPTIONS)$) { return 405; }\n\
+                     \x20       client_max_body_size 4k;\n\
+                     \x20       proxy_pass http://127.0.0.1:8311;"
+                } else {
                     "\n        if ($request_uri != $uri) { return 404; }\n\
                      \x20       if ($request_method !~ ^(GET|OPTIONS)$) { return 405; }\n\
                      \x20       proxy_pass http://127.0.0.1:8311;"
-                );
+                };
+                assert_eq!(after.split_once(BLOCK_END).unwrap().0, expected);
             }
         }
+        // A larger batch raises the exchange route's body limit with the issuance route's.
+        settings.batch_size = 64;
+        let config = Config::from_settings(&settings, Path::new(".")).unwrap();
+        let text = render_nginx(&config, "freebird.conf").unwrap();
+        assert_eq!(
+            text.matches("        client_max_body_size 17k;\n").count(),
+            2
+        );
+        assert!(!text.contains("        client_max_body_size 4k;\n"));
     }
 
     #[test]

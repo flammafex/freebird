@@ -861,7 +861,7 @@ impl Issuer {
                 if let Some(exchange) = &self.exchange {
                     if let Some(token) = exchange_token(authorization) {
                         return self
-                            .issue_exchange_at(exchange.clone(), token, parts, bytes, now)
+                            .issue_exchange_at(exchange.clone(), token, parts, bytes, now, None)
                             .await;
                     }
                 }
@@ -929,6 +929,46 @@ impl Issuer {
         }
     }
 
+    /// `POST /freebird/exchange/<name>`: an issuance request that a browser can complete on its
+    /// own retry. Safari attaches a Private Access Token only to its retry of the request that
+    /// received the 401, so this route answers 401 with the source's challenge and exchanges the
+    /// token on the retry. The body is checked first, so a client never obtains a source token for
+    /// a request that cannot succeed, and nothing is spent until the exchange itself.
+    pub async fn exchange_issue_at(
+        &self,
+        name: String,
+        parts: &Parts,
+        bytes: &[u8],
+        now: u64,
+    ) -> Response {
+        let Some(exchange) = self.exchange.clone() else {
+            return StatusCode::NOT_FOUND.into_response();
+        };
+        if let Err(status) = ExchangeRequest::parse(parts, bytes) {
+            return status.into_response();
+        }
+        let Some(token) = sole_authorization(parts).and_then(exchange_token) else {
+            return self.exchange_challenge_at(name, now).await;
+        };
+        let lookup = exchange.clone();
+        let source = name.clone();
+        let known = tokio::task::spawn_blocking(move || {
+            lookup
+                .current(&source, i64::try_from(now).ok()?)
+                .ok()
+                .map(|key| key.is_some())
+        })
+        .await;
+        match known {
+            Ok(Some(true)) => {
+                self.issue_exchange_at(exchange, token, parts, bytes, now, Some(name))
+                    .await
+            }
+            Ok(Some(false)) => StatusCode::NOT_FOUND.into_response(),
+            _ => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        }
+    }
+
     async fn issue_exchange_at(
         &self,
         exchange: Arc<Exchange>,
@@ -936,6 +976,7 @@ impl Issuer {
         parts: &Parts,
         bytes: &[u8],
         now: u64,
+        named: Option<String>,
     ) -> Response {
         let request = match ExchangeRequest::parse(parts, bytes) {
             Ok(request) => request,
@@ -960,6 +1001,10 @@ impl Issuer {
             let mut sources = exchange
                 .sources_for_key(&token.token_key_id, clock)
                 .map_err(unavailable)?;
+            // On the named route, only that source's keys and challenge can match.
+            if let Some(name) = &named {
+                sources.retain(|source| &source.name == name);
+            }
             // Normally the full key ID uniquely identifies the source. If an operator trusts
             // the same key under two names, the fixed challenge identifies the intended source.
             let mut matched_digest = false;
@@ -1628,7 +1673,10 @@ pub fn router(issuer: Arc<Issuer>) -> Router {
         .route("/freebird/credit/refund", post(crate::credit_spend::refund));
     let router = if issuer.exchange.is_some() {
         router
-            .route("/freebird/exchange/:name", get(exchange_challenge))
+            .route(
+                "/freebird/exchange/:name",
+                get(exchange_challenge).post(exchange_issue),
+            )
             .route(crate::exchange::trust::PATH, get(exchange_sources))
     } else {
         router
@@ -1657,6 +1705,26 @@ async fn exchange_challenge(
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
     issuer.exchange_challenge_at(name, now).await
+}
+
+async fn exchange_issue(
+    State(issuer): State<Arc<Issuer>>,
+    RoutePath(name): RoutePath<String>,
+    request: Request,
+) -> Response {
+    let (parts, body) = request.into_parts();
+    // Allow a batch one entry above the largest rate, so that the route can answer 400.
+    let limit = issuer
+        .body_limit()
+        .max(8 + (crate::exchange::MAX_RATE + 1) * TOKEN_REQUEST_LEN);
+    let bytes = match to_bytes(body, limit).await {
+        Ok(bytes) => bytes,
+        Err(_) => return StatusCode::PAYLOAD_TOO_LARGE.into_response(),
+    };
+    let Some(now) = unix_now() else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    issuer.exchange_issue_at(name, &parts, &bytes, now).await
 }
 
 async fn credit_challenge(State(issuer): State<Arc<Issuer>>) -> Response {
@@ -2673,6 +2741,157 @@ mod tests {
                     .contains_key(header::ACCESS_CONTROL_EXPOSE_HEADERS));
             }
         }
+    }
+
+    fn exchange_post_parts(name: &str, auth: Option<&str>, media: &str) -> Parts {
+        let mut builder = Request::builder()
+            .method("POST")
+            .uri(format!("/freebird/exchange/{name}"))
+            .header(header::CONTENT_TYPE, media);
+        if let Some(auth) = auth {
+            builder = builder.header(header::AUTHORIZATION, auth);
+        }
+        builder.body(Body::empty()).unwrap().into_parts().0
+    }
+
+    #[tokio::test]
+    async fn exchange_post_route_challenges_then_exchanges_on_the_retry() {
+        use freebird_common::privacy_pass::build_authorization_header;
+
+        let _guard = crate::SPAWN_LOCK.read().await;
+        let dir = tempfile::tempdir().unwrap();
+        let issuer = exchange_fixture_at(dir.path(), 3, 1);
+        let store = issuer.exchange.as_ref().unwrap();
+        // A second name for the same source key has its own epoch and challenge.
+        let mut beta = crate::exchange::tests::settings(3, 1);
+        beta.name = "beta".into();
+        let public = crate::exchange::tests::secret().public_key().unwrap();
+        assert!(store
+            .add(
+                &beta,
+                public.to_spki(),
+                crate::exchange::Start::first_seen(T0 as i64),
+                T0 as i64
+            )
+            .unwrap()
+            .is_some());
+        let challenge = exchange_source(&issuer);
+        let (signer, request) = exchange_request(&issuer);
+        let expected = issuer.exchange_challenge_at("alpha".into(), T0).await;
+        let expected = expected.headers()[header::WWW_AUTHENTICATE].clone();
+
+        // The body is checked first, so a browser never fetches a token for a hopeless request.
+        let bare = exchange_post_parts("alpha", None, REQUEST_MEDIA);
+        let response = issuer
+            .exchange_issue_at("alpha".into(), &bare, &[], T0)
+            .await;
+        assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        assert!(!response.headers().contains_key(header::WWW_AUTHENTICATE));
+
+        // Without a token, the route answers with the source's fixed challenge and spends nothing.
+        let response = issuer
+            .exchange_issue_at("alpha".into(), &bare, &request.wire, T0)
+            .await;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(response.headers()[header::WWW_AUTHENTICATE], expected);
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+        assert_eq!(
+            issuer
+                .exchange_issue_at(
+                    "missing".into(),
+                    &exchange_post_parts("missing", None, REQUEST_MEDIA),
+                    &request.wire,
+                    T0
+                )
+                .await
+                .status(),
+            StatusCode::NOT_FOUND
+        );
+
+        // A token for alpha's challenge is refused on beta's route.
+        let auth = build_authorization_header(&source_token(&challenge, 1));
+        let on_beta = exchange_post_parts("beta", Some(&auth), REQUEST_MEDIA);
+        assert_eq!(
+            issuer
+                .exchange_issue_at("beta".into(), &on_beta, &request.wire, T0)
+                .await
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(store.spend_count(), 0);
+
+        // The retry with the token completes the exchange; a replay is refused.
+        let on_alpha = exchange_post_parts("alpha", Some(&auth), REQUEST_MEDIA);
+        let replay = request.wire.clone();
+        let response = issuer
+            .exchange_issue_at("alpha".into(), &on_alpha, &request.wire, T0)
+            .await;
+        assert_signed(response, &signer, request).await;
+        assert_eq!(
+            issuer
+                .exchange_issue_at("alpha".into(), &on_alpha, &replay, T0)
+                .await
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(store.spend_count(), 1);
+
+        // A removed source is not found, with or without a token.
+        store.remove("beta").unwrap();
+        let fresh = build_authorization_header(&source_token(&challenge, 2));
+        assert_eq!(
+            issuer
+                .exchange_issue_at(
+                    "beta".into(),
+                    &exchange_post_parts("beta", Some(&fresh), REQUEST_MEDIA),
+                    &replay,
+                    T0
+                )
+                .await
+                .status(),
+            StatusCode::NOT_FOUND
+        );
+    }
+
+    #[tokio::test]
+    async fn exchange_post_route_exposes_its_challenge_to_configured_origins_only() {
+        use tower::Service;
+
+        let _guard = crate::SPAWN_LOCK.read().await;
+        let dir = tempfile::tempdir().unwrap();
+        let issuer = Arc::new(exchange_fixture_at(dir.path(), 2, 1));
+        let (_, request) = exchange_request(&issuer);
+        let origin = "https://origin.test";
+        let router = router_with(
+            issuer.clone(),
+            None,
+            Some(BrowserOrigin::parse(origin).unwrap()),
+        );
+        for (from, exposed) in [(origin, true), ("https://other.test", false)] {
+            let response = router
+                .clone()
+                .call(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/freebird/exchange/alpha")
+                        .header(header::ORIGIN, from)
+                        .header(header::CONTENT_TYPE, REQUEST_MEDIA)
+                        .body(Body::from(request.wire.clone()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+            assert!(response.headers().contains_key(header::WWW_AUTHENTICATE));
+            assert_eq!(
+                response
+                    .headers()
+                    .get(header::ACCESS_CONTROL_EXPOSE_HEADERS)
+                    .is_some(),
+                exposed
+            );
+        }
+        assert_eq!(issuer.exchange.as_ref().unwrap().spend_count(), 0);
     }
 
     #[tokio::test]

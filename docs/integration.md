@@ -261,6 +261,16 @@ origin in its own `browser_origin` too. An Issuer can list up to 16 origins,
 so community A can allow its own page and the pages of the communities that
 accept its members. Programs outside a browser need no such setting.
 
+A browser with Private Access Tokens, such as Safari, can obtain the source
+token itself when the source is an Issuer that the browser trusts. Add that
+Issuer as a source with 0 notice hours, and pass
+`exchange: { name, native: true }` instead of `source`. The client posts its
+issuance request to your Issuer's exchange route, the browser answers the 401
+with a token on its own retry, and your Issuer exchanges it. Elsewhere, the
+call fails with stage `exchange` and status 401, so offer another way in.
+Safari answers only if your Issuer's name has no port and is the host that
+the page posts to.
+
 ## Obtain several tokens for one admission code.
 
 When the Issuer sets `batch_size` above 1, `obtainTokens` in the browser

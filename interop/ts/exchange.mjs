@@ -3,10 +3,13 @@ import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { appendFile, readFile, writeFile } from 'node:fs/promises';
+import * as nodeModule from 'node:module';
 import { promisify } from 'node:util';
 import { publicVerif, TokenChallenge, Extensions, Extension } from '@cloudflare/privacypass-ts';
 import { requestAdmission } from '../../packages/freebird-server/src/index.mjs';
 import { parsePrivateTokenChallenge } from '../../packages/freebird-client/src/protocol.mjs';
+import { loadCreditWasm } from '../../packages/freebird-client/test-support/credit-wasm.mjs';
+import * as hook from '../../packages/freebird-client/test-support/peer-hook.mjs';
 import { loopbackBase, parseChallenge } from './issue.mjs';
 
 const MEDIA = 'application/private-token-request';
@@ -172,6 +175,78 @@ async function main([aArg, bArg, originArg, binary, state, keyFile, sourceId, se
   assert.equal((await request(origin, PROTECTED, { headers: redemption })).status, 200);
   assert.equal((await request(origin, PROTECTED, { headers: redemption })).status, 401);
   console.log('exchange: scoped mismatch 400; scoped redemption 200; replay 401');
+
+  // The POST route answers 401 with the source's challenge, spending nothing, and the identical
+  // retry with a source token completes the exchange. Safari sends its token only on such a retry.
+  // A non-scoped output drops the expiry.
+  assert.equal(await manage('exchange-set', state, 'alpha', '--cap', '10', '--output', 'ordinary'), 'ok\n');
+  const routed = await prepare(target);
+  const post = headers => request(b, EXCHANGE, {
+    method: 'POST', headers: { 'Content-Type': MEDIA, ...headers }, body: routed.body,
+  });
+  const unanswered = await post({});
+  assert.equal(unanswered.status, 401);
+  assert.equal(unanswered.headers.get('cache-control'), 'no-store');
+  assert.equal(unanswered.headers.get('www-authenticate'),
+    (await request(b, EXCHANGE)).headers.get('www-authenticate'));
+  const routedSource = await sourceToken(fresh);
+  const routedToken = await finalize(await post({ Authorization: routedSource }), routed.client);
+  assert.equal((await request(origin, PROTECTED, { headers: { Authorization: routedToken } })).status, 200);
+  assert.equal((await post({ Authorization: routedSource })).status, 403);
+  console.log('exchange: POST route 401 with the source challenge; retry 200; redemption 200; replay 403');
+
+  // Credit output, through the browser package. Its names carry no port, so a fetch maps them to
+  // the loopback listeners.
+  assert.equal(await manage('exchange-add', state, 'credits', 'issuer-a.test',
+    new URL('/.well-known/private-token-issuer-directory', a).href, '2', '--output', 'credit'),
+  `${sourceId}\n`);
+  const entry = nodeModule.createRequire(import.meta.url).resolve('@cloudflare/privacypass-ts');
+  if (typeof nodeModule.registerHooks === 'function') {
+    hook.setPeerEntry(entry);
+    nodeModule.registerHooks({ resolve: hook.resolve });
+  } else {
+    nodeModule.register('../../packages/freebird-client/test-support/peer-hook.mjs', import.meta.url,
+      { data: { entry } });
+  }
+  const sdk = await import('../../packages/freebird-client/src/index.mjs');
+  const loaded = await loadCreditWasm();
+  assert.ok(loaded.available);
+  const listeners = { 'issuer-a.test': a, 'issuer-b.test': b };
+  const sent = [];
+  async function mapped(input, init = {}) {
+    const url = new URL(input);
+    assert.equal(url.protocol, 'https:');
+    assert.ok(Object.hasOwn(listeners, url.host));
+    const authorization = new Headers(init.headers).get('authorization');
+    if (url.host === 'issuer-b.test' && url.pathname === ISSUE && authorization) {
+      const [, token] = /token="([^"]+)"/.exec(authorization);
+      await appendFile(secrets, `${token}\n${token.replace(/=+$/, '')}\n`);
+      sent.push({ ...init, headers: new Headers(init.headers) });
+    }
+    return fetch(new URL(`${url.pathname}${url.search}`, listeners[url.host]), init);
+  }
+  const source = { issuer: 'https://issuer-a.test', admission: async () => {
+    const code = await requestAdmission(app);
+    await appendFile(secrets, `${code}\n`);
+    return code;
+  } };
+  const credit = { issuer: 'https://issuer-b.test', wasm: loaded.wasm, fetch: mapped };
+  const wallet = await sdk.obtainCredential({ ...credit, exchange: { name: 'credits', source } });
+  assert.equal(wallet.balance, 10);
+  assert.equal((await request(b, ISSUE, sent[0])).status, 403);
+  // A credential request with a token of the ordinary source is refused, and nothing is spent: the
+  // same source token still buys an ordinary token.
+  await assert.rejects(sdk.obtainCredential({ ...credit, exchange: { name: 'alpha', source } }),
+    error => error instanceof sdk.FreebirdError && error.stage === 'exchange' && error.status === 400);
+  assert.equal(sent.length, 2);
+  assert.equal((await issue(b, await prepare(target), {
+    Authorization: sent[1].headers.get('authorization'),
+  })).status, 200);
+  // Outside a browser, nothing answers the native exchange's 401.
+  await assert.rejects(sdk.obtainCredential({ ...credit, exchange: { name: 'credits', native: true } }),
+    error => error instanceof sdk.FreebirdError && error.stage === 'exchange' && error.status === 401);
+  console.log('exchange: credit balance 10; source replay 403; ordinary source 400 without spending; '
+    + 'native 401');
 }
 
 main(process.argv.slice(2)).catch(() => {

@@ -14,12 +14,13 @@ EXPECTED = (
     b"exchange TLS: source Issuer allows both page origins and refuses a third\n"
     b"exchange TLS: redemption 200; Origin replay 401\n"
     b"exchange TLS: source replay 403; unknown source 404\n"
+    b"exchange TLS: native exchange through the POST route 200 on the browser retry\n"
     b"exchange TLS: cap 429 with Retry-After\n"
     b"exchange TLS: trust list extends the saved head\n"
 )
 NODE_STAGES = (
     "peer", "CORS", "redemption", "Origin replay", "source replay",
-    "unknown source", "daily cap", "trust list", "trust continuation",
+    "unknown source", "native exchange", "daily cap", "trust list", "trust continuation",
 )
 
 
@@ -155,7 +156,7 @@ def main():
             a_state, b_state = tmp / "a-i", tmp / "b-i"
             source_id = run([binary, "exchange-add", b_state, "alpha", issuer_a,
                              f"https://{issuer_a}/.well-known/private-token-issuer-directory",
-                             "2", "--ca", ca]).strip()
+                             "3", "--ca", ca]).strip()
             require(re.fullmatch(rb"[0-9a-f]{64}", source_id), "source key ID missing")
             app_key = run([binary, "app-add", a_state, "exchange-tls", "10"]).strip()
             require(re.fullmatch(rb"fba_[A-Za-z0-9_-]{43}", app_key), "app key missing")

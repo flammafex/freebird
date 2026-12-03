@@ -326,8 +326,9 @@ systemctl daemon-reload
 nginx -t && systemctl reload nginx
 ```
 
-The rendered file serves `/freebird/exchange/` and
-`/freebird/exchange-sources` without a rate limit. Add each trusted Issuer as
+The rendered file serves `/freebird/exchange/`, for challenges and for
+browsers that complete an exchange there, and `/freebird/exchange-sources`
+without a rate limit. Add each trusted Issuer as
 a source while the Issuer serves:
 
 ```sh

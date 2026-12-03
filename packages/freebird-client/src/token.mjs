@@ -11,7 +11,7 @@ import { configure, discard, readBytes, refusal, send } from './transport.mjs';
 import { loadDirectory, protectedURL, requestInit } from './request.mjs';
 import { encodeBatchRequests, parseBatchResponse } from './batch.mjs';
 import { refundMatches, tokenKeyId } from './token-store.mjs';
-import { issuanceRefusalStage, spendMethod, validateSpendChoice } from './spend.mjs';
+import { issuanceRefusalStage, issuanceURL, spendMethod, validateSpendChoice } from './spend.mjs';
 
 const TOKEN_REQUEST_LENGTH = 259;
 const TOKEN_RESPONSE_LENGTH = 256;
@@ -111,6 +111,7 @@ async function obtain(challengeHeader, options, { batch, lookup, save, target, r
   const tokens = await issueTokens(config, directory, challenge, spki, {
     extensions, expires, batch, count: batch ? options.count : 1, exchange: spend.exchange,
     authorize: async () => {
+      if (spend.exchange?.native) return {};
       if (spend.exchange !== undefined) {
         const authorization = await exchangeAuthorization(config, spend.exchange);
         notify(config, 'admitted');
@@ -187,7 +188,7 @@ async function issueTokens(config, directory, challenge, spki, {
   const requests = await Promise.all(clients.map(client =>
     tokenRequestBytes(client, challenge, spki, extensions?.length ?? 0, requestStage)));
   const body = batch ? encodeBatchRequests(requests) : requests[0];
-  const issued = await send('issuance', directory.requestURL, {
+  const issued = await send('issuance', issuanceURL(config, directory, exchange), {
     method: 'POST',
     headers: {
       'Content-Type': batch ? 'application/private-token-generic-batch-request'

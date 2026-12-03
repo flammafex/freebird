@@ -11,7 +11,7 @@ import {
 } from './protocol.mjs';
 import { configure, discard, readBytes, readText, refusal, send } from './transport.mjs';
 import { loadDirectory, protectedURL, requestInit } from './request.mjs';
-import { issuanceRefusalStage, spendMethod, validateSpendChoice } from './spend.mjs';
+import { issuanceRefusalStage, issuanceURL, spendMethod, validateSpendChoice } from './spend.mjs';
 
 export const CREDIT_TOKEN_TYPE = 0xe5ad;
 const CHALLENGE_PATH = '/freebird/credit/challenge';
@@ -409,7 +409,7 @@ async function issueOnce(config, wasm, wallet, exchange, authorize, expected) {
     challenge.keyId,
   ));
   const body = concat(new Uint8Array([0xe5, 0xad, challenge.keyId[31]]), request);
-  const response = await send('issuance', directory.requestURL, {
+  const response = await send('issuance', issuanceURL(config, directory, exchange), {
     method: 'POST',
     headers: { 'Content-Type': REQUEST_MEDIA, Accept: RESPONSE_MEDIA, ...await authorize() },
     body,
@@ -551,6 +551,7 @@ function sameChallenge(left, right) {
 function creditAdmission(config, { admission, standing, exchange, expires }, exchangeAuthorization) {
   if (exchange !== undefined) {
     if (expires !== undefined) throw protocolError('admission', 'Expiry requires a scoped metadata token.');
+    if (exchange.native) return async () => ({});
     if (!exchangeAuthorization) throw new TypeError('Exchange requires the main freebird-client entry point.');
     return () => exchangeAuthorization(config, exchange);
   }

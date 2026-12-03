@@ -82,6 +82,8 @@ Whoever can serve a source's directory can add a key that B accepts. The notice 
 
 The challenge is **fixed for each source**. It has no hourly component, so every client sees the same challenge for a source, and the header carries no `max-age`. A client can obtain a source token long before it exchanges it, so the time when the source issued the token no longer has to be close to the time when B exchanges it, which weakens timing correlation. A source token stays exchangeable for as long as B accepts its key: until 420 seconds after the key's successor starts, when B's follower retires the key. Source tokens are therefore longer-lived bearer secrets, and clients must keep them as private as admission codes.
 
+`POST /freebird/exchange/<name>` serves browsers that obtain the source token themselves. It takes an ordinary issuance body and answers 401 with the same challenge when the request carries no source token. When the browser retries the identical request with a token, B exchanges it for the blinded request in the body, with only the named source's keys eligible. B checks the body before answering 401, so a browser never spends a source token on a request that cannot succeed.
+
 Deriving the context from the admission generation means that admission recovery invalidates every outstanding exchange challenge. The source epoch means that removing and re-adding a source does the same for that source. Because the route only computes a header from stored state and writes nothing, `render-nginx` serves it without a rate limit, like the standing-token route.
 
 ## B checks a source token before signing
@@ -213,13 +215,15 @@ Three consequences follow:
 
 - **The challenge must come from the host that its `origin_info` names.** Freebird's exchange challenge names this Issuer, so a page must fetch it from the Issuer's own host, which the existing route already does. Serving it from the Origin's host is unnecessary.
 - **The Issuer's name must not include a port**, because Safari compares `origin_info` with the host alone.
-- **Safari attaches the token only to its own retry**, which scripts cannot read. The request that receives the 401 must therefore complete the exchange itself. Today's challenge route ignores a token on the retry, so a page cannot yet use Safari's token. A `POST /freebird/exchange/<name>` route that answers 401 with the source's challenge and, on Safari's retry, exchanges the token for the blinded request in the same body would close that gap, with a browser-package option that lets the browser obtain the source token natively.
+- **Safari attaches the token only to its own retry**, which scripts cannot read. The request that receives the 401 must therefore complete the exchange itself, which the `GET` challenge route cannot do.
 
 The test did not cover iOS, real cross-site domains, or Apple's rate limits.
 
-## Next step for Private Access Tokens
+## Safari completes an exchange on the POST route
 
-The live test showed that serving challenges from the Origin's host is unnecessary. What a page still needs is the `POST /freebird/exchange/<name>` route and browser-package option described above, so that Safari's own retry completes the exchange.
+`POST /freebird/exchange/<name>` closes that gap, and the browser package's `exchange: { name, native: true }` option uses it. A second test with the same setup, against the same Cloudflare source, had a page post a blinded request to the route, once from the same origin and once across origins (another port on `localhost`, with the CORS headers that Freebird sends for a configured origin). In both cases Safari received the 401, retried the identical request with a Private Access Token, and the page read B's 200 response; across origins, one preflight covered both requests. The finalized token was redeemed at B's Origin (200) and its replay refused (401); a second exchange of the same Safari token was refused (403).
+
+The browser package's native path was tested outside Safari, through nginx TLS, with a fetch that plays the browser's part. Running it in Safari needs an HTTPS Issuer whose name has no port.
 
 ## Acceptance criteria
 
@@ -228,12 +232,12 @@ The implementation meets these criteria:
 1. `init-issuer-exchange` and `exchange = true` create and serve the routes. The Issuer refuses to start if the switch is on and the store is missing or invalid.
 2. `exchange-add`, `exchange-set`, `exchange-remove`, and `exchange-list` work offline and over the control socket. Removal takes effect immediately.
 3. A follower per source installs and retires keys under the notice, one-pending-key, and cutoff rules, takes start times from the best evidence, and logs each change. A source with 0 notice hours installs a new current key at once, and an unknown key from it triggers a directory reread at most once a minute.
-4. `GET /freebird/exchange/<name>` returns the source's fixed challenge, derived from the admission generation and the source epoch, which the pinned `@cloudflare/privacypass-ts` client can satisfy against a live source Issuer. Re-adding a source invalidates tokens for its old challenge.
+4. `GET /freebird/exchange/<name>` returns the source's fixed challenge, derived from the admission generation and the source epoch, which the pinned `@cloudflare/privacypass-ts` client can satisfy against a live source Issuer. Re-adding a source invalidates tokens for its old challenge. `POST` to the same route answers 401 with that challenge and exchanges a token on the retry.
 5. Issuance accepts a valid source token in place of admission. It refuses a malformed body, a mismatched output kind, an unknown or cut-off key, a wrong challenge, a replay, and a reached cap with the statuses above, and it spends nothing before the request is valid.
 6. Rates, outputs (including a fixed scoped expiry and its window), caps, and the direct-pair amplification check are enforced. Spend records last until the source key's retirement plus 120 seconds. Tests cover concurrent exchanges of the same token, a crash before commit, and a commit failure.
 7. Admission recovery invalidates outstanding exchange challenges and disables every source. The recovery catalog covers the exchange store.
 8. `/freebird/exchange-sources` publishes a hash-chained trust list without daily caps, and the server package verifies it, including prefix continuity.
 9. The browser and server packages provide the SDK additions above, with tests.
 10. A live drill runs two Freebird Issuers through nginx TLS. It exchanges A tokens at B, redeems the B tokens at an Origin that trusts only B, and checks the refusal cases.
-11. `render-nginx` serves `/freebird/exchange/` and `/freebird/exchange-sources` without a rate limit, and a systemd drop-in permits the Issuer's outbound connections to source directories.
+11. `render-nginx` serves `/freebird/exchange/` (for `GET` and `POST`) and `/freebird/exchange-sources` without a rate limit, and a systemd drop-in permits the Issuer's outbound connections to source directories.
 12. The protocol contract, concepts page, security policy (including the review scope for the new HTTPS client), roadmap, and deployment guide describe the feature.

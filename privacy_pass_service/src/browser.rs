@@ -128,9 +128,13 @@ pub(crate) async fn cors(
     let preflight = request.method() == Method::OPTIONS;
     // A page reads these challenges from `WWW-Authenticate`, which browsers hide from
     // cross-origin scripts unless the response exposes it.
-    let exposes_challenge = request.method() == Method::GET && {
+    // The exchange route also answers a POST with a challenge, which a browser completes on its
+    // own retry.
+    let exposes_challenge = {
         let path = request.uri().path();
-        path.starts_with(CHALLENGE_PREFIX) || path.starts_with(STANDING_PREFIX)
+        (request.method() == Method::GET
+            && (path.starts_with(CHALLENGE_PREFIX) || path.starts_with(STANDING_PREFIX)))
+            || (request.method() == Method::POST && path.starts_with(CHALLENGE_PREFIX))
     };
     let mut response = if preflight {
         StatusCode::NO_CONTENT.into_response()

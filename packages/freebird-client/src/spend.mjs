@@ -29,9 +29,19 @@ function standingAuthorization(standing) {
 export function spendMethod(options, config) {
   validateSpendChoice(options);
   if (options.exchange !== undefined) {
-    const { name, source, expires: exchangeExpires } = options.exchange ?? {};
+    const { name, source, native, expires: exchangeExpires } = options.exchange ?? {};
     if (typeof name !== 'string' || !/^[a-z0-9][a-z0-9-]{0,63}$/.test(name) || /[\r\n]/.test(name)) {
       throw new TypeError('exchange.name must be a source name (a-z, 0-9, hyphens; up to 64 bytes).');
+    }
+    if (exchangeExpires !== undefined && options.expires !== undefined && exchangeExpires !== options.expires) {
+      throw protocolError('admission', 'Exchange expiry does not match the requested expiry.');
+    }
+    if (native !== undefined) {
+      // The browser obtains the source token itself, on its own retry of the exchange request.
+      if (native !== true) throw new TypeError('exchange.native must be true when given.');
+      if (source !== undefined) throw new TypeError('Give either exchange.source or exchange.native, not both.');
+      if (exchangeExpires !== undefined) validateExpiry(exchangeExpires);
+      return { exchange: { name, native: true }, expires: exchangeExpires ?? options.expires };
     }
     if (!source || typeof source !== 'object'
         || (source.admission === undefined) === (source.standing === undefined)) {
@@ -41,9 +51,6 @@ export function spendMethod(options, config) {
     let standing;
     if (source.standing !== undefined) standing = standingAuthorization(source.standing);
     else validateAdmission(source.admission);
-    if (exchangeExpires !== undefined && options.expires !== undefined && exchangeExpires !== options.expires) {
-      throw protocolError('admission', 'Exchange expiry does not match the requested expiry.');
-    }
     const expires = exchangeExpires ?? options.expires;
     if (exchangeExpires !== undefined) validateExpiry(exchangeExpires);
     return { exchange: { name, source: { origin, admission: source.admission, standing } }, expires };
@@ -56,6 +63,17 @@ export function spendMethod(options, config) {
   return { admission: options.admission, expires: options.expires };
 }
 
+// A native exchange posts to the exchange route, where a 401 means that the browser supplied no
+// source token on its retry.
 export function issuanceRefusalStage(response, exchange) {
-  return exchange !== undefined && [400, 403, 429].includes(response.status) ? 'exchange' : 'issuance';
+  if (exchange === undefined) return 'issuance';
+  return [400, 403, 429].includes(response.status) || (exchange.native && response.status === 401)
+    ? 'exchange' : 'issuance';
+}
+
+// Where the issuance request goes: the exchange route for a native exchange, else the Issuer's
+// issuance URL.
+export function issuanceURL(config, directory, exchange) {
+  return exchange?.native ? new URL(`/freebird/exchange/${exchange.name}`, config.origin)
+    : directory.requestURL;
 }

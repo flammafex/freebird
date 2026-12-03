@@ -52,7 +52,9 @@ async function main([aName, bName, aOriginName, originName, caFile, keyFile, bin
   } else {
     nodeModule.register('../../packages/freebird-client/test-support/peer-hook.mjs', import.meta.url, { data: { entry } });
   }
-  const { fetchWithToken, FreebirdError } = await import('../../packages/freebird-client/src/index.mjs');
+  const {
+    authorizationHeader, fetchWithToken, FreebirdError, obtainToken,
+  } = await import('../../packages/freebird-client/src/index.mjs');
   const a = `https://${aName}`;
   const b = `https://${bName}`;
   const origin = `https://${originName}`;
@@ -137,12 +139,42 @@ async function main([aName, bName, aOriginName, originName, caFile, keyFile, bin
   assert.equal(codes, 1);
   console.log('exchange TLS: source replay 403; unknown source 404');
 
+  // A browser with Private Access Tokens answers the exchange route's 401 itself and retries the
+  // identical request with the token. This fetch plays that browser, with A as its token Issuer.
+  stage = 'native exchange';
+  const preflight = await direct(b, EXCHANGE, { method: 'OPTIONS', headers: {
+    Origin: origin, 'Access-Control-Request-Method': 'POST',
+    'Access-Control-Request-Headers': 'content-type, authorization',
+  } });
+  assert.equal(preflight.headers.get('access-control-allow-origin'), origin);
+  assert.ok(permits(preflight, 'access-control-allow-methods', 'post'));
+  await status(preflight, 204);
+  const fixed = challenge.headers.get('www-authenticate');
+  let retries = 0;
+  async function browser(url, init) {
+    const response = await withTrace(url, init);
+    if (url.origin !== b || url.pathname !== EXCHANGE || response.status !== 401) return response;
+    assert.ok(permits(response, 'access-control-expose-headers', 'www-authenticate'));
+    assert.equal(response.headers.get('www-authenticate'), fixed);
+    await response.body?.cancel();
+    const token = await obtainToken(fixed, { issuer: a, admission: source.admission, fetch });
+    retries++;
+    const headers = new Headers(init.headers);
+    headers.set('Authorization', authorizationHeader(token));
+    return withTrace(url, { ...init, headers });
+  }
+  const native = { issuer: b, exchange: { name: 'alpha', native: true }, fetch: browser };
+  await status(await fetchWithToken(target, native), 200);
+  assert.equal(retries, 1);
+  assert.equal(codes, 2);
+  console.log('exchange TLS: native exchange through the POST route 200 on the browser retry');
+
   stage = 'daily cap';
   await status(await fetchWithToken(target, options), 200);
   await assert.rejects(fetchWithToken(target, options), error =>
     error instanceof FreebirdError && error.stage === 'exchange' && error.status === 429
     && Number.isInteger(error.retryAfter) && error.retryAfter >= 1 && error.retryAfter <= 86_400);
-  assert.equal(codes, 3);
+  assert.equal(codes, 4);
   console.log('exchange TLS: cap 429 with Retry-After');
 
   stage = 'trust list';

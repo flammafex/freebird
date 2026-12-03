@@ -412,7 +412,8 @@ A credit exchange does not retry after an epoch change, so the source
 admission is never used twice.
 
 An invalid exchange challenge, an unknown source, and your Issuer's refusals
-of the source token (400, 403, or 429 with `retryAfter`) throw a
+of the source token (400, 403, 429 with `retryAfter`, or 401 for a native
+exchange) throw a
 `FreebirdError` with stage `exchange`. Other failures keep their usual stages.
 Codes and tokens are never logged.
 
@@ -420,6 +421,32 @@ In a browser, the page calls both Issuers across origins. Your Issuer allows
 it through `browser_origin`, and the source Issuer must list your page's
 origin in its own `browser_origin` too; an Issuer can list up to 16.
 Programs outside a browser need no such setting.
+
+### Let the browser obtain the source token
+
+A browser with Private Access Tokens, such as Safari, obtains tokens itself
+from Issuers that it trusts, such as Cloudflare's. If your Issuer accepts
+such an Issuer as a source, pass `exchange: { name, native: true }`, with an
+optional `expires`, and no `source`:
+
+```js
+const wallet = await obtainCredential({
+  issuer: 'https://issuer.example',
+  wasm,
+  exchange: { name: 'private-access-tokens', native: true },
+});
+```
+
+The client posts its usual issuance request to
+`<issuer>/freebird/exchange/<name>` without `Authorization` or
+`Freebird-Admission`. Your Issuer answers 401 with the source's challenge. A
+browser that can satisfy it retries the identical request with a token, and
+your Issuer answers the retry with the issuance response. The page never sees
+the source token. When nothing answers the challenge, as outside such a
+browser, the call throws a `FreebirdError` with stage `exchange` and status
+401; offer another admission method then. Safari answers only when the
+challenge's Origin, your Issuer's name, equals the host that the page posts
+to, so the name must not include a port.
 
 ## Anonymous credits: spend credits from a wallet (experimental, unaudited)
 

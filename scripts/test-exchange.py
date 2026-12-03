@@ -25,6 +25,8 @@ EXPECTED = (
     b"exchange: removed challenge 404; old token refused before and after re-add\n"
     b"exchange: cap 429 with Retry-After\n"
     b"exchange: scoped mismatch 400; scoped redemption 200; replay 401\n"
+    b"exchange: POST route 401 with the source challenge; retry 200; redemption 200; replay 403\n"
+    b"exchange: credit balance 10; source replay 403; ordinary source 400 without spending; native 401\n"
 )
 
 
@@ -48,7 +50,8 @@ def config_text(label, issuer_port, origin_port, exchange):
         f'issuer_listen = "127.0.0.1:{issuer_port}"\norigin_listen = "127.0.0.1:{origin_port}"\n'
         f'app_admission = {json.dumps(label == "a")}\n'
         f'exchange = {json.dumps(exchange)}\n'
-        + ('public_metadata = true\nmax_token_lifetime_hours = 48\n' if label == "b" else '')
+        + ('public_metadata = true\nmax_token_lifetime_hours = 48\ncredit_amount = 10\n'
+           if label == "b" else '')
     )
 
 
@@ -315,7 +318,8 @@ def main():
             trust = json.loads(catalog.read_text())["issuer_exchange"]
             require(trust == {"issuer_name": "issuer-b.test", "version_count": len(after),
                               "head": after[-1]["chain"], "sources": {
-                                  "alpha": {"non_retired": [genesis_id], "retired": []}}},
+                                  name: {"non_retired": [genesis_id], "retired": []}
+                                  for name in ("alpha", "credits")}},
                     "catalog did not match the served exchange head and keys")
             require(run([binary, "recover-issuer-admission", b_state]) ==
                     b"Exchange sources disabled; re-add them after recovery.\n",
@@ -327,8 +331,9 @@ def main():
             ready(b_origin)
             disabled = trust_list(b_port)
             require(challenge_status(b_port) == 404 and disabled[:-1] == after
-                    and not disabled[-1]["sources"][0]["active"],
-                    "recovery did not disable the source in a new trust version")
+                    and len(disabled[-1]["sources"]) == 2
+                    and not any(source["active"] for source in disabled[-1]["sources"]),
+                    "recovery did not disable the sources in a new trust version")
             require(run(add) == key_id, "could not re-add exchange source after recovery")
             output = run([*node_exchange, "after-recovery", recovery_file])
             require(output == b"exchange: old token after admission recovery 403; fresh token 200\n",
