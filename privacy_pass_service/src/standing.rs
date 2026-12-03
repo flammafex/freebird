@@ -207,7 +207,7 @@ mod tests {
     }
 
     /// Creates every store with the first metadata key active from `t0`, and with the second key
-    /// scheduled at `second_at` if given. Returns the type-2 key and the apps' bearer keys.
+    /// scheduled at `second_at` if given. Returns the type-2 key and the apps' keys.
     fn setup(dir: &Path, t0: u64, second_at: Option<u64>) -> (SecretKey, String, String) {
         let type2 = SecretKey::generate().unwrap();
         KeyStore::initialize_with_key_at(

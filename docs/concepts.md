@@ -105,7 +105,7 @@ Freebird stores no user accounts and receives no end-user identities. Any knowle
 
 - **Reverse flow** (refund): After serving a request, your application gives the user's token back, or gives several new tokens, in the same response. Set `reverse_max_tokens` to enable it.
 
-- **Exchange between Issuers** (experimental): An Issuer can accept a token from another Issuer that it trusts, in place of an admission code, and give its own token in return. A community can then honor another community's members while its Origins keep trusting only its own Issuer, so they never learn which community a user came from. The Issuer publishes the Issuers it trusts as a hash-chained **trust list**. Set `exchange = true` to enable it, and see the [deployment guide](deployment.md#accept-tokens-from-other-issuers).
+- **Exchange between Issuers** (experimental): An Issuer can accept a token from another Issuer that it trusts, in place of an admission code, and give its own token in return. A community can then honor another community's members while its Origins keep trusting only its own Issuer, so they never learn which community a user came from. The Issuer publishes the Issuers it trusts as a hash-chained **trust list**. When the other Issuer is one that browsers trust for Private Access Tokens, such as Cloudflare's, Safari can supply its token itself. Set `exchange = true` to enable it, and see the [deployment guide](deployment.md#accept-tokens-from-other-issuers).
 
 - **Standing token**: A token that your application gives a well-behaved user through the reverse flow. The user later presents it to the Issuer in place of an admission code, which keeps that user supplied without another code. Set `standing_tokens` to enable it.
 

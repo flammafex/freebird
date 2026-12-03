@@ -2,7 +2,11 @@
 
 Harness A uses `@cloudflare/privacypass-ts` 0.9.0 for interoperability tests
 only. Use Node 20 or later. Run `npm ci` to install the dependency and
-`node --test issue.test.mjs` to run the focused tests.
+`node --test issue.test.mjs` to run the focused tests. The other scripts in
+this directory are clients for the end-to-end drills in `scripts/`; the ones
+that reach nginx over TLS (`credits.mjs` and `exchange-tls.mjs`) need Node
+22.20, 24.5, or later, because Freebird accepts only hybrid post-quantum TLS.
+CI uses Node 26.
 
 Create `OUTPUT_DIR` with mode `0700` and the invitation file with mode `0600`
 before running the harness from the repository root.

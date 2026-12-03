@@ -95,7 +95,8 @@ The core follows published RFCs. The optional features follow IETF Internet-Draf
 | **Refunds** *(experimental)* | Let your application give a token back, or several, after serving a request. | draft-meunier-privacypass-reverse-flow-07 |
 | **Standing tokens** *(experimental)* | Let your application vouch for a well-behaved user, who then gets new tokens without a new code. | The reverse flow above |
 | **Anonymous credits** *(experimental)* | Let an admission buy a balance that the user spends route by route. | draft-schlesinger-privacypass-act-01 |
-| **Exchange between Issuers** *(experimental)* | Let communities honor each other's members: an Issuer accepts a trusted Issuer's token in place of an admission code, and its Origins still trust only it. | Freebird-specific, after the reverse-flow draft's feedback loop |
+| **Exchange between Issuers** *(experimental)* | Let communities honor each other's members: an Issuer accepts a trusted Issuer's token in place of an admission code, and its Origins still trust only it. Safari can supply an Apple Private Access Token itself. | Freebird-specific, after the reverse-flow draft's feedback loop |
+| **Post-quantum transport** | Every HTTPS connection uses TLS 1.3 with hybrid ML-KEM key exchange, and application keys never cross the network. [Post-quantum readiness](docs/post-quantum.md) explains what a quantum computer could and could not do. | FIPS 203 ML-KEM hybrids (X25519MLKEM768, SecP384r1MLKEM1024) |
 
 The [roadmap](docs/roadmap.md) describes each draft in more detail and lists what is planned next.
 
@@ -103,7 +104,7 @@ Freebird does not support HSMs, more than one instance of each server (and there
 
 ## Project status
 
-Freebird is experimental and unreleased. The only thing that blocks a release is an **independent security review** of the RSA blind-signature code and of how Freebird uses it. [SECURITY.md](SECURITY.md) lists everything that the review must cover and the limits of the current test evidence. Until then, the release workflow refuses to publish anything.
+Freebird is experimental and unreleased. The only thing that blocks a release is an **independent security review** of its cryptographic code (blind RSA, partially blind RSA, and anonymous credits), its HTTPS client, and how Freebird uses them. [SECURITY.md](SECURITY.md) lists everything that the review must cover and the limits of the current test evidence. Until then, the release workflow refuses to publish anything.
 
 The current evidence includes RFC test vectors, end-to-end tests through nginx, interoperability tests against independent TypeScript and Go implementations (see the [interop test plan](docs/protocol/interop-test-plan.md)), and parser fuzzing. None of these replaces a review.
 

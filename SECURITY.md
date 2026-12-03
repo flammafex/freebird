@@ -31,7 +31,7 @@ Every other gate is met. CI repeats the automated checks on every change, and [r
 | One-use state | Invitations and tokens cannot be reused under concurrency, after a restart, after a crash, or after a same-hour clock rollback. |
 | Public-key Origin and key rotation | The Origin has no path to a private key. Offline, live, and followed key changes keep both roles in agreement, and a rotation drill completes two full rotations. |
 | Backup and recovery | Stopped restores invalidate old credentials, and fault injection leaves no partial state. |
-| Deployment topology | The single-host template passes an automated round trip through nginx TLS with the real binaries. |
+| Deployment topology | The single-host template passes an automated round trip through nginx TLS with the real binaries, and negotiates only TLS 1.3 with hybrid post-quantum key exchange. |
 | Interoperability | Independently written clients and verifiers agree with Freebird on the wire formats. |
 | Parser fuzzing | Every fuzz target ran without failures. |
 | Release materials | Before any tag, maintainers verify that the packages, CLI, CI, deployment files, and public documentation describe and exercise only the protocol in the [protocol contract](docs/protocol/contract.md). Intermediate commits are not deployed. |
@@ -171,7 +171,7 @@ On 2026-11-29, a second campaign ran all twelve targets, adding the scoped-token
 **Backup and recovery.** The [partial and full stopped-restore drills and fault-injection tests](docs/recovery.md) back up and restore all three databases, reject old credentials, and verify that replacement credentials work once.
 A test verifies rollback after a real SQLite commit rejection. Subprocess crash tests verify the state before and after admission commit.
 
-**Deployment topology.** CI runs the [single-host template](docs/deployment.md) through an automated TLS proxy round trip with nginx and the real binaries.
+**Deployment topology.** CI runs the [single-host template](docs/deployment.md) through an automated TLS proxy round trip with nginx and the real binaries. The same drill checks that both server blocks negotiate hybrid ML-KEM key exchange, prefer the ML-KEM-1024 hybrid, and refuse classical groups, TLS 1.2, and AES-128. On 2026-12-03 the evaluation image on Ubuntu 26.04 (OpenSSL 3.5.5, nginx 1.28.3) negotiated X25519MLKEM768 and completed issuance, redemption, and replay refusal.
 Local testing on the macOS development host did not exercise the units under systemd.
 
 **Interoperability.** The [bidirectional harnesses](docs/protocol/interop-test-plan.md) passed locally on 2026-11-17 against independently written implementations, and CI repeats them.
