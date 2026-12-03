@@ -27,3 +27,4 @@ pub mod pow;
 pub mod reverse;
 pub mod rotation;
 pub mod standing;
+pub mod tls;

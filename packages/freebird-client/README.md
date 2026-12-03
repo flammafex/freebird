@@ -84,7 +84,8 @@ a code, or `{ admission, scope, expires? }` when you pass `scope`.
 
 The package does not include a solver, so it adds no dependency. The headless
 library in the pinned `altcha` 3.6.0 package, which the demo also uses, works
-in Node.js 20 or later and in browsers:
+in Node.js and in browsers. In Node.js, use 22.20, 24.5, or later, because the
+Issuer accepts only hybrid post-quantum TLS:
 
 ```js
 import { solveChallenge, pbkdf2 } from 'altcha/lib';

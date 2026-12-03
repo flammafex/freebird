@@ -17,6 +17,7 @@ use freebird_common::privacy_pass::{
     build_authorization_header, Token, TokenChallenge, TokenRequest, TokenResponse,
 };
 use freebird_crypto::privacy_pass::PublicKey;
+use freebird_privacy_pass_service::tls;
 use reqwest::{header::HeaderMap, Client, Method, Response, Url};
 use std::{
     fs::File,
@@ -209,18 +210,13 @@ async fn run() -> Result<()> {
         .take(65537)
         .read_to_end(&mut pem)?;
     ensure!(pem.len() <= 65536, "CA file too large");
-    let certificates = reqwest::Certificate::from_pem_bundle(&pem)?;
-    ensure!(!certificates.is_empty(), "empty CA bundle");
+    let certificates = tls::certificates(&pem)?;
     let mut builder = Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(15))
-        .tls_built_in_root_certs(false)
-        .https_only(true)
-        .min_tls_version(reqwest::tls::Version::TLS_1_2);
-    for certificate in certificates {
-        builder = builder.add_root_certificate(certificate);
-    }
+        .use_preconfigured_tls(tls::client_config(Some(&certificates))?)
+        .https_only(true);
     for url in [&options.issuer, &options.challenge, &options.present] {
         builder = builder.resolve(
             url.host_str().context("missing host")?,

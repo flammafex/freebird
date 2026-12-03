@@ -100,7 +100,7 @@ With `public_metadata = true`, a client can ask for a puzzle for one scope by se
 
 ### Programs outside a browser can solve the puzzle.
 
-A command-line tool or a Node.js service can obtain an admission code through the puzzle with `admissionFromPuzzle` from the [browser package](https://github.com/flammafex/freebird/blob/main/packages/freebird-client/README.md). It fetches a challenge, calls a solver that you supply, and exchanges the solution for a code. The headless solver in the pinned `altcha` package works in Node.js 20 or later as well as in browsers. Solving takes a few seconds on one core.
+A command-line tool or a Node.js service can obtain an admission code through the puzzle with `admissionFromPuzzle` from the [browser package](https://github.com/flammafex/freebird/blob/main/packages/freebird-client/README.md). It fetches a challenge, calls a solver that you supply, and exchanges the solution for a code. The headless solver in the pinned `altcha` package works in Node.js as well as in browsers; in Node.js, use 22.20, 24.5, or later, because the Issuer accepts only hybrid post-quantum TLS. Solving takes a few seconds on one core.
 
 This adds no new capability for attackers: the puzzle's algorithm is public, and anyone could already solve it outside a browser.
 

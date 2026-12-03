@@ -19,7 +19,7 @@ The independent review must cover these parts, including their timing and fault 
 - **Blind RSA:** the pinned compatibility fork of `blind-rsa-signatures`, described [below](#the-lockfile-pins-a-third-party-rsa-compatibility-fork), and Freebird's adapter in `crypto/`.
 - **Partially blind RSA for scoped tokens:** the fork's `src/pbrsa.rs` and Freebird's adapter in `crypto/src/public_metadata.rs`.
 - **Anonymous credits:** the unaudited `anonymous-credit-tokens` crate, Freebird's wrapper in `crypto/src/credit.rs`, and the WebAssembly build in `packages/freebird-credit-wasm`.
-- **The HTTPS client** (`reqwest` with `rustls` and Web PKI roots), which an Origin uses to follow a remote Issuer and an Issuer uses to follow its exchange sources.
+- **The HTTPS client** (`reqwest` with `rustls`, the `aws-lc-rs` provider for hybrid ML-KEM key exchange, and Web PKI roots), configured in `privacy_pass_service/src/tls.rs`, which an Origin uses to follow a remote Issuer and an Issuer uses to follow its exchange sources.
 - **The protocol integration:** how the Issuer and Origin parse requests, store one-use state, and use these primitives.
 
 Every other gate is met. CI repeats the automated checks on every change, and [recorded evidence](#recorded-evidence-supports-the-met-gates) covers the campaigns and drills:
@@ -88,7 +88,7 @@ Streamed canonical SHA-256 digests check preservation. The check depends on SHA-
 
 ## The supported setup runs behind nginx with one process per role
 
-The supported setup runs both roles on one Ubuntu 24.04 host. nginx terminates TLS for distinct Issuer and Origin names and proxies only the exact routes. An Origin can also run on its own host and follow a remote Issuer over HTTPS.
+The supported setup runs both roles on one Ubuntu 26.04 host. nginx terminates TLS for distinct Issuer and Origin names and proxies only the exact routes. Every HTTPS connection, through nginx and from Freebird's own clients, uses TLS 1.3 with a hybrid post-quantum key exchange only, as [post-quantum readiness](docs/post-quantum.md) describes. An Origin can also run on its own host and follow a remote Issuer over HTTPS.
 Each role runs one loopback HTTP process under a separate systemd user. The [deployment guide](docs/deployment.md) describes the setup, which CI tests with nginx, TLS, and the real binaries.
 
 The admission, Issuer key, and Origin stores use SQLite WAL/FULL and separate lifetime OS locks.

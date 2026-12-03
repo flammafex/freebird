@@ -1,7 +1,7 @@
 # One Ubuntu host runs both experimental services.
 
 Run Freebird for testing only. This guide sets up the supported topology on
-one Ubuntu 24.04 host: nginx terminates HTTPS, and systemd runs one Issuer and
+one Ubuntu 26.04 host: nginx terminates HTTPS, and systemd runs one Issuer and
 one Origin that listen only on loopback. An Origin can also run on its own host and
 [follow a remote Issuer](#run-an-origin-for-a-remote-issuer). Use a single-tenant host because
 other local accounts can connect directly to the loopback HTTP ports.
@@ -40,6 +40,12 @@ explains. Configure two distinct lowercase DNS names that point to this host.
 Names cannot include a trailing dot. They can include a port if clients use
 one. The [evaluation stack](evaluation.md) runs the same pieces in containers
 on your workstation if you want to try Freebird before preparing a host.
+
+nginx accepts only TLS 1.3 with a hybrid post-quantum key exchange, which
+needs the OpenSSL 3.5 in Ubuntu 26.04; on an older OpenSSL, `nginx -t`
+rejects the rendered file. Clients without hybrid key exchange, such as Safari
+before version 26, cannot connect. [Post-quantum readiness](post-quantum.md)
+lists the clients that can.
 
 Obtain certificates for both names from your ACME provider before enabling
 the TLS server blocks. You may need a temporary HTTP-only configuration for
@@ -136,8 +142,8 @@ Write the nginx file from the same configuration:
 "$bin" render-nginx /etc/freebird/freebird.conf > /etc/nginx/conf.d/freebird.conf
 ```
 
-The rendered file sets both server names, TLS ports, upstreams, the demo's
-Content Security Policy, and the demo page's Issuer. It omits the puzzle and
+The rendered file sets both server names, TLS ports and protocol, upstreams,
+the demo's Content Security Policy, and the demo page's Issuer. It omits the puzzle and
 app-admission routes unless the configuration enables them. Render it again
 after changing names, listeners, `pow`, or `app_admission`. The
 [template](https://github.com/flammafex/freebird/blob/main/deploy/nginx/freebird.conf)

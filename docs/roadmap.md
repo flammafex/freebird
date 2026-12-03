@@ -50,6 +50,10 @@ An Issuer with `exchange = true` accepts a token from another Issuer that it tru
 
 An Issuer can allow up to 16 browser origins, so a source Issuer can allow the pages of the communities that accept its members. Live Safari tests showed that Safari's Private Access Tokens can be exchanged at a Freebird Issuer, and that Safari completes the exchange by itself on `POST /freebird/exchange/<name>`, from the same origin or across origins. The browser package's `exchange: { name, native: true }` option uses that route, as the [design](design/issuer-exchange.md#safari-completes-an-exchange-on-the-post-route) describes. Neither test covered iOS, real cross-site domains, or Apple's rate limits.
 
+## Post-quantum work continues after the transport
+
+Every HTTPS connection already uses TLS 1.3 with a hybrid post-quantum key exchange, so recorded traffic stays confidential. Three steps remain, as [post-quantum readiness](post-quantum.md) explains: application keys should stop crossing the network, so that they stay secret even if TLS were broken; a post-quantum token type needs a specification whose unlinkability holds against unlimited computing power; and releases, once the hold lifts, should be signed with hash-based or hybrid signatures.
+
 ## Application demand would justify trust in multiple Issuers
 
 **Trust in multiple Issuers** would let one Origin accept tokens from more than one Issuer. RFC 9576 Section 6.2 warns that each additional Issuer leaks information about the Client to the Origin, and exchange between Issuers covers the applications that motivated the idea. Freebird does not plan to implement it unless an application needs several large, equivalent Issuers.

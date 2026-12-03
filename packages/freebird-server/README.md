@@ -6,8 +6,12 @@ asks a co-located Origin to check and spend tokens that arrive in your own
 messages, verifies the Issuer's published key history and tokens offline,
 verifies Issuers' exchange trust lists, and handles the server side of the
 experimental reverse flow and anonymous credits. It
-has no dependencies and requires **Node.js 20 or later**. Use it from a Git
-checkout because it is **private and unpublished**.
+has no dependencies and requires **Node.js 22.20, 24.5, or later**: the
+Issuer accepts only hybrid post-quantum TLS, which Node.js offers from OpenSSL
+3.5 on. With Node.js's built-in fetch, an HTTPS Issuer is refused with a
+`TypeError` when `process.versions.openssl` is older than 3.5;
+`hasPostQuantumTls()` reports the same check. Use it from a Git checkout
+because it is **private and unpublished**.
 
 ## One request exchanges an application key for an admission code
 

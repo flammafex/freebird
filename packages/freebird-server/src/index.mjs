@@ -158,7 +158,7 @@ export async function requestAdmission({
   scope,
   expires,
 } = {}) {
-  const origin = issuerOrigin(issuer, allowInsecureLoopback === true);
+  const origin = issuerOrigin(issuer, allowInsecureLoopback === true, fetchImpl);
   const match = typeof key === 'string' ? KEY.exec(key) : null;
   if (!match || !canonical(match[1])) throw new TypeError('The application key is malformed.');
   if (typeof fetchImpl !== 'function') throw new TypeError('fetch must be a function.');
@@ -299,7 +299,7 @@ export async function settleCredit({
   fetch: fetchImpl = globalThis.fetch,
   allowInsecureLoopback = false,
 } = {}) {
-  const origin = issuerOrigin(issuer, allowInsecureLoopback === true);
+  const origin = issuerOrigin(issuer, allowInsecureLoopback === true, fetchImpl);
   const match = typeof key === 'string' ? KEY.exec(key) : null;
   if (!match || !canonical(match[1])) throw new TypeError('The application key is malformed.');
   if (typeof spend !== 'string' || !CREDIT_SPEND.test(spend)) {
@@ -371,7 +371,7 @@ export async function reverseIssue({
   fetch: fetchImpl = globalThis.fetch,
   allowInsecureLoopback = false,
 } = {}) {
-  const origin = issuerOrigin(issuer, allowInsecureLoopback === true);
+  const origin = issuerOrigin(issuer, allowInsecureLoopback === true, fetchImpl);
   const match = typeof key === 'string' ? KEY.exec(key) : null;
   if (!match || !canonical(match[1])) throw new TypeError('The application key is malformed.');
   if (typeof fetchImpl !== 'function') throw new TypeError('fetch must be a function.');
@@ -451,7 +451,16 @@ function refusalMessage(status) {
   return `The admission request was refused (HTTP ${status}).`;
 }
 
-function issuerOrigin(value, allowInsecureLoopback) {
+// The Issuer's nginx accepts only TLS 1.3 with hybrid post-quantum key exchange (ML-KEM with an
+// elliptic curve). Node's built-in fetch offers it only when Node uses OpenSSL 3.5 or later, so
+// refuse older builds with a clear message instead of a failed handshake. A supplied fetch brings
+// its own TLS.
+export function hasPostQuantumTls(openssl = globalThis.process?.versions?.openssl) {
+  const [major, minor] = String(openssl ?? '').split('.').map(Number);
+  return major > 3 || (major === 3 && minor >= 5);
+}
+
+function issuerOrigin(value, allowInsecureLoopback, fetchImpl) {
   let url;
   try {
     url = typeof value === 'string' ? new URL(value) : undefined;
@@ -464,13 +473,17 @@ function issuerOrigin(value, allowInsecureLoopback) {
       || url.pathname !== '/') {
     throw new TypeError('The Issuer must be an HTTPS origin without a path or credentials.');
   }
+  if (url.protocol === 'https:' && fetchImpl === globalThis.fetch && !hasPostQuantumTls()) {
+    throw new TypeError('This Node.js uses OpenSSL older than 3.5, which lacks the hybrid post-quantum '
+      + 'TLS that the Issuer requires. Use a Node.js built with OpenSSL 3.5 or later.');
+  }
   return url.origin;
 }
 
 export async function fetchKeyHistory({
   issuer, fetch: fetchImpl = globalThis.fetch, allowInsecureLoopback = false,
 } = {}) {
-  const origin = issuerOrigin(issuer, allowInsecureLoopback === true);
+  const origin = issuerOrigin(issuer, allowInsecureLoopback === true, fetchImpl);
   if (typeof fetchImpl !== 'function') throw new TypeError('fetch must be a function.');
   const response = await fetchImpl(new URL('/freebird/key-history', origin), {
     method: 'GET', headers: { Accept: 'application/json' },
@@ -503,7 +516,7 @@ export async function fetchKeyHistory({
 export async function fetchTrustList({
   issuer, fetch: fetchImpl = globalThis.fetch, allowInsecureLoopback = false,
 } = {}) {
-  const origin = issuerOrigin(issuer, allowInsecureLoopback === true);
+  const origin = issuerOrigin(issuer, allowInsecureLoopback === true, fetchImpl);
   if (typeof fetchImpl !== 'function') throw new TypeError('fetch must be a function.');
   const signal = AbortSignal.timeout(TIMEOUT_MS);
   let response;

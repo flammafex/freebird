@@ -30,8 +30,9 @@ COPY demo/web/public ./public
 COPY demo/web/src ./src
 RUN npm run build
 
-# ---- Stage 3: runtime image (Ubuntu 24.04, the supported host OS) ----
-FROM ubuntu:24.04 AS runtime
+# ---- Stage 3: runtime image (Ubuntu 26.04, the supported host OS) ----
+# Its OpenSSL 3.5 provides the hybrid post-quantum TLS groups that the nginx template requires.
+FROM ubuntu:26.04 AS runtime
 ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update \
  && apt-get install -y --no-install-recommends nginx openssl ca-certificates \

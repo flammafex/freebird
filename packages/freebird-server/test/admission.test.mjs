@@ -178,3 +178,30 @@ test('network failures and timeouts are typed; upstream messages are dropped', a
     return true;
   });
 });
+
+test('the built-in fetch requires OpenSSL 3.5 or later for an HTTPS Issuer', async () => {
+  const { hasPostQuantumTls } = await import('../src/index.mjs');
+  for (const [version, expected] of [['3.0.13', false], ['3.4.1', false], ['3.5.0', true],
+    ['3.5.5', true], ['4.1.0', true], ['', false], [null, false]]) {
+    assert.equal(hasPostQuantumTls(version), expected, String(version));
+  }
+  const real = Object.getOwnPropertyDescriptor(process.versions, 'openssl');
+  const realFetch = globalThis.fetch;
+  let calls = 0;
+  globalThis.fetch = async () => { calls++; return Response.json({ admission: CODE }); };
+  try {
+    Object.defineProperty(process.versions, 'openssl', { ...real, value: '3.0.13' });
+    await assert.rejects(requestAdmission({ issuer: ISSUER, key: KEY }),
+      error => error instanceof TypeError && /OpenSSL 3\.5/.test(error.message) && !error.message.includes(KEY));
+    // A supplied fetch brings its own TLS, and loopback HTTP has none.
+    assert.equal(await requestAdmission({ issuer: ISSUER, key: KEY, fetch: globalThis.fetch.bind(null) }), CODE);
+    assert.equal(await requestAdmission({ issuer: 'http://127.0.0.1:8081', key: KEY,
+      allowInsecureLoopback: true }), CODE);
+    Object.defineProperty(process.versions, 'openssl', { ...real, value: '3.5.5' });
+    assert.equal(await requestAdmission({ issuer: ISSUER, key: KEY }), CODE);
+    assert.equal(calls, 3);
+  } finally {
+    Object.defineProperty(process.versions, 'openssl', real);
+    globalThis.fetch = realFetch;
+  }
+});

@@ -136,6 +136,33 @@ def main():
                 else:
                     raise RuntimeError("listener startup timed out")
 
+            # Both server blocks offer TLS 1.3 with hybrid post-quantum key exchange and 256-bit
+            # ciphers only, and prefer the ML-KEM-1024 hybrid when the client supports it.
+            def handshake(host, *options):
+                result = subprocess.run(
+                    ["openssl", "s_client", "-connect", f"127.0.0.1:{tls}", "-servername", host,
+                     "-CAfile", str(ca), "-verify_return_error", *options],
+                    input=b"", stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=15)
+                diagnostics.append(result.stderr)
+                negotiated = re.search(rb"^Negotiated TLS1\.3 group: (\S+)$", result.stdout, re.MULTILINE)
+                cipher = re.search(rb"^New, TLSv1\.3, Cipher is (\S+)$", result.stdout, re.MULTILINE)
+                if result.returncode != 0 or not negotiated or not cipher:
+                    return None
+                return negotiated.group(1).decode(), cipher.group(1).decode()
+
+            for host in ("issuer.test", "origin.test"):
+                require(handshake(host) == ("X25519MLKEM768", "TLS_AES_256_GCM_SHA384"),
+                        "default TLS handshake is not hybrid post-quantum")
+                require(handshake(host, "-groups", "X25519MLKEM768:SecP384r1MLKEM1024")
+                        == ("SecP384r1MLKEM1024", "TLS_AES_256_GCM_SHA384"),
+                        "ML-KEM-1024 hybrid not preferred")
+                require(handshake(host, "-ciphersuites", "TLS_CHACHA20_POLY1305_SHA256")
+                        == ("X25519MLKEM768", "TLS_CHACHA20_POLY1305_SHA256"), "ChaCha20 refused")
+                for refused in (["-groups", "X25519:secp256r1:secp384r1"], ["-tls1_2"],
+                                ["-ciphersuites", "TLS_AES_128_GCM_SHA256"]):
+                    require(handshake(host, *refused) is None, "classical or weaker TLS accepted")
+            print("deployment proxy TLS: hybrid post-quantum only, passed")
+
             def probe(host, path, expected, extra=(), data=None):
                 args = ["curl", "--silent", "--show-error", "--noproxy", "*",
                         "--cacert", ca, "--resolve", f"{host}:{tls}:127.0.0.1",

@@ -137,7 +137,7 @@ cargo clippy --locked --workspace --all-targets -- -D warnings
 python3 scripts/ci-static-checks.py
 ```
 
-The end-to-end scripts in `scripts/` need extra tools, such as nginx, Chrome, Node.js, or Go.
+The end-to-end scripts in `scripts/` need extra tools, such as nginx, Chrome, Node.js, or Go. The nginx drills need nginx, curl, and the `openssl` command built with OpenSSL 3.5 or later, because Freebird accepts only [hybrid post-quantum TLS](docs/post-quantum.md); the curl that ships with macOS lacks it, so put Homebrew's curl first on `PATH`.
 
 ## License
 

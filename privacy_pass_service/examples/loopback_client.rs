@@ -5,6 +5,7 @@ use freebird_common::privacy_pass::{
     build_authorization_header, Token, TokenChallenge, TokenRequest, TokenResponse,
 };
 use freebird_crypto::privacy_pass::PublicKey;
+use freebird_privacy_pass_service::tls;
 use reqwest::{header::HeaderMap, Client, Response, Url};
 use std::{
     io::Read,
@@ -190,23 +191,20 @@ async fn run() -> Result<()> {
         decoded.len() == 32 && Base64UrlUnpadded::encode_string(&decoded) == invitation,
         "invalid invitation"
     );
+    // Plain HTTP on loopback never uses this configuration, but the client requires one.
     let mut builder = Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(15));
+        .timeout(Duration::from_secs(15))
+        .use_preconfigured_tls(tls::client_config(None)?);
     if let Some((ca, ip)) = tls {
         let mut pem = Vec::new();
         std::fs::File::open(ca)?.take(65537).read_to_end(&mut pem)?;
         ensure!(pem.len() <= 65536, "CA file too large");
-        let certificates = reqwest::Certificate::from_pem_bundle(&pem)?;
-        ensure!(!certificates.is_empty(), "empty CA bundle");
+        let certificates = tls::certificates(&pem)?;
         builder = builder
-            .tls_built_in_root_certs(false)
-            .https_only(true)
-            .min_tls_version(reqwest::tls::Version::TLS_1_2);
-        for certificate in certificates {
-            builder = builder.add_root_certificate(certificate);
-        }
+            .use_preconfigured_tls(tls::client_config(Some(&certificates))?)
+            .https_only(true);
         for url in [&issuer, &origin] {
             builder = builder.resolve(
                 url.host_str().context("missing host")?,

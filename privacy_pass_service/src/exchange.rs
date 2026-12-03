@@ -392,9 +392,8 @@ impl SourceSettings {
                 !pem.is_empty()
                     && pem.len() <= MAX_CA_BYTES
                     && self.directory_url.starts_with("https://")
-                    // The rustls-backed from_pem constructor alone accepts arbitrary bytes.
                     // Require one certificate and let the actual follower TLS client check it.
-                    && reqwest::Certificate::from_pem_bundle(pem).is_ok_and(|certs| certs.len() == 1)
+                    && crate::tls::certificates(pem).is_ok_and(|certs| certs.len() == 1)
                     && Follower::new(&self.directory_url, &self.issuer_name, 0, Some(pem), None).is_ok()
             })
     }

@@ -1,0 +1,5 @@
+# actionlint 1.7.7 predates the ubuntu-26.04 runner label. CI pins Ubuntu 26.04 because its
+# OpenSSL 3.5 provides the hybrid post-quantum TLS groups that the nginx template requires.
+self-hosted-runner:
+  labels:
+    - ubuntu-26.04

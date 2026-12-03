@@ -43,7 +43,10 @@ curl --cacert freebird-eval-ca.pem \
 
 Most systems resolve `*.localhost` to the loopback address. If yours does
 not, add `--resolve issuer.localhost:8443:127.0.0.1` to `curl`, or add both
-names to `/etc/hosts`.
+names to `/etc/hosts`. The stack accepts only
+[hybrid post-quantum TLS](post-quantum.md), so use a curl built with OpenSSL
+3.5 or later. The curl that ships with macOS cannot connect; Homebrew's
+`curl` can.
 
 Create one invitation and spend it with the client inside the stack. The
 invitation file is a bearer secret, and the client consumes it:

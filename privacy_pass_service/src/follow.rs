@@ -344,11 +344,8 @@ impl Follower {
             // The client takes the port from the URL and ignores this one.
             builder = builder.resolve(host, SocketAddr::new(ip, 0));
         }
-        if let Some(pem) = ca_pem {
-            builder = builder.tls_built_in_root_certs(false).add_root_certificate(
-                reqwest::Certificate::from_pem(pem).context("invalid CA certificate")?,
-            );
-        }
+        let roots = ca_pem.map(crate::tls::certificates).transpose()?;
+        builder = builder.use_preconfigured_tls(crate::tls::client_config(roots.as_deref())?);
         Ok(Self {
             client: builder.build().context("cannot build directory client")?,
             url: url.to_owned(),

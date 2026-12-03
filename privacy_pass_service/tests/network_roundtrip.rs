@@ -115,6 +115,7 @@ async fn loopback_http_roundtrip_and_durable_single_use() {
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(10))
         .pool_max_idle_per_host(0)
+        .use_preconfigured_tls(freebird_privacy_pass_service::tls::client_config(None).unwrap())
         .build()
         .unwrap();
     let directory = client

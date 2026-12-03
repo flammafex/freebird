@@ -24,7 +24,7 @@ Freebird implements Privacy Pass, the IETF standard published as RFC 9576, 9577,
 
 **Run Freebird**
 
-- The [single-host deployment](deployment.md) sets up both servers, nginx, and systemd on one Ubuntu host, including key rotation.
+- The [single-host deployment](deployment.md) sets up both servers, nginx, and systemd on one Ubuntu 26.04 host, including key rotation.
 - [Backup and recovery](recovery.md) explains how to restore state without reopening spent tokens or invitations.
 - The [local runner](quick-start.md) runs both servers from source on loopback and walks through each command-line step.
 
@@ -33,4 +33,5 @@ Freebird implements Privacy Pass, the IETF standard published as RFC 9576, 9577,
 - The [protocol contract](protocol/contract.md) defines the exact wire formats, state rules, and optional features.
 - The [interoperability test plan](protocol/interop-test-plan.md) records the tests against independent implementations and their results.
 - The [roadmap](roadmap.md) lists the Internet-Drafts that Freebird implements and what may come next.
+- [Post-quantum readiness](post-quantum.md) lists Freebird's public-key cryptography, what a quantum computer could do to it, and the hybrid post-quantum TLS that every connection uses.
 - The [RFC fixture provenance](https://github.com/flammafex/freebird/blob/main/common/test-fixtures/privacy-pass/README.md) identifies the sources and hashes of the test vectors.
