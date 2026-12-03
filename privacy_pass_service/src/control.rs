@@ -821,14 +821,11 @@ fn validate_response(bytes: &[u8]) -> Option<&str> {
 /// Checks the reply format for the command so that unexpected responses are not displayed.
 fn valid_app_response(command: &AppCommand, bytes: &[u8]) -> bool {
     match command {
-        AppCommand::Add { .. } => {
-            bytes.len() == 51
-                && bytes.starts_with(b"ok fba_")
-                && bytes.ends_with(b"\n")
-                && bytes[7..50]
-                    .iter()
-                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
-        }
+        AppCommand::Add { name, .. } => std::str::from_utf8(bytes)
+            .ok()
+            .and_then(|text| text.strip_prefix("ok ")?.strip_suffix('\n'))
+            .and_then(crate::app_admission::parse_key)
+            .is_some_and(|(added, _)| added == *name),
         AppCommand::Revoke { .. } | AppCommand::Cap { .. } => bytes == b"ok\n",
         AppCommand::List => {
             let Ok(text) = std::str::from_utf8(bytes) else {
@@ -1411,7 +1408,7 @@ mod tests {
             valid_app_response(&add, reply.as_bytes()),
             "add reply shape"
         );
-        assert_eq!(reply.len(), 51);
+        assert_eq!(reply.len(), 57);
         assert!(run_app(&clients, add, now).is_none(), "active name refused");
         let revoke_missing = AppCommand::Revoke {
             name: "missing".to_owned(),
@@ -1468,15 +1465,22 @@ mod tests {
                 name: "x".to_owned(),
                 cap: 1
             },
-            format!("ok fba_{}\n", "A".repeat(43)).as_bytes()
+            format!("ok fba_x.{}\n", "A".repeat(43)).as_bytes()
         ));
-        assert!(!valid_app_response(
-            &AppCommand::Add {
-                name: "x".to_owned(),
-                cap: 1
-            },
-            format!("ok fba_{}\n", "A".repeat(42)).as_bytes()
-        ));
+        for reply in [
+            format!("ok fba_x.{}\n", "A".repeat(42)),
+            format!("ok fba_y.{}\n", "A".repeat(43)),
+            format!("ok fba_{}\n", "A".repeat(43)),
+            format!("ok fba_x.{}", "A".repeat(43)),
+        ] {
+            assert!(!valid_app_response(
+                &AppCommand::Add {
+                    name: "x".to_owned(),
+                    cap: 1
+                },
+                reply.as_bytes()
+            ));
+        }
     }
 
     #[tokio::test]
@@ -1520,7 +1524,7 @@ mod tests {
             None,
         ));
         let key = app_command(dir.path(), "app-add alpha 2\n").await.unwrap();
-        assert!(key.starts_with("ok fba_") && key.ends_with('\n') && key.len() == 51);
+        assert!(key.starts_with("ok fba_alpha.") && key.ends_with('\n') && key.len() == 57);
         assert_eq!(
             app_command(dir.path(), "app-add alpha 2\n").await,
             Err(APP_ERROR),

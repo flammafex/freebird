@@ -1,7 +1,13 @@
-//! An application server presents its own secret to obtain a single-use admission code.
+//! An application server proves that it holds its key to obtain a single-use admission code.
 //! Each application has a separate cap for each UTC day. Initializing the separate
 //! SQLite file enables application admission. If the database is rolled back, run
 //! offline recovery to revoke every application's key.
+//!
+//! The key never crosses the network. Each request carries an HMAC-SHA256 proof over the
+//! request, its time, and a fresh nonce, keyed by a value derived from the key, so recorded
+//! traffic reveals nothing that can be reused, even if its TLS were broken later. The Issuer
+//! stores that derived value, accepts a proof within `PROOF_WINDOW` seconds of its clock, and
+//! accepts each nonce once.
 //!
 //! When the Issuer serves type `0xDA7A`, an application can ask for a scoped code by sending
 //! one `Freebird-Scope` header. A scoped code buys one token for exactly that scope, so the
@@ -19,11 +25,13 @@ use axum::{
 };
 use base64ct::{Base64UrlUnpadded, Encoding};
 use freebird_common::privacy_pass::extensions::valid_scope;
+use hmac::{Hmac, Mac};
 use rusqlite::{
     params, Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior,
 };
 use sha2::{Digest, Sha256};
 use std::{
+    collections::HashMap,
     fs::{self, File, OpenOptions},
     io::ErrorKind,
     os::unix::fs::{OpenOptionsExt, PermissionsExt},
@@ -39,7 +47,19 @@ const MAX_CLIENTS: i64 = 256;
 const ISSUE_CAPACITY: usize = 2;
 pub const KEY_PREFIX: &str = "fba_";
 pub const MAX_DAILY_CAP: i64 = 100_000;
-const CLIENTS_SCHEMA: &str = "CREATE TABLE clients (name TEXT PRIMARY KEY NOT NULL CHECK(name GLOB '[a-z0-9]*' AND length(name) BETWEEN 1 AND 64 AND name NOT GLOB '*[^a-z0-9-]*'), key_hash BLOB UNIQUE NOT NULL CHECK(typeof(key_hash)='blob' AND length(key_hash)=32), daily_cap INTEGER NOT NULL CHECK(daily_cap BETWEEN 1 AND 100000), revoked INTEGER NOT NULL CHECK(revoked IN (0,1)))";
+/// How far a request's time may differ from the Issuer's clock, in seconds.
+pub const PROOF_WINDOW: u64 = 60;
+/// The `Authorization` scheme of a request proof.
+pub const PROOF_SCHEME: &str = "Freebird-App";
+/// The most nonces held for replay detection; a full table refuses new requests with 503.
+const MAX_NONCES: usize = 65_536;
+const MAC_KEY_LABEL: &[u8] = b"freebird-app-mac-v1";
+const REQUEST_LABEL: &[u8] = b"freebird-app-request-v1";
+/// Request headers that change a request's meaning. The proof covers them in this order.
+const SIGNED_HEADERS: [&str; 2] = ["freebird-scope", "freebird-expires"];
+const CLIENTS_SCHEMA: &str = "CREATE TABLE clients (name TEXT PRIMARY KEY NOT NULL CHECK(name GLOB '[a-z0-9]*' AND length(name) BETWEEN 1 AND 64 AND name NOT GLOB '*[^a-z0-9-]*'), mac_key BLOB NOT NULL CHECK(typeof(mac_key)='blob' AND length(mac_key)=32), daily_cap INTEGER NOT NULL CHECK(daily_cap BETWEEN 1 AND 100000), revoked INTEGER NOT NULL CHECK(revoked IN (0,1)))";
+
+type HmacSha256 = Hmac<Sha256>;
 // A `REFERENCES` clause would not enforce the link to `clients` unless SQLite foreign keys were enabled.
 const USAGE_SCHEMA: &str =
     "CREATE TABLE usage (name TEXT NOT NULL, day INTEGER NOT NULL, issued INTEGER NOT NULL, PRIMARY KEY(name, day))";
@@ -65,7 +85,174 @@ pub struct AppRow {
 /// Omits `Debug` to keep internal state out of debug output.
 pub struct AppClients {
     db: Mutex<Connection>,
+    /// Accepted proofs' application and nonce, until the time after which the proof expires.
+    nonces: Mutex<HashMap<(String, [u8; 16]), u64>>,
     _lock: File,
+}
+
+/// A parsed `Authorization: Freebird-App` value.
+struct Proof {
+    name: String,
+    time: u64,
+    nonce: [u8; 16],
+    mac: [u8; 32],
+}
+
+/// A request proof with the bytes that it covers, checked by [`AppClients::authenticate`].
+pub(crate) struct SignedRequest {
+    proof: Proof,
+    message: Vec<u8>,
+}
+
+impl SignedRequest {
+    /// Parses the proof and builds the covered bytes. A missing or malformed proof is
+    /// unauthorized; a repeated covered header is a bad request.
+    pub(crate) fn new(
+        headers: &HeaderMap,
+        method: &str,
+        path: &str,
+        body: &[u8],
+    ) -> std::result::Result<Self, Refusal> {
+        let proof = parse_proof(headers).ok_or(Refusal::Unauthorized)?;
+        let message = request_message(
+            &proof.name,
+            proof.time,
+            &proof.nonce,
+            method,
+            path,
+            headers,
+            body,
+        )
+        .ok_or(Refusal::BadRequest)?;
+        Ok(Self { proof, message })
+    }
+}
+
+/// Derives the value that the Issuer stores and that keys every request proof.
+fn mac_key(secret: &[u8; 32]) -> [u8; 32] {
+    let mut mac = <HmacSha256 as Mac>::new_from_slice(secret).expect("HMAC takes any key length");
+    mac.update(MAC_KEY_LABEL);
+    mac.finalize().into_bytes().into()
+}
+
+/// Splits a key, `fba_<name>.<43 base64url characters>`, into the application's name and its
+/// 32-byte secret. Noncanonical encodings are refused.
+pub fn parse_key(key: &str) -> Option<(String, [u8; 32])> {
+    let (name, secret) = key.strip_prefix(KEY_PREFIX)?.split_once('.')?;
+    if !valid_name(name) || secret.len() != 43 {
+        return None;
+    }
+    let raw: [u8; 32] = Base64UrlUnpadded::decode_vec(secret)
+        .ok()?
+        .try_into()
+        .ok()?;
+    (Base64UrlUnpadded::encode_string(&raw) == secret).then(|| (name.to_owned(), raw))
+}
+
+fn field(out: &mut Vec<u8>, value: &[u8]) -> Option<()> {
+    out.extend_from_slice(&u16::try_from(value.len()).ok()?.to_be_bytes());
+    out.extend_from_slice(value);
+    Some(())
+}
+
+/// The bytes that a proof covers:
+/// `"freebird-app-request-v1" || u16 len || name || u64 time || nonce[16] || u16 len || method ||
+/// u16 len || path || header(Freebird-Scope) || header(Freebird-Expires) || SHA-256(body)`, where
+/// `header(h)` is `0x00` if absent or `0x01 || u16 len || value`. Returns `None` if a covered
+/// header repeats or a field exceeds 65,535 bytes.
+fn request_message(
+    name: &str,
+    time: u64,
+    nonce: &[u8; 16],
+    method: &str,
+    path: &str,
+    headers: &HeaderMap,
+    body: &[u8],
+) -> Option<Vec<u8>> {
+    let mut out = REQUEST_LABEL.to_vec();
+    field(&mut out, name.as_bytes())?;
+    out.extend_from_slice(&time.to_be_bytes());
+    out.extend_from_slice(nonce);
+    field(&mut out, method.as_bytes())?;
+    field(&mut out, path.as_bytes())?;
+    for header in SIGNED_HEADERS {
+        let mut values = headers.get_all(header).iter();
+        match values.next() {
+            None => out.push(0),
+            Some(value) => {
+                if values.next().is_some() {
+                    return None;
+                }
+                out.push(1);
+                field(&mut out, value.as_bytes())?;
+            }
+        }
+    }
+    out.extend_from_slice(&Sha256::digest(body));
+    Some(out)
+}
+
+/// The `Authorization` value that proves possession of `key` for one request at Unix time
+/// `time`, with a fresh nonce. `headers` must hold the request's `Freebird-Scope` and
+/// `Freebird-Expires` headers, if any. The server package builds the same value in JavaScript.
+pub fn authorization(
+    key: &str,
+    method: &str,
+    path: &str,
+    headers: &HeaderMap,
+    body: &[u8],
+    time: u64,
+) -> Option<String> {
+    let (name, secret) = parse_key(key)?;
+    let nonce: [u8; 16] = random_secret().ok()?[..16].try_into().ok()?;
+    let message = request_message(&name, time, &nonce, method, path, headers, body)?;
+    let mut mac = <HmacSha256 as Mac>::new_from_slice(&mac_key(&secret)).ok()?;
+    mac.update(&message);
+    Some(format!(
+        "{PROOF_SCHEME} app=\"{name}\", time=\"{time}\", nonce=\"{}\", mac=\"{}\"",
+        Base64UrlUnpadded::encode_string(&nonce),
+        Base64UrlUnpadded::encode_string(&mac.finalize().into_bytes())
+    ))
+}
+
+fn canonical<const N: usize>(text: &str) -> Option<[u8; N]> {
+    let raw: [u8; N] = Base64UrlUnpadded::decode_vec(text).ok()?.try_into().ok()?;
+    (Base64UrlUnpadded::encode_string(&raw) == text).then_some(raw)
+}
+
+/// Accepts exactly one `Authorization: Freebird-App app="…", time="…", nonce="…", mac="…"`
+/// header, with the parameters in that order, a canonical decimal time, and canonical base64url.
+fn parse_proof(headers: &HeaderMap) -> Option<Proof> {
+    let mut values = headers.get_all(header::AUTHORIZATION).iter();
+    let value = values.next()?.to_str().ok()?;
+    if values.next().is_some() {
+        return None;
+    }
+    let mut parts = value.strip_prefix("Freebird-App ")?.split(", ");
+    let mut param = |key: &str| {
+        let part = parts.next()?;
+        part.strip_prefix(key)?
+            .strip_prefix("=\"")?
+            .strip_suffix('"')
+            .map(str::to_owned)
+    };
+    let (name, time, nonce, mac) = (
+        param("app")?,
+        param("time")?,
+        param("nonce")?,
+        param("mac")?,
+    );
+    if parts.next().is_some() || !valid_name(&name) {
+        return None;
+    }
+    let parsed: u64 = time.parse().ok()?;
+    (parsed.to_string() == time).then_some(())?;
+    Some(Proof {
+        name,
+        time: parsed,
+        nonce: canonical(&nonce)?,
+        mac: canonical(&mac)?,
+    })
 }
 
 /// Issues codes from the shared invitation store through an HTTP route.
@@ -147,6 +334,12 @@ fn require_table(db: &Connection, name: &str, sql: &str) -> Result<()> {
         [name],
         |r| r.get(0),
     )?;
+    // Stores from before request proofs kept SHA-256 hashes of bearer keys.
+    ensure!(
+        !found.contains("key_hash"),
+        "app admission state predates request proofs and cannot be migrated: move \
+         app-clients.sqlite aside, run init-issuer-app-admission, and add each application again"
+    );
     ensure!(found == sql, "invalid app admission schema");
     Ok(())
 }
@@ -211,20 +404,21 @@ fn day_of(now: i64) -> i64 {
 
 fn reserve_in(
     db: &mut Connection,
-    key_hash: &[u8; 32],
+    name: &str,
     now: i64,
 ) -> Result<std::result::Result<(), Refusal>> {
     let day = day_of(now);
     let tx = begin(db)?;
-    // Look up the SHA-256 digest in the index so that SQLite never compares the raw 256-bit key.
-    let client: Option<(String, i64)> = tx
+    // Recheck that the application is active, because it may have been revoked since its proof
+    // was checked.
+    let daily_cap: Option<i64> = tx
         .query_row(
-            "SELECT name, daily_cap FROM clients WHERE key_hash=?1 AND revoked=0",
-            params![key_hash.as_slice()],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            "SELECT daily_cap FROM clients WHERE name=?1 AND revoked=0",
+            [name],
+            |r| r.get(0),
         )
         .optional()?;
-    let Some((name, daily_cap)) = client else {
+    let Some(daily_cap) = daily_cap else {
         return Ok(Err(Refusal::Unauthorized));
     };
     let issued: i64 = tx
@@ -261,6 +455,7 @@ impl AppClients {
         let db = open_db(dir)?;
         Ok(Self {
             db: Mutex::new(db),
+            nonces: Mutex::new(HashMap::new()),
             _lock: lock,
         })
     }
@@ -280,7 +475,7 @@ impl AppClients {
             return Ok(None);
         }
         let raw = random_secret()?;
-        let key_hash: [u8; 32] = Sha256::digest(raw).into();
+        let stored = mac_key(&raw);
         let mut db = self.db()?;
         let tx = begin(&mut db)?;
         let existing: Option<i64> = tx
@@ -291,8 +486,8 @@ impl AppClients {
         let changed = match existing {
             Some(0) => return Ok(None),
             Some(_) => tx.execute(
-                "UPDATE clients SET key_hash=?2, daily_cap=?3, revoked=0 WHERE name=?1 AND revoked=1",
-                params![name, key_hash.as_slice(), daily_cap],
+                "UPDATE clients SET mac_key=?2, daily_cap=?3, revoked=0 WHERE name=?1 AND revoked=1",
+                params![name, stored.as_slice(), daily_cap],
             )?,
             None => {
                 let count: i64 = tx.query_row("SELECT count(*) FROM clients", [], |r| r.get(0))?;
@@ -300,15 +495,15 @@ impl AppClients {
                     return Ok(None);
                 }
                 tx.execute(
-                    "INSERT INTO clients(name,key_hash,daily_cap,revoked) VALUES(?1,?2,?3,0)",
-                    params![name, key_hash.as_slice(), daily_cap],
+                    "INSERT INTO clients(name,mac_key,daily_cap,revoked) VALUES(?1,?2,?3,0)",
+                    params![name, stored.as_slice(), daily_cap],
                 )?
             }
         };
         ensure!(changed == 1, "app admission update failed");
         tx.commit()?;
         Ok(Some(format!(
-            "{KEY_PREFIX}{}",
+            "{KEY_PREFIX}{name}.{}",
             Base64UrlUnpadded::encode_string(&raw)
         )))
     }
@@ -367,32 +562,58 @@ impl AppClients {
         Ok(())
     }
 
-    /// Charges one unit against the daily cap if the key belongs to an active application with quota left.
-    pub(crate) fn reserve(
-        &self,
-        key_hash: &[u8; 32],
-        now: i64,
-    ) -> std::result::Result<(), Refusal> {
+    /// Charges one unit against the daily cap if `name` is an active application with quota left.
+    pub(crate) fn reserve(&self, name: &str, now: i64) -> std::result::Result<(), Refusal> {
         let mut db = self.db().map_err(|_| Refusal::Unavailable)?;
-        match reserve_in(&mut db, key_hash, now) {
+        match reserve_in(&mut db, name, now) {
             Ok(outcome) => outcome,
             Err(_) => Err(Refusal::Unavailable),
         }
     }
 
-    /// Returns the name of the active application that holds `key_hash`.
-    pub(crate) fn authorize(&self, key_hash: &[u8; 32]) -> std::result::Result<String, Refusal> {
-        let db = self.db().map_err(|_| Refusal::Unavailable)?;
-        require_plain_schema(&db).map_err(|_| Refusal::Unavailable)?;
-        let name: Option<String> = db
-            .query_row(
-                "SELECT name FROM clients WHERE key_hash=?1 AND revoked=0",
-                [key_hash.as_slice()],
+    /// Checks a request proof and returns the application's name. The proof must come from an
+    /// active application, be within `PROOF_WINDOW` seconds of `now`, verify, and carry a nonce
+    /// that this process has not accepted. Nonces live in memory, so a restart forgets them;
+    /// replaying a proof then still requires reading it from TLS within its window.
+    pub(crate) fn authenticate(
+        &self,
+        request: &SignedRequest,
+        now: i64,
+    ) -> std::result::Result<String, Refusal> {
+        let now = u64::try_from(now).map_err(|_| Refusal::Unavailable)?;
+        let proof = &request.proof;
+        if proof.time.abs_diff(now) > PROOF_WINDOW {
+            return Err(Refusal::Unauthorized);
+        }
+        let stored: Option<Vec<u8>> = {
+            let db = self.db().map_err(|_| Refusal::Unavailable)?;
+            require_plain_schema(&db).map_err(|_| Refusal::Unavailable)?;
+            db.query_row(
+                "SELECT mac_key FROM clients WHERE name=?1 AND revoked=0",
+                [&proof.name],
                 |row| row.get(0),
             )
             .optional()
-            .map_err(|_| Refusal::Unavailable)?;
-        name.ok_or(Refusal::Unauthorized)
+            .map_err(|_| Refusal::Unavailable)?
+        };
+        let stored = stored.ok_or(Refusal::Unauthorized)?;
+        let mut mac =
+            <HmacSha256 as Mac>::new_from_slice(&stored).map_err(|_| Refusal::Unavailable)?;
+        mac.update(&request.message);
+        // A constant-time comparison.
+        mac.verify_slice(&proof.mac)
+            .map_err(|_| Refusal::Unauthorized)?;
+        let mut nonces = self.nonces.lock().map_err(|_| Refusal::Unavailable)?;
+        nonces.retain(|_, until| *until >= now);
+        let entry = (proof.name.clone(), proof.nonce);
+        if nonces.contains_key(&entry) {
+            return Err(Refusal::Unauthorized);
+        }
+        if nonces.len() >= MAX_NONCES {
+            return Err(Refusal::Unavailable);
+        }
+        nonces.insert(entry, proof.time.max(now) + PROOF_WINDOW);
+        Ok(proof.name.clone())
     }
 
     /// Reports whether `name` is a registered, non-revoked application.
@@ -432,21 +653,21 @@ impl AppAdmission {
     /// Commits the charge to the quota before provisioning a code, so a provisioning failure leaves the unit spent.
     fn issue(
         &self,
-        key_hash: &[u8; 32],
+        name: &str,
         scope: Option<&[u8]>,
         now: i64,
     ) -> std::result::Result<String, Refusal> {
-        self.issue_for(key_hash, scope, None, now)
+        self.issue_for(name, scope, None, now)
     }
 
     fn issue_for(
         &self,
-        key_hash: &[u8; 32],
+        name: &str,
         scope: Option<&[u8]>,
         expires: Option<u64>,
         now: i64,
     ) -> std::result::Result<String, Refusal> {
-        self.clients.reserve(key_hash, now)?;
+        self.clients.reserve(name, now)?;
         match (scope, expires) {
             (None, _) => self.admission.provision(now),
             (Some(scope), None) => self.admission.provision_scoped(now, scope),
@@ -458,35 +679,21 @@ impl AppAdmission {
     }
 }
 
+pub(crate) const ADMISSION_PATH: &str = "/freebird/app/admission";
+
 pub fn router(app: Arc<AppAdmission>) -> Router {
     Router::new()
-        .route("/freebird/app/admission", post(admission))
+        .route(ADMISSION_PATH, post(admission))
         .with_state(app)
 }
 
-fn unauthorized() -> Response {
+pub(crate) fn unauthorized() -> Response {
     let mut response = no_store(StatusCode::UNAUTHORIZED);
+    response.headers_mut().insert(
+        header::WWW_AUTHENTICATE,
+        HeaderValue::from_static(PROOF_SCHEME),
+    );
     response
-        .headers_mut()
-        .insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
-    response
-}
-
-/// Accepts one `Authorization: Bearer fba_<43 base64url>` header and returns the decoded key.
-/// Any other scheme spelling, duplicate header, or noncanonical encoding returns `None`.
-pub(crate) fn bearer_key(headers: &HeaderMap) -> Option<[u8; 32]> {
-    let mut values = headers.get_all(header::AUTHORIZATION).iter();
-    let value = values.next()?.to_str().ok()?;
-    if values.next().is_some() {
-        return None;
-    }
-    let token = value.strip_prefix("Bearer ")?.strip_prefix(KEY_PREFIX)?;
-    if token.len() != 43 {
-        return None;
-    }
-    let raw: [u8; 32] = Base64UrlUnpadded::decode_vec(token).ok()?.try_into().ok()?;
-    // Re-encode the key to reject alternate spellings of the same bytes.
-    (Base64UrlUnpadded::encode_string(&raw) == token).then_some(raw)
 }
 
 /// Reads the optional `Freebird-Scope` header. One valid scope of 1 to 128 visible ASCII
@@ -639,10 +846,11 @@ async fn admission_with_clock(
     if to_bytes(body, 0).await.is_err() {
         return no_store(StatusCode::BAD_REQUEST);
     }
-    let Some(secret) = bearer_key(&parts.headers) else {
-        return unauthorized();
+    let signed = match SignedRequest::new(&parts.headers, "POST", ADMISSION_PATH, &[]) {
+        Ok(signed) => signed,
+        Err(Refusal::BadRequest) => return no_store(StatusCode::BAD_REQUEST),
+        Err(_) => return unauthorized(),
     };
-    let key_hash: [u8; 32] = Sha256::digest(secret).into();
     // Refuse a scope that is malformed or not served by this Issuer before the credential
     // lookup, because that lookup also charges the quota.
     let scope = match requested_scope(&parts.headers) {
@@ -665,6 +873,7 @@ async fn admission_with_clock(
     let result = tokio::task::spawn_blocking(move || {
         let _permit = permit;
         let now = clock().ok_or(Refusal::Unavailable)?;
+        let name = app.clients.authenticate(&signed, now)?;
         let expires = match scope {
             Some(_) => scoped_expiry(
                 u64::try_from(now).map_err(|_| Refusal::Unavailable)?,
@@ -675,8 +884,8 @@ async fn admission_with_clock(
             None => None,
         };
         let code = match expires {
-            Some(_) => app.issue_for(&key_hash, scope.as_deref(), expires, now)?,
-            None => app.issue(&key_hash, scope.as_deref(), now)?,
+            Some(_) => app.issue_for(&name, scope.as_deref(), expires, now)?,
+            None => app.issue(&name, scope.as_deref(), now)?,
         };
         Ok((code, scope, expires))
     })
@@ -736,19 +945,11 @@ mod tests {
         (dir, Arc::new(AppAdmission::new(clients, admission)))
     }
 
-    fn key_for(raw: &[u8; 32]) -> String {
-        format!("{KEY_PREFIX}{}", Base64UrlUnpadded::encode_string(raw))
-    }
-
-    fn raw_of(key: &str) -> [u8; 32] {
-        Base64UrlUnpadded::decode_vec(&key[KEY_PREFIX.len()..])
-            .unwrap()
-            .try_into()
-            .unwrap()
-    }
-
-    fn digest(key: &str) -> [u8; 32] {
-        Sha256::digest(raw_of(key)).into()
+    fn key_for(name: &str, raw: &[u8; 32]) -> String {
+        format!(
+            "{KEY_PREFIX}{name}.{}",
+            Base64UrlUnpadded::encode_string(raw)
+        )
     }
 
     fn post(authorization: Option<&str>) -> Request {
@@ -759,8 +960,37 @@ mod tests {
         builder.body(Body::empty()).unwrap()
     }
 
-    fn bearer(key: &str) -> String {
-        format!("Bearer {key}")
+    /// A proof for an empty admission request without covered headers, at the real clock.
+    fn proof(key: &str) -> String {
+        authorization(
+            key,
+            "POST",
+            PATH,
+            &HeaderMap::new(),
+            &[],
+            now_seconds().unwrap() as u64,
+        )
+        .unwrap()
+    }
+
+    /// Adds a proof over the request's first scope and expiry, at `time`. A repeated header is
+    /// left uncovered, because the Issuer refuses such requests with 400 before checking proofs.
+    fn sign(mut request: Request, key: &str, time: i64) -> Request {
+        let mut covered = HeaderMap::new();
+        for name in SIGNED_HEADERS {
+            if let Some(value) = request.headers().get(name) {
+                covered.insert(name, value.clone());
+            }
+        }
+        let value = authorization(key, "POST", PATH, &covered, &[], time as u64).unwrap();
+        request
+            .headers_mut()
+            .insert(header::AUTHORIZATION, value.parse().unwrap());
+        request
+    }
+
+    fn signed_post(key: &str) -> Request {
+        sign(post(None), key, now_seconds().unwrap())
     }
 
     async fn body_code(response: Response) -> String {
@@ -851,7 +1081,7 @@ mod tests {
             for index in 0..MAX_CLIENTS {
                 let hash: [u8; 32] = Sha256::digest(index.to_le_bytes()).into();
                 tx.execute(
-                    "INSERT INTO clients(name,key_hash,daily_cap,revoked) VALUES(?1,?2,1,1)",
+                    "INSERT INTO clients(name,mac_key,daily_cap,revoked) VALUES(?1,?2,1,1)",
                     params![format!("c{index}"), hash.as_slice()],
                 )
                 .unwrap();
@@ -867,29 +1097,29 @@ mod tests {
     fn quota_is_per_app_per_utc_day_and_old_usage_is_pruned() {
         let _spawn_guard = crate::SPAWN_LOCK.blocking_read();
         let (_dir, app) = fixture();
-        let key = app.clients.add("alpha", 2).unwrap().unwrap();
-        let hash = digest(&key);
+        app.clients.add("alpha", 2).unwrap().unwrap();
+        let hash = "alpha";
         let day = NOW;
-        let first = app.issue(&hash, None, day + 10).unwrap();
+        let first = app.issue(hash, None, day + 10).unwrap();
         assert_eq!(first.len(), 43);
         assert!(app.admission.consume(&first, day + 10).unwrap());
-        let second = app.issue(&hash, None, day + 20).unwrap();
+        let second = app.issue(hash, None, day + 20).unwrap();
         assert_ne!(first, second);
         assert!(app.admission.consume(&second, day + 20).unwrap());
         assert_eq!(
-            app.issue(&hash, None, day + 30),
+            app.issue(hash, None, day + 30),
             Err(Refusal::Capped {
                 retry_after: DAY - 30
             })
         );
         assert_eq!(
-            app.issue(&hash, None, day + DAY - 1),
+            app.issue(hash, None, day + DAY - 1),
             Err(Refusal::Capped { retry_after: 1 })
         );
-        let next = app.issue(&hash, None, day + DAY).unwrap();
+        let next = app.issue(hash, None, day + DAY).unwrap();
         assert!(app.admission.consume(&next, day + DAY).unwrap());
         // On day 20003, pruning removes usage from day 20000 because it is more than two days old.
-        app.issue(&hash, None, day + 3 * DAY).unwrap();
+        app.issue(hash, None, day + 3 * DAY).unwrap();
         let rows: Vec<i64> = {
             let db = app.clients.db().unwrap();
             let mut statement = db.prepare("SELECT day FROM usage ORDER BY day").unwrap();
@@ -901,15 +1131,31 @@ mod tests {
         };
         assert_eq!(rows, vec![day_of(day) + 1, day_of(day) + 3]);
         assert_eq!(
-            app.clients.reserve(&[9; 32], day),
+            app.clients.reserve("missing", day),
             Err(Refusal::Unauthorized)
         );
     }
 
     #[test]
-    fn bearer_key_must_be_one_exact_canonical_key() {
+    fn keys_and_proofs_must_be_exact_and_canonical() {
         let raw = [7u8; 32];
-        let key = key_for(&raw);
+        let key = key_for("alpha", &raw);
+        assert_eq!(parse_key(&key), Some(("alpha".to_owned(), raw)));
+        let secret = &key["fba_alpha.".len()..];
+        let other_last = if secret.ends_with('B') { 'C' } else { 'B' };
+        for invalid in [
+            format!("fba_{secret}"),
+            format!("fba_Alpha.{secret}"),
+            format!("fba_.{secret}"),
+            format!("fbb_alpha.{secret}"),
+            format!("fba_alpha.{}", &secret[..42]),
+            format!("fba_alpha.{}{other_last}", &secret[..42]),
+            format!("fba_alpha.{secret}A"),
+            format!("fba_alpha:{secret}"),
+        ] {
+            assert_eq!(parse_key(&invalid), None, "{invalid}");
+        }
+
         let headers = |values: &[&str]| {
             let mut map = HeaderMap::new();
             for value in values {
@@ -917,33 +1163,152 @@ mod tests {
             }
             map
         };
-        assert_eq!(bearer_key(&headers(&[&bearer(&key)])), Some(raw));
-        let token = &key[KEY_PREFIX.len()..];
-        let other_last = if token.ends_with('B') { 'C' } else { 'B' };
-        let noncanonical = format!("{}{other_last}", &token[..42]);
-        for value in [
-            key.clone(),
-            format!("Basic {key}"),
-            format!("bearer {key}"),
-            format!("Bearer  {key}"),
-            format!("Bearer {key} "),
-            format!("Bearer {}", &key[..key.len() - 1]),
-            format!("Bearer {key}A"),
-            format!("Bearer fbb_{token}"),
-            format!("Bearer fba_{}+", &token[..42]),
-            format!("Bearer fba_{}/", &token[..42]),
-            format!("Bearer fba_{}=", &token[..42]),
-            format!("Bearer fba_{noncanonical}"),
-            format!("Bearer fba_{}é", &token[..41]),
-        ] {
-            assert_eq!(bearer_key(&headers(&[&value])), None, "{value}");
-        }
-        assert_eq!(bearer_key(&headers(&[])), None);
+        let valid =
+            authorization(&key, "POST", PATH, &HeaderMap::new(), &[], 1_700_000_000).unwrap();
+        let parsed = parse_proof(&headers(&[&valid])).unwrap();
         assert_eq!(
-            bearer_key(&headers(&[&bearer(&key), &bearer(&key)])),
-            None,
+            (parsed.name.as_str(), parsed.time),
+            ("alpha", 1_700_000_000)
+        );
+        let (nonce, mac) = (
+            Base64UrlUnpadded::encode_string(&parsed.nonce),
+            Base64UrlUnpadded::encode_string(&parsed.mac),
+        );
+        let field = |app: &str, time: &str, nonce: &str, mac: &str| {
+            format!("Freebird-App app=\"{app}\", time=\"{time}\", nonce=\"{nonce}\", mac=\"{mac}\"")
+        };
+        assert_eq!(valid, field("alpha", "1700000000", &nonce, &mac));
+        for value in [
+            format!("Bearer {key}"),
+            key.clone(),
+            field("Alpha", "1700000000", &nonce, &mac),
+            field("alpha", "01700000000", &nonce, &mac),
+            field("alpha", "+1700000000", &nonce, &mac),
+            field("alpha", "18446744073709551616", &nonce, &mac),
+            field("alpha", "1700000000", &nonce[..21], &mac),
+            field("alpha", "1700000000", &format!("{nonce}="), &mac),
+            field("alpha", "1700000000", &nonce, &mac[..42]),
+            valid.replace("Freebird-App ", "freebird-app "),
+            valid.replace(", ", ","),
+            valid.replacen("app=", "name=", 1),
+            format!("{valid}, extra=\"1\""),
+            format!("{valid} "),
+            format!(
+                "Freebird-App time=\"1700000000\", app=\"alpha\", nonce=\"{nonce}\", mac=\"{mac}\""
+            ),
+        ] {
+            assert!(parse_proof(&headers(&[&value])).is_none(), "{value}");
+        }
+        assert!(parse_proof(&headers(&[])).is_none());
+        assert!(
+            parse_proof(&headers(&[&valid, &valid])).is_none(),
             "duplicate Authorization headers must be refused"
         );
+    }
+
+    #[test]
+    fn proofs_are_bound_to_the_request_fresh_and_accepted_once() {
+        let _spawn_guard = crate::SPAWN_LOCK.blocking_read();
+        let (_dir, app) = fixture();
+        let key = app.clients.add("alpha", 5).unwrap().unwrap();
+        let other = app.clients.add("beta", 5).unwrap().unwrap();
+        let now = NOW as u64;
+        let scoped = || {
+            let mut map = HeaderMap::new();
+            map.insert("freebird-scope", HeaderValue::from_static("ballot:1"));
+            map
+        };
+        let request = |authorization: &str, headers: HeaderMap, path: &str, body: &[u8]| {
+            let mut headers = headers;
+            headers.insert(header::AUTHORIZATION, authorization.parse().unwrap());
+            SignedRequest::new(&headers, "POST", path, body)
+        };
+        let check = |authorization: &str, headers: HeaderMap, path: &str, body: &[u8], at: u64| {
+            app.clients
+                .authenticate(&request(authorization, headers, path, body)?, at as i64)
+        };
+        let value = authorization(&key, "POST", PATH, &scoped(), b"", now).unwrap();
+        assert_eq!(
+            check(&value, scoped(), PATH, b"", now),
+            Ok("alpha".to_owned())
+        );
+        // The same proof is accepted once.
+        assert_eq!(
+            check(&value, scoped(), PATH, b"", now),
+            Err(Refusal::Unauthorized)
+        );
+        // A proof covers the scope, the path, the body, and the application's own key.
+        let value = authorization(&key, "POST", PATH, &scoped(), b"", now).unwrap();
+        for (headers, path, body) in [
+            (HeaderMap::new(), PATH, &b""[..]),
+            (scoped(), "/freebird/app/reverse", &b""[..]),
+            (scoped(), PATH, &b"x"[..]),
+        ] {
+            assert_eq!(
+                check(&value, headers, path, body, now),
+                Err(Refusal::Unauthorized)
+            );
+        }
+        let forged = value.replace("app=\"alpha\"", "app=\"beta\"");
+        assert_eq!(
+            check(&forged, scoped(), PATH, b"", now),
+            Err(Refusal::Unauthorized)
+        );
+        let unknown = key_for("gamma", &[9; 32]);
+        let wrong = key_for("alpha", &[9; 32]);
+        for key in [&unknown, &wrong] {
+            let value = authorization(key, "POST", PATH, &scoped(), b"", now).unwrap();
+            assert_eq!(
+                check(&value, scoped(), PATH, b"", now),
+                Err(Refusal::Unauthorized)
+            );
+        }
+        // The proof's time must be within the window of the Issuer's clock.
+        for (time, accepted) in [
+            (now - PROOF_WINDOW, true),
+            (now + PROOF_WINDOW, true),
+            (now - PROOF_WINDOW - 1, false),
+            (now + PROOF_WINDOW + 1, false),
+        ] {
+            let value = authorization(&other, "POST", PATH, &scoped(), b"", time).unwrap();
+            assert_eq!(
+                check(&value, scoped(), PATH, b"", now).is_ok(),
+                accepted,
+                "{time}"
+            );
+        }
+        // A repeated covered header is a bad request.
+        let mut repeated = scoped();
+        repeated.append("freebird-scope", HeaderValue::from_static("ballot:2"));
+        assert!(matches!(
+            request(&value, repeated, PATH, b""),
+            Err(Refusal::BadRequest)
+        ));
+        // A revoked application's proofs are refused.
+        assert!(app.clients.revoke("alpha").unwrap());
+        let value = authorization(&key, "POST", PATH, &scoped(), b"", now).unwrap();
+        assert_eq!(
+            check(&value, scoped(), PATH, b"", now),
+            Err(Refusal::Unauthorized)
+        );
+        // Accepted nonces are forgotten once their proofs expire.
+        let late = now + 3 * PROOF_WINDOW;
+        let value = authorization(&other, "POST", PATH, &scoped(), b"", late).unwrap();
+        assert!(check(&value, scoped(), PATH, b"", late).is_ok());
+        assert_eq!(app.clients.nonces.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn stores_with_bearer_key_hashes_are_refused_without_migration() {
+        let _spawn_guard = crate::SPAWN_LOCK.blocking_read();
+        let dir = tempfile::tempdir().unwrap();
+        initialize(dir.path()).unwrap();
+        Connection::open(dir.path().join(DB))
+            .unwrap()
+            .execute_batch("ALTER TABLE clients RENAME COLUMN mac_key TO key_hash")
+            .unwrap();
+        let error = AppClients::open(dir.path()).err().unwrap().to_string();
+        assert!(error.contains("cannot be migrated"), "{error}");
     }
 
     #[tokio::test]
@@ -951,12 +1316,13 @@ mod tests {
         let _spawn_guard = crate::SPAWN_LOCK.read().await;
         let (_dir, app) = fixture();
         let key = app.clients.add("alpha", 5).unwrap().unwrap();
-        let response = admission(State(app.clone()), post(Some(&bearer(&key)))).await;
+        assert!(key.starts_with("fba_alpha.") && parse_key(&key).is_some());
+        let response = admission(State(app.clone()), signed_post(&key)).await;
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
         let code = body_code(response).await;
         assert_eq!(code.len(), 43);
-        let response = admission(State(app.clone()), post(Some(&bearer(&key)))).await;
+        let response = admission(State(app.clone()), signed_post(&key)).await;
         let second = body_code(response).await;
         assert_ne!(code, second);
         let now = now_seconds().unwrap();
@@ -964,22 +1330,38 @@ mod tests {
         assert!(!app.admission.consume(&code, now).unwrap());
         assert!(app.admission.consume(&second, now).unwrap());
 
-        let unknown = key_for(&[9; 32]);
+        let unknown = key_for("alpha", &[9; 32]);
+        let truncated = proof(&key);
         for value in [
             None,
-            Some(bearer(&unknown)),
-            Some(bearer(&key[..key.len() - 1])),
+            Some(proof(&unknown)),
+            Some(truncated[..truncated.len() - 2].to_owned() + "\""),
+            Some(format!("Bearer {key}")),
             Some(key.clone()),
         ] {
             let response = admission(State(app.clone()), post(value.as_deref())).await;
             assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
-            assert_eq!(response.headers()[header::WWW_AUTHENTICATE], "Bearer");
+            assert_eq!(response.headers()[header::WWW_AUTHENTICATE], "Freebird-App");
             assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
         }
-        let mut duplicated = post(Some(&bearer(&key)));
+        // A replayed proof is refused.
+        let replayed = proof(&key);
+        assert_eq!(
+            admission(State(app.clone()), post(Some(&replayed)))
+                .await
+                .status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            admission(State(app.clone()), post(Some(&replayed)))
+                .await
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+        let mut duplicated = signed_post(&key);
         duplicated
             .headers_mut()
-            .append(header::AUTHORIZATION, bearer(&key).parse().unwrap());
+            .append(header::AUTHORIZATION, proof(&key).parse().unwrap());
         assert_eq!(
             admission(State(app.clone()), duplicated).await.status(),
             StatusCode::UNAUTHORIZED
@@ -987,7 +1369,7 @@ mod tests {
         let with_body = Request::builder()
             .method(Method::POST)
             .uri(PATH)
-            .header(header::AUTHORIZATION, bearer(&key))
+            .header(header::AUTHORIZATION, proof(&key))
             .body(Body::from("x"))
             .unwrap();
         assert_eq!(
@@ -995,26 +1377,30 @@ mod tests {
             StatusCode::BAD_REQUEST
         );
         // Refused requests leave the quota unchanged.
-        assert_eq!(list(&app)[0].2, 2);
+        assert_eq!(list(&app)[0].2, 3);
 
         assert!(app.clients.revoke("alpha").unwrap());
         assert!(!app.clients.revoke("missing").unwrap());
         assert_eq!(
-            admission(State(app.clone()), post(Some(&bearer(&key))))
+            admission(State(app.clone()), signed_post(&key))
                 .await
                 .status(),
             StatusCode::UNAUTHORIZED
         );
     }
 
-    fn scoped_post(key: &str, scopes: &[&str]) -> Request {
-        let mut request = post(Some(&bearer(key)));
+    fn scoped(scopes: &[&str]) -> Request {
+        let mut request = post(None);
         for scope in scopes {
             request
                 .headers_mut()
                 .append("freebird-scope", scope.parse().unwrap());
         }
         request
+    }
+
+    fn scoped_post(key: &str, scopes: &[&str]) -> Request {
+        sign(scoped(scopes), key, now_seconds().unwrap())
     }
 
     #[tokio::test]
@@ -1058,12 +1444,13 @@ mod tests {
             vec![(NOW + 7201).to_string()],
             vec![(NOW + 7200).to_string(), (NOW + 7200).to_string()],
         ] {
-            let mut request = scoped_post(&key, &["ballot:1"]);
+            let mut request = scoped(&["ballot:1"]);
             for value in headers {
                 request
                     .headers_mut()
                     .append("freebird-expires", value.parse().unwrap());
             }
+            let request = sign(request, &key, now);
             assert_eq!(
                 admission_with_clock(app.clone(), request, move || Some(now))
                     .await
@@ -1073,12 +1460,13 @@ mod tests {
         }
         assert_eq!(app.clients.list(now).unwrap()[0].issued, 0);
         for explicit in [None, Some(default)] {
-            let mut request = scoped_post(&key, &["ballot:1"]);
+            let mut request = scoped(&["ballot:1"]);
             if let Some(expires) = explicit {
                 request
                     .headers_mut()
                     .insert("freebird-expires", expires.to_string().parse().unwrap());
             }
+            let request = sign(request, &key, now);
             let response = admission_with_clock(app.clone(), request, move || Some(now)).await;
             assert_eq!(response.status(), StatusCode::OK);
             let value: serde_json::Value =
@@ -1099,20 +1487,22 @@ mod tests {
         let off = Arc::new(
             AppAdmission::new(app.clients.clone(), app.admission.clone()).with_scopes(true),
         );
-        let mut request = scoped_post(&key, &["ballot:1"]);
+        let mut request = scoped(&["ballot:1"]);
         request
             .headers_mut()
             .insert("freebird-expires", default.to_string().parse().unwrap());
+        let request = sign(request, &key, now);
         assert_eq!(
             admission_with_clock(off, request, move || Some(now))
                 .await
                 .status(),
             StatusCode::BAD_REQUEST
         );
-        let mut request = post(Some(&bearer(&key)));
+        let mut request = post(None);
         request
             .headers_mut()
             .insert("freebird-expires", default.to_string().parse().unwrap());
+        let request = sign(request, &key, now);
         assert_eq!(
             admission_with_clock(app.clone(), request, move || Some(now))
                 .await
@@ -1163,13 +1553,13 @@ mod tests {
         // credentials are looked up, since that lookup charges the quota.
         let response = admission(
             State(app.clone()),
-            scoped_post(&key_for(&[9; 32]), &["ballot:1"]),
+            scoped_post(&key_for("alpha", &[9; 32]), &["ballot:1"]),
         )
         .await;
         assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
         assert_eq!(list(&app)[0].2, 1);
         // Unscoped requests still get unscoped codes.
-        let code = body_code(admission(State(app.clone()), post(Some(&bearer(&key)))).await).await;
+        let code = body_code(admission(State(app.clone()), signed_post(&key)).await).await;
         assert!(app.admission.consume(&code, now).unwrap());
     }
 
@@ -1185,16 +1575,16 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(
-            admission(State(app.clone()), post(Some(&bearer(&key))))
+            admission(State(app.clone()), signed_post(&key))
                 .await
                 .status(),
             StatusCode::TOO_MANY_REQUESTS
         );
         drop(permits);
         assert_eq!(list(&app)[0].2, 0, "busy refusal must not spend quota");
-        let response = admission(State(app.clone()), post(Some(&bearer(&key)))).await;
+        let response = admission(State(app.clone()), signed_post(&key)).await;
         assert_eq!(response.status(), StatusCode::OK);
-        let response = admission(State(app.clone()), post(Some(&bearer(&key)))).await;
+        let response = admission(State(app.clone()), signed_post(&key)).await;
         assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
         let retry: i64 = response.headers()[header::RETRY_AFTER]
             .to_str()
@@ -1214,7 +1604,7 @@ mod tests {
         db.execute_batch("CREATE VIEW extra AS SELECT * FROM invitations")
             .unwrap();
         assert_eq!(
-            admission(State(app.clone()), post(Some(&bearer(&key))))
+            admission(State(app.clone()), signed_post(&key))
                 .await
                 .status(),
             StatusCode::SERVICE_UNAVAILABLE
@@ -1222,7 +1612,7 @@ mod tests {
         db.execute_batch("DROP VIEW extra").unwrap();
         assert_eq!(list(&app)[0].2, 1, "failed provisioning burns the unit");
         assert_eq!(
-            admission(State(app.clone()), post(Some(&bearer(&key))))
+            admission(State(app.clone()), signed_post(&key))
                 .await
                 .status(),
             StatusCode::TOO_MANY_REQUESTS
@@ -1240,7 +1630,7 @@ mod tests {
             "active name"
         );
         assert_eq!(
-            admission(State(app.clone()), post(Some(&bearer(&old))))
+            admission(State(app.clone()), signed_post(&old))
                 .await
                 .status(),
             StatusCode::OK
@@ -1255,7 +1645,7 @@ mod tests {
         );
         for key in [&old, &other] {
             assert_eq!(
-                admission(State(app.clone()), post(Some(&bearer(key))))
+                admission(State(app.clone()), signed_post(key))
                     .await
                     .status(),
                 StatusCode::UNAUTHORIZED
@@ -1264,13 +1654,13 @@ mod tests {
         let fresh = app.clients.add("alpha", 3).unwrap().unwrap();
         assert_ne!(fresh, old);
         assert_eq!(
-            admission(State(app.clone()), post(Some(&bearer(&fresh))))
+            admission(State(app.clone()), signed_post(&fresh))
                 .await
                 .status(),
             StatusCode::OK
         );
         assert_eq!(
-            admission(State(app.clone()), post(Some(&bearer(&old))))
+            admission(State(app.clone()), signed_post(&old))
                 .await
                 .status(),
             StatusCode::UNAUTHORIZED
@@ -1313,7 +1703,7 @@ mod tests {
                             .method(method)
                             .uri(PATH)
                             .header(header::ORIGIN, origin)
-                            .header(header::AUTHORIZATION, bearer(&key))
+                            .header(header::AUTHORIZATION, proof(&key))
                             .body(Body::empty())
                             .unwrap(),
                     )
@@ -1331,7 +1721,7 @@ mod tests {
                         .method(Method::POST)
                         .uri(PATH)
                         .header(header::ORIGIN, origin)
-                        .header(header::AUTHORIZATION, bearer(&key))
+                        .header(header::AUTHORIZATION, proof(&key))
                         .body(Body::empty())
                         .unwrap(),
                 )
@@ -1344,7 +1734,7 @@ mod tests {
             assert!(!response.headers().contains_key(header::VARY));
         }
         // Omitting the application route leaves the endpoint unrouted, so requests return HTTP 404.
-        let response = plain.clone().call(post(Some(&bearer(&key)))).await.unwrap();
+        let response = plain.clone().call(signed_post(&key)).await.unwrap();
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
     }
 

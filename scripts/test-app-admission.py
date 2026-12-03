@@ -14,7 +14,9 @@ import subprocess
 import tempfile
 import time
 
-KEY = re.compile(rb"fba_[A-Za-z0-9_-]{43}\n")
+from freebird_app_proof import KEY_BYTES, app_authorization
+
+KEY = re.compile(KEY_BYTES.pattern + rb"\n")
 CODE = re.compile(r"[A-Za-z0-9_-]{43}")
 
 
@@ -56,7 +58,8 @@ def main():
             conn.close()
 
     def admit(number, key, origin=None, body=b""):
-        headers = {"Authorization": f"Bearer {key.decode()}"}
+        # The proof covers an empty body, so a request with a body is refused for that first.
+        headers = {"Authorization": app_authorization(key, "/freebird/app/admission")}
         if origin is not None:
             headers["Origin"] = origin
         return request(number, "POST", headers, body)
@@ -138,16 +141,25 @@ def main():
 
             phase = "admission"
             status, headers, _ = request(number, "POST")
-            require(status == 401 and headers.get("www-authenticate") == "Bearer",
+            require(status == 401 and headers.get("www-authenticate") == "Freebird-App",
                     "missing credentials must be refused")
-            status, _, _ = admit(number, b"fba_" + b"A" * 43)
+            status, _, _ = admit(number, b"fba_clienta." + b"A" * 43)
             require(status == 401, "unknown key must be refused")
-            status, _, _ = admit(number, key_a[:-1])
-            require(status == 401, "truncated key must be refused")
+            status, _, _ = admit(number, b"fba_missing." + key_a[-43:])
+            require(status == 401, "unknown application must be refused")
+            status, _, _ = request(number, "POST", {"Authorization": f"Bearer {key_a.decode()}"})
+            require(status == 401, "a bearer key must be refused")
+            stale = app_authorization(key_a, "/freebird/app/admission", now=int(time.time()) - 600)
+            status, _, _ = request(number, "POST", {"Authorization": stale})
+            require(status == 401, "a stale proof must be refused")
+            replayed = app_authorization(key_a, "/freebird/app/admission")
+            status, _, _ = request(number, "POST", {"Authorization": replayed + "x"})
+            require(status == 401, "a malformed proof must be refused")
             status, _, _ = admit(number, key_a, body=b"x")
             require(status == 400, "non-empty body must be refused")
             status, headers, _ = request(number, "OPTIONS", {
-                "Origin": "https://origin.test", "Authorization": f"Bearer {key_a.decode()}",
+                "Origin": "https://origin.test",
+                "Authorization": app_authorization(key_a, "/freebird/app/admission"),
             })
             require(status == 405 and "access-control-allow-origin" not in headers,
                     "app route must not receive browser CORS")

@@ -1,7 +1,7 @@
 //! App-authorized reverse issuance. The app is trusted to forward only tokens
 //! redeemed through nginx after auth_request succeeds: the Issuer cannot prove spend.
 use crate::{
-    app_admission::{bearer_key, AppClients, Refusal},
+    app_admission::{unauthorized, AppClients, Refusal, SignedRequest},
     fsutil::lock_exclusive,
     issuer::{Issuer, Keys, LiveKeys},
     key_store::KeyRecord,
@@ -461,11 +461,12 @@ impl Reverse {
 
     fn process(
         &self,
-        app_key: &[u8; 32],
+        signed: &SignedRequest,
         body: Body,
         now: u64,
     ) -> std::result::Result<Vec<u8>, StatusCode> {
-        let name = self.clients.authorize(app_key).map_err(refusal)?;
+        let clock = i64::try_from(now).map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+        let name = self.clients.authenticate(signed, clock).map_err(refusal)?;
         let token =
             parse_presented_token(&body.authorization).map_err(|_| StatusCode::FORBIDDEN)?;
         let (id, key_id, prune_at) = self.verify(&token, now)?;
@@ -504,12 +505,7 @@ impl Reverse {
         } else {
             let keys = self.issuer.snapshot();
             let index = self.issuer.reverse_target(&keys, &request, now)?;
-            self.clients
-                .reserve(
-                    app_key,
-                    i64::try_from(now).map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?,
-                )
-                .map_err(refusal)?;
+            self.clients.reserve(&name, clock).map_err(refusal)?;
             let response = self.issuer.reverse_sign(&keys, &request, index)?;
             // Stored blind signatures cover blinded messages, so they link nothing.
             // The immediate transaction and mutex serialize first attempts; the PK
@@ -559,17 +555,16 @@ impl Reverse {
         now: u64,
     ) -> Response {
         let response = async {
-            let raw = bearer_key(headers).ok_or(StatusCode::UNAUTHORIZED)?;
             if bytes.len() > LIMIT {
                 return Err(StatusCode::PAYLOAD_TOO_LARGE);
             }
+            let signed = SignedRequest::new(headers, "POST", PATH, bytes).map_err(refusal)?;
             let body: Body = serde_json::from_slice(bytes).map_err(|_| StatusCode::BAD_REQUEST)?;
             let permit = self.issuer.reverse_permit()?;
             let this = self.clone();
-            let hash: [u8; 32] = Sha256::digest(raw).into();
             tokio::task::spawn_blocking(move || {
                 let _permit = permit;
-                this.process(&hash, body, now)
+                this.process(&signed, body, now)
             })
             .await
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
@@ -578,24 +573,20 @@ impl Reverse {
         let mut response = match response {
             Ok(bytes) => Json(serde_json::json!({ "response": Base64Url::encode_string(&bytes) }))
                 .into_response(),
+            Err(StatusCode::UNAUTHORIZED) => return unauthorized(),
             Err(status) => status.into_response(),
         };
         response
             .headers_mut()
             .insert(header::CACHE_CONTROL, "no-store".parse().unwrap());
-        if response.status() == StatusCode::UNAUTHORIZED {
-            response
-                .headers_mut()
-                .insert(header::WWW_AUTHENTICATE, "Bearer".parse().unwrap());
-        }
         response
     }
 }
 
+const PATH: &str = "/freebird/app/reverse";
+
 pub fn router(reverse: Arc<Reverse>) -> Router {
-    Router::new()
-        .route("/freebird/app/reverse", post(issue))
-        .with_state(reverse)
+    Router::new().route(PATH, post(issue)).with_state(reverse)
 }
 
 async fn issue(State(reverse): State<Arc<Reverse>>, request: Request) -> Response {
@@ -741,15 +732,15 @@ mod tests {
         request: &str,
         now: u64,
     ) -> Response {
-        let mut headers = HeaderMap::new();
-        headers.insert(
-            header::AUTHORIZATION,
-            format!("Bearer {key}").parse().unwrap(),
-        );
         let body = serde_json::to_vec(
             &serde_json::json!({ "authorization": authorization, "request": request }),
         )
         .unwrap();
+        let proof =
+            crate::app_admission::authorization(key, "POST", PATH, &HeaderMap::new(), &body, now)
+                .unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert(header::AUTHORIZATION, proof.parse().unwrap());
         reverse.issue_at(&headers, &body, now).await
     }
 

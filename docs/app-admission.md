@@ -58,7 +58,7 @@ control socket while the Issuer serves. They open the store directly while
 it is stopped:
 
 ```sh
-# Prints the new key once. Store it like a password; the Issuer keeps only its hash.
+# Prints the new key once. Store it like a password; the Issuer keeps only a value derived from it.
 (umask 077; runuser -u freebird-issuer -- "$bin" app-add "$issuer" my-app 500) \
   > /root/my-app.key
 runuser -u freebird-issuer -- "$bin" app-cap "$issuer" my-app 1000
@@ -85,13 +85,24 @@ Use these limits and command results to manage applications:
 
 ## Send an authenticated POST to receive one code.
 
-Send one POST from the application server with the key in `Authorization`
-and no request body:
+The key, `fba_<name>.<43 characters>`, never leaves the application server.
+Each request carries a **proof** instead: an HMAC over the request, the
+current time, and a fresh random nonce, keyed by a value derived from the
+key. The Issuer accepts each proof once, within 60 seconds of its own clock,
+so keep the application server's clock synchronized. Someone who records the
+traffic learns nothing that they can reuse, even if they break its TLS
+later. The [server package](https://github.com/flammafex/freebird/blob/main/packages/freebird-server/README.md)
+builds the proof for you, and the
+[protocol contract](protocol/contract.md#applications-prove-possession-of-their-keys)
+defines it for other languages.
+
+Send one POST from the application server with the proof in
+`Authorization` and no request body:
 
 ```http
 POST /freebird/app/admission HTTP/1.1
 Host: issuer.example.org
-Authorization: Bearer fba_<43 characters>
+Authorization: Freebird-App app="my-app", time="1796300000", nonce="…", mac="…"
 ```
 
 The status indicates whether the Issuer returned a code:
@@ -99,9 +110,9 @@ The status indicates whether the Issuer returned a code:
 | Status | Meaning |
 |---|---|
 | 200 | `{"admission":"<43 characters>"}` contains one code that expires in 24 hours and can be used once. |
-| 401 | The key is missing, malformed, unknown, or revoked. |
+| 401 | The proof is missing, malformed, more than 60 seconds from the Issuer's clock, already used, or does not verify, or the application is unknown or revoked. |
 | 429 | The daily cap was reached, the Issuer is busy, or the nginx rate limit was reached. For the daily cap, `Retry-After` gives the seconds until the next UTC midnight. A busy Issuer omits `Retry-After`. |
-| 400 | The request contained a body, or a `Freebird-Scope` header that is malformed, repeated, or not enabled (see below). |
+| 400 | The request contained a body, or a `Freebird-Scope` or `Freebird-Expires` header that is malformed, repeated, or not enabled (see below). |
 | 503 | A temporary failure prevented the request from completing. |
 
 The Issuer counts the request toward the cap before it creates the code.
@@ -126,9 +137,11 @@ characters, such as `ballot:42`:
 ```http
 POST /freebird/app/admission HTTP/1.1
 Host: issuer.example.org
-Authorization: Bearer fba_<43 characters>
+Authorization: Freebird-App app="my-app", time="1796300000", nonce="…", mac="…"
 Freebird-Scope: ballot:42
 ```
+
+The proof covers the scope, so it cannot be moved to another scope.
 
 The response is `{"admission":"<43 characters>","scope":"ballot:42"}`. The
 code buys one scoped token (type `0xDA7A`) for that scope and nothing

@@ -9,6 +9,8 @@ import subprocess
 import tempfile
 import time
 
+from freebird_app_proof import KEY_BYTES
+
 EXPECTED = (b"reverse: refund 200; finalization ok\n"
             b"reverse: retry identical; other request 409\n"
             b"reverse: batch of 3 redeemed; batch of 4 400\n"
@@ -109,7 +111,7 @@ def main():
             ready(issuer_port)
             start("serve-origin")
             ready(origin_port)
-            match = re.search(rb"fba_[A-Za-z0-9_-]+", run([binary, "app-add", issuer, "refunds", "20"]))
+            match = KEY_BYTES.search(run([binary, "app-add", issuer, "refunds", "20"]))
             require(match is not None, "app credential missing")
             secrets.append(match.group())
             key_file = tmp / "app-key"

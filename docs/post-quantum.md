@@ -33,9 +33,11 @@ client's values unconditionally; this still needs to be confirmed against the
 draft.
 
 What harvest now, decrypt later does threaten is everything inside the HTTPS
-connections: application keys, which are long-lived secrets, request contents,
-and scopes. Freebird therefore protects every HTTPS connection with a hybrid
-post-quantum key exchange.
+connections: request contents and scopes. Freebird therefore protects every
+HTTPS connection with a hybrid post-quantum key exchange. Application keys,
+the longest-lived secrets that applications use, never cross the network at
+all: each request carries a one-time HMAC proof instead, so recorded traffic
+yields nothing reusable even if TLS were broken later.
 
 ## Every HTTPS connection uses hybrid post-quantum key exchange
 
@@ -79,15 +81,13 @@ does not help.
 | Type-2 tokens, and Private Access Token exchange | Blind RSA-2048 (RFC 9474) | Forgeable by a quantum computer; unlinkability unaffected |
 | Scoped tokens (`0xDA7A`) | Partially blind RSA-2048 | Same as type 2 |
 | Anonymous credits (`0xE5AD`) | ACT on Ristretto255 | Forgeable; unlinkability probably unaffected, to be confirmed |
-| Admission codes, application keys, puzzle, exchange contexts | 256-bit random values, SHA-256, HMAC-SHA256 | Post-quantum |
+| Admission codes, puzzle, exchange contexts | 256-bit random values, SHA-256, HMAC-SHA256 | Post-quantum |
+| Application keys | 256-bit secrets that never cross the network; HMAC-SHA256 request proofs | Post-quantum |
 | Key history, trust list, recovery catalogs | SHA-256 hash chains | Post-quantum |
 | Release signing | None yet; publishing is held for review | To be chosen post-quantum |
 
 ## Next steps
 
-- **Application keys stop crossing the network.** Today a server sends its
-  application key to the Issuer in each request, protected only by TLS. A
-  proof of possession would keep the key secret even if TLS were broken.
 - **Post-quantum token types.** No standard post-quantum Privacy Pass token
   exists. A candidate must keep unlinkability that holds against unlimited
   computing power, because unlinkability that rests on a computational

@@ -12,6 +12,8 @@ import subprocess
 import tempfile
 import time
 
+from freebird_app_proof import KEY_BYTES, app_authorization
+
 
 def require(condition, message):
     if not condition:
@@ -127,14 +129,15 @@ def main():
             ready(origin_port)
             phase = "admission"
             app_output = run([binary, "app-add", issuer, "ballots", "10"]).strip()
-            match = re.search(rb"fba_[A-Za-z0-9_-]+", app_output)
+            match = KEY_BYTES.search(app_output)
             require(match is not None, "app credential missing")
             app_key = match.group()
             secrets.append(app_key)
 
             def admission(scope, expected=200):
                 status, _, body = request(issuer_port, "POST", "/freebird/app/admission", b"",
-                                         {"Authorization": "Bearer " + app_key.decode(),
+                                         {"Authorization": app_authorization(
+                                             app_key, "/freebird/app/admission", scope=scope),
                                           "Freebird-Scope": scope})
                 require(status == expected, "scoped admission status mismatch")
                 if expected != 200:
@@ -310,7 +313,7 @@ def main():
             ready(origin_port)
             phase = "fetch-ahead admission"
             app_output = run([binary, "app-add", issuer, "fetch", "10"]).strip()
-            match = re.search(rb"fba_[A-Za-z0-9_-]+", app_output)
+            match = KEY_BYTES.search(app_output)
             require(match is not None, "fetch-ahead app credential missing")
             app_key = match.group()
             secrets.append(app_key)
@@ -318,7 +321,8 @@ def main():
             expiry = (now // 3600 + 30) * 3600
 
             def expiring_code(expires=None, expected=200):
-                headers = {"Authorization": "Bearer " + app_key.decode(),
+                headers = {"Authorization": app_authorization(
+                    app_key, "/freebird/app/admission", scope="ballot:7", expires=expires),
                            "Freebird-Scope": "ballot:7"}
                 if expires is not None:
                     headers["Freebird-Expires"] = str(expires)

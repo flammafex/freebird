@@ -1,12 +1,12 @@
 // Anonymous-credit settlement tests. The Issuer is a recording fake `fetch`: the requests and responses
 // follow the Issuer's settlement endpoint, and no network is used.
 import assert from 'node:assert/strict';
-import { randomBytes } from 'node:crypto';
 import test from 'node:test';
 import { FreebirdError, creditSpendFromHeaders, settleCredit } from '../src/index.mjs';
+import { assertProof, newKey } from './proof.mjs';
 
 const ISSUER = 'https://issuer.example';
-const KEY = `fba_${randomBytes(32).toString('base64url')}`;
+const KEY = newKey();
 const SPEND = 'ab'.repeat(32);
 const REFUND = Buffer.from([1, 2, 3, 4]).toString('base64url').padEnd(8, '=');
 
@@ -32,7 +32,8 @@ test('settleCredit posts the spend and returns the quoted PrivacyPass-Reverse va
   assert.equal(calls.length, 1);
   assert.equal(calls[0].url, `${ISSUER}/freebird/app/credit/settle`);
   assert.equal(calls[0].init.method, 'POST');
-  assert.equal(calls[0].init.headers.Authorization, `Bearer ${KEY}`);
+  assertProof(calls[0].init.headers.Authorization, KEY,
+    { path: '/freebird/app/credit/settle', body: calls[0].init.body });
   assert.deepEqual(JSON.parse(calls[0].init.body), { spend: SPEND, used: 3 });
 });
 

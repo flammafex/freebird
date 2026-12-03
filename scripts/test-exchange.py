@@ -18,6 +18,8 @@ import tempfile
 import threading
 import time
 
+from freebird_app_proof import KEY_BYTES
+
 EXPECTED = (
     b"exchange: 200; finalization ok\n"
     b"exchange: B redemption 200; replay 401\n"
@@ -286,7 +288,7 @@ def main():
             b_origin_child = start("serve-origin", "--config", b_config)
             ready(b_origin)
             key = run([binary, "app-add", a_state, "exchange-test", "20"])
-            require(re.fullmatch(rb"fba_[A-Za-z0-9_-]{43}\n", key), "app key missing")
+            require(KEY_BYTES.fullmatch(key.rstrip(b"\n")) and key.endswith(b"\n"), "app key missing")
             private(secrets, key)
             private(key_file, key)
             private(node_log)

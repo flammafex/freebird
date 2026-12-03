@@ -3,15 +3,17 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { randomBytes } from 'node:crypto';
-import { FreebirdError, requestAdmission } from '../src/index.mjs';
+import { FreebirdError, appAuthorization, requestAdmission } from '../src/index.mjs';
+import { assertProof, newKey } from './proof.mjs';
 
 const ISSUER = 'https://issuer.example:8443';
-const KEY = `fba_${randomBytes(32).toString('base64url')}`;
+const KEY = newKey('my-app');
 const CODE = randomBytes(32).toString('base64url');
 
 test('scoped admission sends scope and requires the matching response', async () => {
   const fetch = async (url, init) => {
     assert.equal(init.headers['Freebird-Scope'], 'ballot:42');
+    assertProof(init.headers.Authorization, KEY, { path: '/freebird/app/admission', scope: 'ballot:42' });
     return Response.json({ admission: CODE, scope: 'ballot:42' });
   };
   assert.deepEqual(await requestAdmission({ issuer: ISSUER, key: KEY, scope: 'ballot:42', fetch }),
@@ -25,6 +27,8 @@ test('scoped expiry request and default expiry response', async () => {
   const options = { issuer: ISSUER, key: KEY, scope: 'pool:7' };
   const fetch = async (url, init) => {
     assert.equal(init.headers['Freebird-Expires'], String(expires));
+    assertProof(init.headers.Authorization, KEY,
+      { path: '/freebird/app/admission', scope: options.scope, expires });
     return Response.json({ admission: CODE, scope: options.scope, expires });
   };
   assert.deepEqual(await requestAdmission({ ...options, expires, fetch }),
@@ -36,7 +40,7 @@ test('scoped expiry request and default expiry response', async () => {
       fetch: async () => Response.json({ admission: CODE, scope: options.scope, expires: returned }) }));
   }
 });
-assert.equal(KEY.length, 47);
+assert.equal(KEY.length, 54);
 assert.equal(CODE.length, 43);
 
 function recorder(reply) {
@@ -48,17 +52,30 @@ function recorder(reply) {
   return { calls, fetch };
 }
 
-test('posts once to the app admission path with Bearer auth, no body and safe fetch options', async () => {
-  const { calls, fetch } = recorder(Response.json({ admission: CODE }));
+test('posts once to the app admission path with a proof, no key, no body and safe fetch options', async () => {
+  const { calls, fetch } = recorder(() => Response.json({ admission: CODE }));
   assert.equal(await requestAdmission({ issuer: ISSUER, key: KEY, fetch }), CODE);
-  assert.equal(calls.length, 1);
+  assert.equal(await requestAdmission({ issuer: ISSUER, key: KEY, fetch }), CODE);
+  assert.equal(calls.length, 2);
   const { url, init } = calls[0];
   assert.equal(url, `${ISSUER}/freebird/app/admission`);
   assert.equal(init.method, 'POST');
   assert.equal(init.body, undefined);
-  assert.equal(init.headers.Authorization, `Bearer ${KEY}`);
+  const first = assertProof(init.headers.Authorization, KEY, { path: '/freebird/app/admission' });
+  const second = assertProof(calls[1].init.headers.Authorization, KEY, { path: '/freebird/app/admission' });
+  assert.notEqual(first, second, 'each request has a fresh nonce');
   assert.equal(init.redirect, 'error');
   assert.ok(init.signal instanceof AbortSignal);
+});
+
+test('appAuthorization proves possession for a request that the application sends itself', () => {
+  const body = JSON.stringify({ spend: 'ab'.repeat(32), used: 1 });
+  assertProof(appAuthorization(KEY, { path: '/freebird/app/credit/settle', body }), KEY,
+    { path: '/freebird/app/credit/settle', body });
+  assertProof(appAuthorization(KEY, { path: '/freebird/app/admission', scope: 'ballot:1', expires: 7200 }),
+    KEY, { path: '/freebird/app/admission', scope: 'ballot:1', expires: 7200 });
+  assert.throws(() => appAuthorization(KEY, { path: '/private-token/issue' }), TypeError);
+  assert.throws(() => appAuthorization('fba_short', { path: '/freebird/app/admission' }), TypeError);
 });
 
 test('an issuer with a trailing slash is the same origin; a path is refused', async () => {
@@ -94,7 +111,9 @@ test('malformed keys are refused before any request, and the error never contain
   const { calls, fetch } = recorder(Response.json({ admission: CODE }));
   for (const key of [
     undefined, '', 'fba_', KEY.slice(4), `fbb_${KEY.slice(4)}`, `${KEY} `, `Bearer ${KEY}`,
-    `fba_${'A'.repeat(42)}+`, `fba_${'A'.repeat(42)}B`, KEY + 'A', 42,
+    `fba_${KEY.slice(-43)}`, `fba_My-App.${KEY.slice(-43)}`, `fba_-app.${KEY.slice(-43)}`,
+    `fba_app:${KEY.slice(-43)}`, `fba_app.${'A'.repeat(42)}+`, `fba_app.${'A'.repeat(42)}B`,
+    KEY + 'A', 42,
   ]) {
     await assert.rejects(requestAdmission({ issuer: ISSUER, key, fetch }), error => {
       assert.ok(error instanceof TypeError);
@@ -145,6 +164,22 @@ test('401 is a rejected key; other refusals keep their status', async () => {
       assert.equal(error.status, status);
       assert.equal(error.stage, 'admission');
       assert.equal(error.reason, 'http');
+      return true;
+    });
+  }
+});
+
+test('a 401 from an Issuer whose clock differs says so', async () => {
+  for (const [offset, words] of [[-300_000, 'ahead of'], [300_000, 'behind'], [0, null]]) {
+    const date = new Date(Date.now() + offset).toUTCString();
+    const { fetch } = recorder(new Response(null, { status: 401, headers: { Date: date } }));
+    await assert.rejects(requestAdmission({ issuer: ISSUER, key: KEY, fetch }), error => {
+      assert.equal(error.status, 401);
+      if (words) {
+        const [, seconds] = new RegExp(`clock is (\\d+) seconds ${words}`).exec(error.message);
+        assert.ok(Math.abs(Number(seconds) - 300) <= 2, seconds);
+      }
+      else assert.equal(error.message, 'The application key was rejected (HTTP 401).');
       return true;
     });
   }

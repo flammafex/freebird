@@ -52,7 +52,7 @@ An Issuer can allow up to 16 browser origins, so a source Issuer can allow the p
 
 ## Post-quantum work continues after the transport
 
-Every HTTPS connection already uses TLS 1.3 with a hybrid post-quantum key exchange, so recorded traffic stays confidential. Three steps remain, as [post-quantum readiness](post-quantum.md) explains: application keys should stop crossing the network, so that they stay secret even if TLS were broken; a post-quantum token type needs a specification whose unlinkability holds against unlimited computing power; and releases, once the hold lifts, should be signed with hash-based or hybrid signatures.
+Every HTTPS connection already uses TLS 1.3 with a hybrid post-quantum key exchange, so recorded traffic stays confidential, and application keys never cross the network. Two steps remain, as [post-quantum readiness](post-quantum.md) explains: a post-quantum token type needs a specification whose unlinkability holds against unlimited computing power, and releases, once the hold lifts, should be signed with hash-based or hybrid signatures.
 
 ## Application demand would justify trust in multiple Issuers
 

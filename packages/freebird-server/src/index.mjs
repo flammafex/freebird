@@ -1,11 +1,14 @@
-// Exchange an application key for one admission code per `POST` on Node.js 20 or later.
+// Obtain one admission code per `POST` with an application key, on Node.js 22.20, 24.5, or later.
 // The application server can import this module without installing any dependencies.
-// Keep the application key on the server and out of logs to prevent others from using it to request codes.
+// The key never leaves the server: each request carries an HMAC proof of possession instead.
+// Keep the key out of logs to prevent others from using it to request codes.
+import { createHash, createHmac, randomBytes } from 'node:crypto';
 
 export { verifyKeyHistory, verifyTokenOffline } from './history.mjs';
 export { verifyTrustList } from './trust.mjs';
 
-const KEY = /^fba_([A-Za-z0-9_-]{43})$/;
+const KEY = /^fba_([a-z0-9][a-z0-9-]{0,63})\.([A-Za-z0-9_-]{43})$/;
+const PROOF_WINDOW_SECONDS = 60;
 const CODE = /^[A-Za-z0-9_-]{43}$/;
 const TIMEOUT_MS = 10_000;
 const MAX_RESPONSE_CHARS = 1024;
@@ -134,7 +137,8 @@ async function requestProtected(stage, {
 }
 
 /**
- * Send an application key to the Issuer to obtain one single-use admission code.
+ * Prove possession of an application key to the Issuer to obtain one single-use admission code.
+ * The key itself is never sent.
  *
  * @param {{
  *   issuer: string,
@@ -159,8 +163,7 @@ export async function requestAdmission({
   expires,
 } = {}) {
   const origin = issuerOrigin(issuer, allowInsecureLoopback === true, fetchImpl);
-  const match = typeof key === 'string' ? KEY.exec(key) : null;
-  if (!match || !canonical(match[1])) throw new TypeError('The application key is malformed.');
+  const app = parseKey(key);
   if (typeof fetchImpl !== 'function') throw new TypeError('fetch must be a function.');
   if (scope !== undefined && (typeof scope !== 'string' || !/^[\x21-\x7e]{1,128}$/.test(scope))) {
     throw new TypeError('The scope must be 1–128 visible ASCII bytes.');
@@ -172,7 +175,9 @@ export async function requestAdmission({
   try {
     response = await fetchImpl(new URL('/freebird/app/admission', origin), {
       method: 'POST',
-      headers: { Authorization: `Bearer ${key}`, Accept: 'application/json',
+      headers: {
+        Authorization: proofOf(app, '/freebird/app/admission', { scope, expires }),
+        Accept: 'application/json',
         ...(scope === undefined ? {} : { 'Freebird-Scope': scope }),
         ...(expires === undefined ? {} : { 'Freebird-Expires': String(expires) }) },
       redirect: 'error',
@@ -191,7 +196,7 @@ export async function requestAdmission({
     const retryAfter = status === 429 || status === 503
       ? parseRetryAfter(response.headers.get('retry-after')) : undefined;
     await discard(response);
-    throw new FreebirdError(refusalMessage(status), {
+    throw new FreebirdError(refusalMessage(status, response), {
       stage: 'admission', status, retryAfter, reason: 'http',
     });
   }
@@ -300,8 +305,7 @@ export async function settleCredit({
   allowInsecureLoopback = false,
 } = {}) {
   const origin = issuerOrigin(issuer, allowInsecureLoopback === true, fetchImpl);
-  const match = typeof key === 'string' ? KEY.exec(key) : null;
-  if (!match || !canonical(match[1])) throw new TypeError('The application key is malformed.');
+  const app = parseKey(key);
   if (typeof spend !== 'string' || !CREDIT_SPEND.test(spend)) {
     throw new TypeError('spend must be the 64-character hexadecimal spend ID from Freebird-Credit-Spend.');
   }
@@ -310,13 +314,14 @@ export async function settleCredit({
   }
   if (typeof fetchImpl !== 'function') throw new TypeError('fetch must be a function.');
 
+  const body = JSON.stringify({ spend, used });
   let response;
   try {
     response = await fetchImpl(new URL('/freebird/app/credit/settle', origin), {
       method: 'POST',
-      headers: { Authorization: `Bearer ${key}`, Accept: 'application/json',
-        'Content-Type': 'application/json' },
-      body: JSON.stringify({ spend, used }),
+      headers: { Authorization: proofOf(app, '/freebird/app/credit/settle', { body }),
+        Accept: 'application/json', 'Content-Type': 'application/json' },
+      body,
       redirect: 'error',
       signal: AbortSignal.timeout(TIMEOUT_MS),
     });
@@ -331,7 +336,7 @@ export async function settleCredit({
     const retryAfter = status === 429 || status === 503
       ? parseRetryAfter(response.headers.get('retry-after')) : undefined;
     await discard(response);
-    throw new FreebirdError(creditRefusal(status), {
+    throw new FreebirdError(creditRefusal(status, response), {
       stage: 'credit', status, retryAfter, reason: 'http',
     });
   }
@@ -354,9 +359,9 @@ export async function settleCredit({
   return `"${value}"`;
 }
 
-function creditRefusal(status) {
+function creditRefusal(status, response) {
   if (status === 400) return 'The settlement is malformed or uses more credits than the spend (HTTP 400).';
-  if (status === 401) return 'The application key was rejected (HTTP 401).';
+  if (status === 401) return keyRefusal(response);
   if (status === 404) return 'The credit spend is unknown (HTTP 404).';
   if (status === 409) return 'The spend was already settled with a different amount (HTTP 409).';
   if (status === 429) return 'The Issuer is busy (HTTP 429).';
@@ -372,8 +377,7 @@ export async function reverseIssue({
   allowInsecureLoopback = false,
 } = {}) {
   const origin = issuerOrigin(issuer, allowInsecureLoopback === true, fetchImpl);
-  const match = typeof key === 'string' ? KEY.exec(key) : null;
-  if (!match || !canonical(match[1])) throw new TypeError('The application key is malformed.');
+  const app = parseKey(key);
   if (typeof fetchImpl !== 'function') throw new TypeError('fetch must be a function.');
   if (typeof authorization !== 'string' || !/^PrivateToken[ \t]/i.test(authorization)
       || authorization.length > MAX_REVERSE_CHARS || /[\r\n]/.test(authorization)) {
@@ -384,13 +388,14 @@ export async function reverseIssue({
     throw new TypeError('request must be the client\'s PrivacyPass-Reverse value.');
   }
 
+  const body = JSON.stringify({ authorization, request });
   let response;
   try {
     response = await fetchImpl(new URL('/freebird/app/reverse', origin), {
       method: 'POST',
-      headers: { Authorization: `Bearer ${key}`, Accept: 'application/json',
-        'Content-Type': 'application/json' },
-      body: JSON.stringify({ authorization, request }),
+      headers: { Authorization: proofOf(app, '/freebird/app/reverse', { body }),
+        Accept: 'application/json', 'Content-Type': 'application/json' },
+      body,
       redirect: 'error',
       signal: AbortSignal.timeout(TIMEOUT_MS),
     });
@@ -405,7 +410,7 @@ export async function reverseIssue({
     const retryAfter = status === 429 || status === 503
       ? parseRetryAfter(response.headers.get('retry-after')) : undefined;
     await discard(response);
-    throw new FreebirdError(reverseRefusal(status), {
+    throw new FreebirdError(reverseRefusal(status, response), {
       stage: 'reverse', status, retryAfter, reason: 'http',
     });
   }
@@ -428,8 +433,8 @@ export async function reverseIssue({
   return `"${value}"`;
 }
 
-function reverseRefusal(status) {
-  if (status === 401) return 'The application key was rejected (HTTP 401).';
+function reverseRefusal(status, response) {
+  if (status === 401) return keyRefusal(response);
   if (status === 403) return 'The redeemed token is invalid or no longer accepted (HTTP 403).';
   if (status === 409) return 'The token was already used with a different request (HTTP 409).';
   if (status === 429) return 'The Issuer is busy or the daily cap was reached (HTTP 429).';
@@ -445,8 +450,8 @@ function canonicalPadded(value) {
   }
 }
 
-function refusalMessage(status) {
-  if (status === 401) return 'The application key was rejected (HTTP 401).';
+function refusalMessage(status, response) {
+  if (status === 401) return keyRefusal(response);
   if (status === 429) return 'The Issuer is busy or the daily cap was reached (HTTP 429).';
   return `The admission request was refused (HTTP ${status}).`;
 }
@@ -458,6 +463,70 @@ function refusalMessage(status) {
 export function hasPostQuantumTls(openssl = globalThis.process?.versions?.openssl) {
   const [major, minor] = String(openssl ?? '').split('.').map(Number);
   return major > 3 || (major === 3 && minor >= 5);
+}
+
+function parseKey(key) {
+  const match = typeof key === 'string' ? KEY.exec(key) : null;
+  if (!match || !canonical(match[2])) throw new TypeError('The application key is malformed.');
+  return { name: match[1], secret: Buffer.from(match[2], 'base64url') };
+}
+
+function lengthPrefixed(value) {
+  const bytes = Buffer.from(value);
+  if (bytes.length > 0xffff) throw new TypeError('A request field is too long.');
+  const length = Buffer.alloc(2);
+  length.writeUInt16BE(bytes.length);
+  return [length, bytes];
+}
+
+// The proof covers the application, the time, a fresh nonce, the method and path, the
+// Freebird-Scope and Freebird-Expires headers, and the body's SHA-256 digest, as the protocol
+// contract specifies. The HMAC key is derived from the secret, which is never sent.
+function proofOf({ name, secret }, path, { scope, expires, body = '' } = {}) {
+  const time = Math.floor(Date.now() / 1000);
+  const nonce = randomBytes(16);
+  const seconds = Buffer.alloc(8);
+  seconds.writeBigUInt64BE(BigInt(time));
+  const header = value => value === undefined ? [Buffer.of(0)]
+    : [Buffer.of(1), ...lengthPrefixed(String(value))];
+  const message = Buffer.concat([
+    Buffer.from('freebird-app-request-v1'), ...lengthPrefixed(name), seconds, nonce,
+    ...lengthPrefixed('POST'), ...lengthPrefixed(path), ...header(scope), ...header(expires),
+    createHash('sha256').update(body).digest(),
+  ]);
+  const macKey = createHmac('sha256', secret).update('freebird-app-mac-v1').digest();
+  const mac = createHmac('sha256', macKey).update(message).digest();
+  return `Freebird-App app="${name}", time="${time}", nonce="${nonce.toString('base64url')}", `
+    + `mac="${mac.toString('base64url')}"`;
+}
+
+/**
+ * Build the `Authorization` value that proves possession of an application key for one `POST` to
+ * the Issuer, for code that sends the request itself. Pass the exact `Freebird-Scope` and
+ * `Freebird-Expires` values and body that the request carries. Each value is valid once, within
+ * 60 seconds of the Issuer's clock.
+ *
+ * @param {string} key
+ * @param {{ path: string, scope?: string, expires?: number, body?: string | Uint8Array }} request
+ * @returns {string}
+ */
+export function appAuthorization(key, { path, scope, expires, body } = {}) {
+  const app = parseKey(key);
+  if (typeof path !== 'string' || !path.startsWith('/freebird/app/')) {
+    throw new TypeError('path must be a /freebird/app/ route.');
+  }
+  return proofOf(app, path, { scope, expires, body });
+}
+
+// A rejected proof is most often a clock that differs from the Issuer's.
+function keyRefusal(response) {
+  const date = Date.parse(response?.headers?.get?.('date') ?? '');
+  const skew = Number.isFinite(date) ? Math.round((Date.now() - date) / 1000) : 0;
+  if (Math.abs(skew) > PROOF_WINDOW_SECONDS) {
+    return `The Issuer rejected the request proof: this server's clock is ${Math.abs(skew)} seconds `
+      + `${skew > 0 ? 'ahead of' : 'behind'} the Issuer's (HTTP 401).`;
+  }
+  return 'The application key was rejected (HTTP 401).';
 }
 
 function issuerOrigin(value, allowInsecureLoopback, fetchImpl) {

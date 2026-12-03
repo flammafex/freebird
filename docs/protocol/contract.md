@@ -55,6 +55,29 @@ One invitation permits one signing attempt, or one generic batch of at most `bat
 Only one of several concurrent contenders can consume an invitation. A lost response or crash can consume it, and the Issuer must not refund an uncertain signing attempt.
 Do not cache the blind response with the invitation or link it to a redeemed token. This is Freebird policy, not a standardized Privacy Pass quota.
 
+## Applications prove possession of their keys
+
+`app-add` prints a key of the form `fba_<name>.<secret>`: the application's name and 32 CSPRNG bytes in unpadded base64url. The Issuer stores `mac_key = HMAC-SHA256(secret, "freebird-app-mac-v1")` and never the secret, which therefore never crosses the network. Every request to `POST /freebird/app/admission`, `POST /freebird/app/reverse`, and `POST /freebird/app/credit/settle` carries exactly one header:
+
+```text
+Authorization: Freebird-App app="<name>", time="<unix seconds>", nonce="<16 bytes>", mac="<32 bytes>"
+```
+
+The parameters appear in that order, separated by `, `. The time is a canonical decimal, and the nonce and MAC are canonical unpadded base64url. `mac = HMAC-SHA256(mac_key, M)` with
+
+```text
+M = "freebird-app-request-v1" || u16(len(name)) || name || u64(time) || nonce
+    || u16(len(method)) || method || u16(len(path)) || path
+    || H(Freebird-Scope) || H(Freebird-Expires) || SHA-256(body)
+```
+
+where `H(h)` is `0x00` when the header is absent and `0x01 || u16(len(value)) || value` otherwise, and integers are big-endian.
+
+- **The Issuer accepts each proof once, while it is fresh.** A missing or malformed proof, a time more than 60 seconds from the Issuer's clock, an unknown or revoked application, a MAC that does not verify, and a nonce that the Issuer has already accepted all return 401 with `WWW-Authenticate: Freebird-App`. A repeated `Freebird-Scope` or `Freebird-Expires` header returns 400.
+- **Accepted nonces live in memory** until their proof expires, at most 65,536 of them; a full table returns 503. A restart forgets them, so replaying a proof would still require reading it from TLS within its 60-second window.
+- **Recorded traffic yields nothing reusable**, even if its TLS were broken later, because a proof covers one request at one time. Whoever reads the Issuer's state can act as any application, but that state also holds the Issuer's signing keys.
+- **Stores from before this format are refused** without migration. Move `app-clients.sqlite` aside, run `init-issuer-app-admission`, and add each application again.
+
 ## The Origin commits each spend before granting access
 
 The Origin derives one shared 32-byte pseudorandom redemption context per UTC hour as `HMAC-SHA256(origin_context_secret, "freebird-pp-context-v1" || u64_be(hour_index))`.
@@ -219,7 +242,7 @@ With `max_token_lifetime_hours` set to L hours (0 turns it off; otherwise 2 to 2
 With `reverse_max_tokens` set to N (0 turns it off; otherwise 1 to 64, and `app_admission` must be on), an application can give a user new tokens in the same exchange in which it spends one. Freebird uses the draft's shared deployment, in which one operator runs the Issuer and the Origin, and the HTTP transport from draft-meunier-privacypass-reverse-flow-http-00. Both are individual Internet-Drafts, not working-group documents, so the format may change.
 
 - **The client sends its request with the token.** Alongside `Authorization: PrivateToken token="..."`, the client sends `PrivacyPass-Reverse: "<base64url CredentialRequest>"`. The request has the same kind as the token it accompanies: one `TokenRequest`, or a draft-10 generic batch of 2 to N type-2 requests, for a type-2 token; exactly one `ExtendedTokenRequest` with the same extensions for a scoped token. The draft says a CredentialRequest is prefixed by its token type. RFC 9578 and `0xDA7A` requests already begin with their type, and a generic batch carries one per entry, so Freebird sends them unchanged.
-- **The application decides.** After `auth_request` succeeds, nginx forwards the spent token as `Freebird-Redeemed` and the reverse request unchanged. The application posts both to `POST /freebird/app/reverse` with its app key, in a JSON body `{"authorization": "...", "request": "..."}`, and returns the Issuer's `{"response": "..."}` value to the client as `PrivacyPass-Reverse: "..."`.
+- **The application decides.** After `auth_request` succeeds, nginx forwards the spent token as `Freebird-Redeemed` and the reverse request unchanged. The application posts both to `POST /freebird/app/reverse` with a proof of its app key, in a JSON body `{"authorization": "...", "request": "..."}`, and returns the Issuer's `{"response": "..."}` value to the client as `PrivacyPass-Reverse: "..."`.
 - **The Issuer signs, and the Origin stays public-key-only.** The Issuer verifies the token with its own public key records and signs the request with its current key of that kind. New tokens are therefore indistinguishable from freshly issued ones. A token from a superseded key is accepted until 600 seconds after its successor starts, and a fetch-ahead token until its expiry, matching what the Origin would still accept. Other tokens return 403.
 - **Each token yields at most one issuance.** `reverse.sqlite` records each token's request hash and the response. A retry with the same request returns the identical response for the token's whole window, and the same token with a different request returns 409. Rows are pruned when the window closes, and the Issuer refuses any token outside its window. Each first issuance charges the application's daily cap once.
 - **The Issuer trusts the application.** The Issuer cannot see that the Origin spent the token, so it trusts the application to forward only tokens that reached it through nginx. The application's daily cap bounds the effect of a dishonest application.

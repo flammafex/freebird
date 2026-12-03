@@ -151,8 +151,8 @@ Proof-of-work raises the cost of collecting tokens, but it is not Sybil-proof an
 The demo ships the same pinned `@cloudflare/privacypass-ts` dependency to browsers, including the dependency with the `sjcl` advisory, and uses only its RSA path.
 Proof-of-work and the demo are not release gates.
 
-Optional [admission for application servers](docs/app-admission.md) lets a server exchange its random 256-bit secret key for one-use codes under a daily cap.
-The Issuer stores only the SHA-256 hash of the secret and commits quota use before provisioning. The application can identify which user received each code, but blinding keeps the code unlinkable to the redeemed token.
+Optional [admission for application servers](docs/app-admission.md) lets a server obtain one-use codes under a daily cap by proving that it holds a random 256-bit secret key.
+The key never crosses the network: each request carries an HMAC-SHA256 proof over the request, its time, and a fresh nonce, which the Issuer accepts once within 60 seconds. The Issuer stores a value derived from the key, so whoever reads its state can act as an application; that state also holds the Issuer's signing keys. The Issuer commits quota use before provisioning. The application can identify which user received each code, but blinding keeps the code unlinkable to the redeemed token.
 Recovery revokes every application key. Application admission is not a release gate.
 
 ## A scope set on loopback binds tokens to one resource

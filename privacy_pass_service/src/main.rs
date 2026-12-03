@@ -113,7 +113,8 @@ App admission is OFF unless app-clients.sqlite exists (created only by
 init-issuer-app-admission). When it exists, serve-issuer serves
 POST /freebird/app/admission for applications holding a key from app-add, and
 refuses to start if that state is invalid or already owned. app-add prints the
-key once on stdout: store it securely; the Issuer keeps only its digest. Each
+key once on stdout: store it securely. Applications prove possession of the
+key on each request without sending it; the Issuer keeps a derived value. Each
 application gets an admission cap per UTC day. app-* commands use a running
 Issuer's control socket, or run offline only when the Issuer is stopped.
 Exchange likewise uses the control socket or runs offline. exchange-add fetches

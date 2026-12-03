@@ -14,7 +14,7 @@
 //! The draft does not name a header for an ACT refund. Freebird uses `PrivacyPass-Reverse` from
 //! the reverse-flow HTTP transport, because the reverse-flow draft lists ACT as one of its instances.
 use crate::{
-    app_admission::{bearer_key, now_seconds, valid_name, AppClients},
+    app_admission::{now_seconds, unauthorized, valid_name, AppClients, Refusal, SignedRequest},
     config::MAX_CREDIT_AMOUNT,
     fsutil::{hex, lock_exclusive},
     issuer::{CreditIssuing, Issuer, Keys},
@@ -48,6 +48,7 @@ use std::{
 const DB: &str = "credit.sqlite";
 const SPENDS: &str = "CREATE TABLE credit_spends (nullifier BLOB PRIMARY KEY CHECK(length(nullifier)=32), epoch INTEGER NOT NULL, key_id BLOB NOT NULL CHECK(length(key_id)=32), charge INTEGER NOT NULL, proof BLOB NOT NULL, proof_hash BLOB NOT NULL CHECK(length(proof_hash)=32), held_at INTEGER NOT NULL, used INTEGER, refund BLOB, prune_at INTEGER NOT NULL, app TEXT CHECK(app IS NULL OR (typeof(app)='text' AND length(app) BETWEEN 1 AND 64)))";
 /// A held spend waits this long for its app to settle it before the client may collect a full refund.
+const SETTLE_PATH: &str = "/freebird/app/credit/settle";
 const HOLD_WINDOW: u64 = 300;
 /// A spend row outlives its epoch by a day. Credentials of a finished epoch no longer verify, so the
 /// row is never needed for replay protection after that.
@@ -638,8 +639,10 @@ impl Issuer {
         let Some(db) = self.credit_db.clone() else {
             return StatusCode::NOT_FOUND.into_response();
         };
-        let Some(raw) = bearer_key(headers) else {
-            return StatusCode::UNAUTHORIZED.into_response();
+        let signed = match SignedRequest::new(headers, "POST", SETTLE_PATH, bytes) {
+            Ok(signed) => signed,
+            Err(Refusal::BadRequest) => return StatusCode::BAD_REQUEST.into_response(),
+            Err(_) => return unauthorized(),
         };
         let Ok(body) = serde_json::from_slice::<SettleBody>(bytes) else {
             return StatusCode::BAD_REQUEST.into_response();
@@ -656,8 +659,8 @@ impl Issuer {
             move || -> Result<std::result::Result<Vec<u8>, StatusCode>> {
                 let _permit = permit;
                 // Settlement is not charged to the app's cap, because the credits are the payment.
-                let app: [u8; 32] = Sha256::digest(raw).into();
-                let name = match clients.authorize(&app) {
+                let clock = i64::try_from(now).context("clock out of range")?;
+                let name = match clients.authenticate(&signed, clock) {
                     Ok(name) => name,
                     Err(error) => return Ok(Err(refusal(error))),
                 };
@@ -700,6 +703,7 @@ impl Issuer {
                 Json(serde_json::json!({ "refund": Base64Url::encode_string(&refund) })),
             )
                 .into_response(),
+            Ok(Ok(Err(StatusCode::UNAUTHORIZED))) => unauthorized(),
             Ok(Ok(Err(status))) => status.into_response(),
             Ok(Err(_)) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
             Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
@@ -718,7 +722,7 @@ struct Spending {
 pub fn router(issuer: Arc<Issuer>, clients: Option<Arc<AppClients>>) -> Router {
     let mut router = Router::new().route("/freebird/credit/spend", get(spend));
     if clients.is_some() {
-        router = router.route("/freebird/app/credit/settle", post(settle_route));
+        router = router.route(SETTLE_PATH, post(settle_route));
     }
     router.with_state(Spending { issuer, clients })
 }
@@ -887,12 +891,19 @@ mod tests {
         headers
     }
 
-    fn bearer(app: &str) -> HeaderMap {
+    /// A request proof for settling with `body` at `now`, from the holder of `key`.
+    fn proof(key: &str, body: &str, now: u64) -> HeaderMap {
+        let value = crate::app_admission::authorization(
+            key,
+            "POST",
+            SETTLE_PATH,
+            &HeaderMap::new(),
+            body.as_bytes(),
+            now,
+        )
+        .unwrap();
         let mut headers = HeaderMap::new();
-        headers.insert(
-            header::AUTHORIZATION,
-            format!("Bearer {app}").parse().unwrap(),
-        );
+        headers.insert(header::AUTHORIZATION, value.parse().unwrap());
         headers
     }
 
@@ -942,7 +953,12 @@ mod tests {
     async fn settle_with(f: &Fixture, spend_id: &str, used: u64) -> Response {
         let body = serde_json::json!({ "spend": spend_id, "used": used }).to_string();
         f.issuer
-            .credit_settle(f.clients.clone(), &bearer(&f.app), body.as_bytes(), T0)
+            .credit_settle(
+                f.clients.clone(),
+                &proof(&f.app, &body, T0),
+                body.as_bytes(),
+                T0,
+            )
             .await
     }
 
@@ -1214,11 +1230,16 @@ mod tests {
         assert_eq!(rows(&f), 0);
     }
 
-    /// Settles a held spend as `now`, with `app` as the bearer key.
+    /// Settles a held spend as `now`, proving possession of the key `app`.
     async fn settle_as(f: &Fixture, app: &str, spend_id: &str, used: u64, now: u64) -> Response {
         let body = serde_json::json!({ "spend": spend_id, "used": used }).to_string();
         f.issuer
-            .credit_settle(f.clients.clone(), &bearer(app), body.as_bytes(), now)
+            .credit_settle(
+                f.clients.clone(),
+                &proof(app, &body, now),
+                body.as_bytes(),
+                now,
+            )
             .await
     }
 

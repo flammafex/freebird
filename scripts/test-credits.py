@@ -24,6 +24,8 @@ import time
 import urllib.error
 import urllib.request
 
+from freebird_app_proof import KEY, app_authorization
+
 
 EXPECTED = [
     "credit fixed route: passed (balance 95, then 90)",
@@ -77,7 +79,8 @@ def settle_status(issuer_port, app_key, spend, used):
     body = json.dumps({"spend": spend, "used": used}).encode()
     request = urllib.request.Request(
         f"http://127.0.0.1:{issuer_port}/freebird/app/credit/settle", data=body, method="POST",
-        headers={"Authorization": f"Bearer {app_key}", "Content-Type": "application/json"})
+        headers={"Authorization": app_authorization(app_key, "/freebird/app/credit/settle", body),
+                 "Content-Type": "application/json"})
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     try:
         with opener.open(request, timeout=10) as response:
@@ -91,7 +94,8 @@ def settle(issuer_port, app_key, spend, used):
     body = json.dumps({"spend": spend, "used": used}).encode()
     request = urllib.request.Request(
         f"http://127.0.0.1:{issuer_port}/freebird/app/credit/settle", data=body, method="POST",
-        headers={"Authorization": f"Bearer {app_key}", "Content-Type": "application/json"})
+        headers={"Authorization": app_authorization(app_key, "/freebird/app/credit/settle", body),
+                 "Content-Type": "application/json"})
     # Ignore proxy variables: this request must reach the loopback Issuer directly.
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     with opener.open(request, timeout=10) as response:
@@ -268,7 +272,7 @@ def main():
                            APP_NAME, "1000"]).decode().strip()
             other_key = run([binary, "app-add", tmp / "issuer-state",
                              "otherdrill", "1000"]).decode().strip()
-            require(re.fullmatch(r"fba_[A-Za-z0-9_-]{43}", app_key) is not None,
+            require(KEY.fullmatch(app_key) is not None,
                     "app key output invalid")
             secrets.append(app_key.encode())
             secrets.append(other_key.encode())

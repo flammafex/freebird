@@ -604,17 +604,24 @@ mod tests {
             }))
             .unwrap()
         };
-        let headers = |key: &str| {
+        let headers = |key: &str, body: &[u8]| {
             let mut headers = axum::http::HeaderMap::new();
-            headers.insert(
-                header::AUTHORIZATION,
-                format!("Bearer {key}").parse().unwrap(),
-            );
+            let proof = crate::app_admission::authorization(
+                key,
+                "POST",
+                "/freebird/app/reverse",
+                &axum::http::HeaderMap::new(),
+                body,
+                T0,
+            )
+            .unwrap();
+            headers.insert(header::AUTHORIZATION, proof.parse().unwrap());
             headers
         };
+        let first = body(&redeemed, &request);
         let response = env
             .reverse
-            .issue_at(&headers(&env.alpha), &body(&redeemed, &request), T0)
+            .issue_at(&headers(&env.alpha, &first), &first, T0)
             .await;
         assert_eq!(response.status(), axum::http::StatusCode::OK);
         let value: serde_json::Value = serde_json::from_slice(&bytes_of(response).await).unwrap();
@@ -628,9 +635,10 @@ mod tests {
         // The app `test` may not ask for `alpha`'s standing scope.
         let mut other = request.clone();
         other.extensions = Extensions::scope(b"standing:alpha").unwrap();
+        let second = body(&mint(2), &other);
         let response = env
             .reverse
-            .issue_at(&headers(&env.test), &body(&mint(2), &other), T0)
+            .issue_at(&headers(&env.test, &second), &second, T0)
             .await;
         assert_eq!(response.status(), axum::http::StatusCode::BAD_REQUEST);
     }
@@ -987,10 +995,16 @@ mod tests {
         }))
         .unwrap();
         let mut headers = axum::http::HeaderMap::new();
-        headers.insert(
-            header::AUTHORIZATION,
-            format!("Bearer {}", env.alpha).parse().unwrap(),
-        );
+        let proof = crate::app_admission::authorization(
+            &env.alpha,
+            "POST",
+            "/freebird/app/reverse",
+            &axum::http::HeaderMap::new(),
+            &body,
+            T0,
+        )
+        .unwrap();
+        headers.insert(header::AUTHORIZATION, proof.parse().unwrap());
         assert_eq!(
             env.reverse.issue_at(&headers, &body, T0).await.status(),
             StatusCode::FORBIDDEN

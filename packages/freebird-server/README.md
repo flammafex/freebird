@@ -30,19 +30,28 @@ const code = await requestAdmission({
 ```
 
 `requestAdmission({ issuer, key, fetch?, allowInsecureLoopback? })` sends a
-single `POST /freebird/app/admission` with an empty body and
-`Authorization: Bearer <key>`. It rejects redirects, times out after 10
-seconds, and returns a validated 43-character base64url admission code.
-It does not retry automatically.
+single `POST /freebird/app/admission` with an empty body. The key itself is
+never sent: `Authorization` carries a proof of possession, an HMAC over the
+request, the current time, and a fresh nonce, which the Issuer accepts once
+within 60 seconds of its clock. Keep the server's clock synchronized; a 401
+from an Issuer whose `Date` differs by more than 60 seconds says so. The
+function rejects redirects, times out after 10 seconds, and returns a
+validated 43-character base64url admission code. It does not retry
+automatically. `reverseIssue` and `settleCredit` send the same kind of proof.
+
+To send a request with your own HTTP client, build the header with
+`appAuthorization(key, { path, scope?, expires?, body? })`, passing the exact
+headers and body that the request carries. Each value is valid for one
+request.
 
 The function takes a configured Issuer and key and accepts two optional
 settings.
 
-- Pass the **configured HTTPS origin** as `issuer` so that the key is sent
-  only to the intended Issuer. Omit the path, credentials, query, and
+- Pass the **configured HTTPS origin** as `issuer` so that proofs go only to
+  the intended Issuer. Omit the path, credentials, query, and
   fragment. Do not accept this URL from the user.
-- Pass the application's **`fba_…` secret** from the Issuer as `key` to
-  authorize the request.
+- Pass the application's **`fba_<name>.…` key** from the Issuer's `app-add`
+  as `key`.
 - Set **`fetch`** to use a different Fetch implementation. The default is
   Node's global `fetch`.
 - Set **`allowInsecureLoopback`** to `true` to allow `http://127.0.0.1` for

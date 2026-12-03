@@ -6,8 +6,9 @@ import { randomBytes } from 'node:crypto';
 import { createServer } from 'node:http';
 import test from 'node:test';
 import { FreebirdError, requestAdmission } from '../src/index.mjs';
+import { assertProof, newKey } from './proof.mjs';
 
-const KEY = `fba_${randomBytes(32).toString('base64url')}`;
+const KEY = newKey();
 const CODE = randomBytes(32).toString('base64url');
 
 function listen(handler) {
@@ -23,7 +24,7 @@ function listen(handler) {
   });
 }
 
-test('round trip over loopback: Bearer key on the wire, one code returned', async () => {
+test('round trip over loopback: a proof on the wire, never the key, one code returned', async () => {
   const seen = [];
   const server = await listen((request, response) => {
     let body = '';
@@ -41,9 +42,10 @@ test('round trip over loopback: Bearer key on the wire, one code returned', asyn
       issuer: server.origin, key: KEY, allowInsecureLoopback: true,
     });
     assert.equal(code, CODE);
-    assert.deepEqual(seen, [{
-      method: 'POST', url: '/freebird/app/admission', auth: `Bearer ${KEY}`, body: '',
-    }]);
+    assert.equal(seen.length, 1);
+    const [{ auth, ...rest }] = seen;
+    assert.deepEqual(rest, { method: 'POST', url: '/freebird/app/admission', body: '' });
+    assertProof(auth, KEY, { path: '/freebird/app/admission' });
   } finally {
     await server.close();
   }

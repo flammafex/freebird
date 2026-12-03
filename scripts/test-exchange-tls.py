@@ -10,6 +10,8 @@ import subprocess
 import tempfile
 import time
 
+from freebird_app_proof import KEY_BYTES
+
 EXPECTED = (
     b"exchange TLS: source Issuer allows both page origins and refuses a third\n"
     b"exchange TLS: redemption 200; Origin replay 401\n"
@@ -159,7 +161,7 @@ def main():
                              "3", "--ca", ca]).strip()
             require(re.fullmatch(rb"[0-9a-f]{64}", source_id), "source key ID missing")
             app_key = run([binary, "app-add", a_state, "exchange-tls", "10"]).strip()
-            require(re.fullmatch(rb"fba_[A-Za-z0-9_-]{43}", app_key), "app key missing")
+            require(KEY_BYTES.fullmatch(app_key), "app key missing")
             secrets.append(app_key)
             key_file = tmp / "app-key"
             with os.fdopen(os.open(key_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as stream:
