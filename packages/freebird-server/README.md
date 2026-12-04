@@ -259,7 +259,7 @@ integers too large for JavaScript to represent exactly throw.
 
 The chain shows that a list extends an earlier one. It cannot stop an Issuer
 from showing different lists to different readers; save heads and compare
-them, or submit them to a Witness network, to detect that.
+them, or record them with a public timestamping service, to detect that.
 
 ## Refund or return tokens after serving a request (reverse flow, experimental)
 

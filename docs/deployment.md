@@ -375,7 +375,7 @@ tokens obtained for the old one stop working.
 The Issuer follows each source's keys and logs each change with the prefix
 `exchange follower:`. It publishes its sources at `/freebird/exchange-sources`
 as a hash-chained trust list without daily caps. Save its `head` and compare
-it later, or submit it to a Witness network, to detect a rewritten list.
+it later, or record it with a public timestamping service, to detect a rewritten list.
 Exchange changes also change the recovery catalog, so the retire timer writes
 a fresh backup after them.
 

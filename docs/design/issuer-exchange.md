@@ -14,7 +14,7 @@ RFC 9577 allows an Origin to offer several challenges, one per Issuer. RFC 9576 
 
 With exchange, only B learns which source Issuer a user came from, and only at exchange time. Origins that trust B see one anonymity set: everyone who holds B's tokens. The reverse-flow draft describes the same loop in its Section 2.3: an Issuer may require a token from elsewhere before issuing its own. Freebird's standing tokens already use that path.
 
-Of the applications that motivated this design, Clout's earlier federation already worked this way, and Rendezvous can use it for federation between servers. Prestige and Scarcity do not need cross-Issuer trust. Letting one Origin trust several Issuers stays on the [roadmap](../roadmap.md) for a future application that needs several large, equivalent Issuers. Running one Issuer on several hosts for availability is a separate problem that this design does not address.
+Letting one Origin trust several Issuers is [not planned](../roadmap.md#one-idea-is-not-planned) unless an application needs several large, equivalent Issuers. Running one Issuer on several hosts for availability is a separate problem that this design does not address.
 
 ## An exchange step by step
 
@@ -146,7 +146,7 @@ B publishes its sources at `GET /freebird/exchange-sources`, so that users and a
 
 Every `exchange-add`, `exchange-set`, `exchange-remove`, and source key change appends a version. The chain works like the key history's: `chain_0 = SHA-256("freebird-exchange-sources-v1\0" || u16(len(name)) || name || E_0)` and `chain_i = SHA-256(chain_{i-1} || E_i)`, where `E_i` is the canonical encoding of version `i`. The list publishes everything that affects users' tokens or anonymity. It does not publish daily caps: they describe business volume, do not affect anonymity, and would tell an attacker the exact damage budget of a compromised partner. `render-nginx` serves the route like the key history.
 
-Anyone who saves a head can check that a later list extends it. As with the key history, the chain cannot stop B from showing different lists to different readers. Readers who compare heads detect that. Operators can submit each head to a [Witness](https://git.carpocratian.org/sibyl/witness) network, so that the receipts give independent, timestamped evidence of which list B published when. RFC 9576 and the reverse-flow draft (Section 6.1) both recommend this kind of consistency check.
+Anyone who saves a head can check that a later list extends it. As with the key history, the chain cannot stop B from showing different lists to different readers. Readers who compare heads detect that. Operators can record each head with a public timestamping service or transparency log, so that the receipts give independent, timestamped evidence of which list B published when. RFC 9576 and the reverse-flow draft (Section 6.1) both recommend this kind of consistency check.
 
 ## Recovery, rotation, and backups
 
