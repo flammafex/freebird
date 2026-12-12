@@ -394,6 +394,7 @@ async fn rotate_live(path: &str, start: bool) -> Result<()> {
                 control::KEY_CHANGE_TIMEOUT,
             )
             .await?;
+            text.push_str(&format!("New {name} key: {}\n", public_id(&key_id)));
         }
         text.push_str(&match series.series {
             LiveSeries::Credit => format!(
