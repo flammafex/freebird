@@ -21,6 +21,7 @@ The independent review must cover these parts, including their timing and fault 
 - **Anonymous credits:** the unaudited `anonymous-credit-tokens` crate, Freebird's wrapper in `crypto/src/credit.rs`, and the WebAssembly build in `packages/freebird-credit-wasm`.
 - **The HTTPS client** (`reqwest` with `rustls`, the `aws-lc-rs` provider for hybrid ML-KEM key exchange, and Web PKI roots), configured in `privacy_pass_service/src/tls.rs`, which an Origin uses to follow a remote Issuer and an Issuer uses to follow its exchange sources.
 - **The protocol integration:** how the Issuer and Origin parse requests, store one-use state, and use these primitives.
+- **Read-only store inspection:** the SQLite virtual file system in `privacy_pass_service/src/fsutil.rs` (`inspect_sqlite`), which `doctor`, `rotation-due`, and backups use to read the stores without creating their WAL or shared-memory files. It is `unsafe` FFI.
 
 Every other gate is met. CI repeats the automated checks on every change, and [recorded evidence](#recorded-evidence-supports-the-met-gates) covers the campaigns and drills:
 
@@ -93,6 +94,9 @@ Each role runs one loopback HTTP process under a separate systemd user. The [dep
 
 The admission, Issuer key, and Origin stores use SQLite WAL/FULL and separate lifetime OS locks.
 Configure nginx not to cache or retry these requests and not to log token or invitation headers or bodies. Its error log can record client IP addresses.
+Each rendered Freebird server block sets its own `access_log` with a format of host name, method, status, and size. Before this, the file set its log at the `http` level, where it did not replace a distribution's http-level `access_log`, so Freebird's hosts were also logged with client addresses and full request lines.
+The services log no per-request lines. They keep in-memory counters of HTTP statuses by route pattern and of Origin token-check outcomes, log one summary line per UTC hour when the counts changed, and serve the counters at `/freebird/metrics` on their loopback listeners, which the rendered nginx file does not proxy. The counters carry no token, code, key material, address, scope, or header value. A local user who can reach the loopback listeners can read them, which the single-tenant host requirement already covers.
+`doctor` reads the stores through read-only SQLite connections that never create WAL or shared-memory files, makes one unauthenticated request to each service, and never takes the stores' locks or prints secrets. Its Origin probe records at most one challenge row per hour, like any visitor. Running `doctor` is not a security review.
 An operator who runs both roles can correlate network metadata. The setup does not support replicas, shared hosts, production containers, alternative proxies, CDNs, or load balancers.
 The Docker Compose stack in `deploy/container/` exists only for local evaluation. It keeps each role in its own container and volume but generates a throwaway CA and lacks the systemd hardening, serving permission, and backup procedure.
 

@@ -198,9 +198,13 @@ async fn run() -> Result<()> {
         .timeout(Duration::from_secs(15))
         .use_preconfigured_tls(tls::client_config(None)?);
     if let Some((ca, ip)) = tls {
+        // Accept a system CA bundle, such as /etc/ssl/certs/ca-certificates.crt, or one private CA.
+        const MAX_CA_BYTES: u64 = 1024 * 1024;
         let mut pem = Vec::new();
-        std::fs::File::open(ca)?.take(65537).read_to_end(&mut pem)?;
-        ensure!(pem.len() <= 65536, "CA file too large");
+        std::fs::File::open(ca)?
+            .take(MAX_CA_BYTES + 1)
+            .read_to_end(&mut pem)?;
+        ensure!(pem.len() as u64 <= MAX_CA_BYTES, "CA file too large");
         let certificates = tls::certificates(&pem)?;
         builder = builder
             .use_preconfigured_tls(tls::client_config(Some(&certificates))?)

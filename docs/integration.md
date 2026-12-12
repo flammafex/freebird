@@ -26,6 +26,12 @@ browser ──► nginx ──auth_request──► Freebird Origin (checks + sp
 
 ## nginx checks tokens before proxying protected requests.
 
+If your application already has its own nginx site, follow
+[Protect a service](protect-a-service.md): set `origin_site = false` and include
+the snippet from `render-nginx <config> --auth-snippet`. This section describes
+the commented examples in the rendered file, which also cover scopes chosen
+per request.
+
 Copy the locations between `BEGIN app-protection example` and
 `END app-protection example` in the nginx template into the server block
 that serves your application. The example is commented out at the end of
