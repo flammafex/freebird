@@ -135,7 +135,7 @@ def main():
             config = tmp / "freebird.toml"
             issuer_dir, origin_dir = tmp / "issuer-state", tmp / "origin-state"
             stdout = run([binary, "setup", config], data=(
-                b"issuer.test\norigin.test\n\nn\nn\nissuer-state\norigin-state\n"))
+                b"issuer.test\norigin.test\n\nn\nn\nissuer-state\norigin-state\n\n"))
             genesis = re.search(rb"^Genesis key ID: ([0-9a-f]{64})$", stdout, re.MULTILINE)
             require(genesis is not None, "genesis key ID missing from setup summary")
             genesis_id = genesis.group(1).decode()
@@ -235,7 +235,7 @@ def main():
             backups = live / "backups"
             backups.mkdir()
             run([binary, "setup", live_config], data=(
-                b"issuer.test\norigin.test\n\nn\nn\nissuer-state\norigin-state\n"))
+                b"issuer.test\norigin.test\n\nn\nn\nissuer-state\norigin-state\n\n"))
             live_issuer_port, live_origin_port = port(), port()
             text = live_config.read_text()
             text = set_value(text, "issuer_listen", f'"127.0.0.1:{live_issuer_port}"')

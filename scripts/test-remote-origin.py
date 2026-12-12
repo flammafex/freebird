@@ -6,8 +6,11 @@ Host A runs the Issuer behind nginx TLS with a test CA. Host B has only an Origi
 refusal on an unreachable or untrusted Issuer, redemption across the two hosts, and key rotation
 learned over HTTPS. It needs FREEBIRD_NGINX; without it, the test prints a skip message and exits 0.
 
-Only fixed statuses are printed. The invitation is kept out of diagnostics.
+Only fixed statuses and doctor findings are printed. The invitation is kept out of diagnostics.
 """
+import base64
+import hashlib
+from http.client import HTTPConnection
 import os
 from pathlib import Path
 import re
@@ -48,6 +51,31 @@ def substitute(text, old, new, count):
     return text.replace(old, new)
 
 
+def record_refusals(number, key_id):
+    """Present one token with an unknown key and one with a bad signature to the test Origin."""
+    conn = HTTPConnection("127.0.0.1", number, timeout=10)
+    path = "/private-token/protected"
+    try:
+        conn.request("GET", path)
+        response = conn.getresponse()
+        challenge = re.match(r'^PrivateToken challenge="([^"]+)"',
+                             response.getheader("WWW-Authenticate", ""))
+        require(response.status == 401 and challenge, "no challenge for metrics test")
+        digest = hashlib.sha256(base64.urlsafe_b64decode(challenge.group(1))).digest()
+        response.read()
+        key = bytes.fromhex(key_id)
+        unknown = bytes([key[0] ^ 1]) + key[1:]
+        for token_key in (unknown, key):
+            wire = b"\x00\x02" + bytes(32) + digest + token_key + bytes(256)
+            token = base64.urlsafe_b64encode(wire).decode("ascii")
+            conn.request("GET", path, headers={"Authorization": f'PrivateToken token="{token}"'})
+            response = conn.getresponse()
+            require(response.status == 401, "invalid token did not receive a challenge")
+            response.read()
+    finally:
+        conn.close()
+
+
 def main():
     nginx = os.environ.get("FREEBIRD_NGINX")
     if not nginx:
@@ -74,8 +102,16 @@ def main():
                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                     timeout=timeout)
             diagnostics.append(result.stderr)
-            require((result.returncode == 0) == succeeds, "unexpected command status")
+            require(succeeds is None or (result.returncode == 0) == succeeds, "unexpected command status")
             return result
+
+        def doctor(config, label, *flags):
+            result = run([binary, "doctor", config, *flags], succeeds=None)
+            report = result.stdout.decode()
+            print(f"remote origin doctor ({label}, exit {result.returncode}):", flush=True)
+            print(report, end="", flush=True)
+            require(result.returncode == 0, "doctor found a failure")
+            return report
 
         def start(args, name):
             log = tmp / f"{name}.diagnostic"
@@ -161,8 +197,9 @@ def main():
             run(["openssl", "x509", "-req", "-in", tmp / "leaf.csr", "-CA", ca,
                  "-CAkey", tmp / "ca.key", "-CAcreateserial", "-out", cert,
                  "-days", "1", "-extfile", tmp / "extensions"])
-            tls, http, issuer_port, b_origin = [port() for _ in range(4)]
-            require(len({tls, http, issuer_port, b_origin}) == 4, "port allocation collision")
+            tls, http, issuer_port, a_origin, b_origin = [port() for _ in range(5)]
+            require(len({tls, http, issuer_port, a_origin, b_origin}) == 5,
+                    "port allocation collision")
 
             phase = "Issuer setup on host A"
             a = tmp / "a"
@@ -170,12 +207,13 @@ def main():
             config_a = a / "freebird.conf"
             setup = run([binary, "setup", config_a], data=(
                 f"issuer.test:{tls}\norigin.test:{tls}\n\nn\nn\n"
-                "issuer-state\norigin-state\n").encode())
+                "issuer-state\norigin-state\n\n").encode())
             genesis = re.search(rb"^Genesis key ID: ([0-9a-f]{64})$", setup.stdout, re.MULTILINE)
             require(genesis is not None, "genesis key ID missing from setup summary")
             genesis_id = genesis.group(1).decode()
-            config_a.write_text(set_value(config_a.read_text(), "issuer_listen",
-                                          f'"127.0.0.1:{issuer_port}"'))
+            config_a.write_text(set_value(set_value(config_a.read_text(), "issuer_listen",
+                                                    f'"127.0.0.1:{issuer_port}"'),
+                                          "origin_listen", f'"127.0.0.1:{a_origin}"'))
             active = re.search(rb"^active ([0-9a-f]{64}) ",
                                run([binary, "issuer-key-status", a / "issuer-state"]).stdout,
                                re.MULTILINE)
@@ -212,6 +250,16 @@ def main():
             children_by_name["nginx"] = proxy
             wait_ready(tls, proxy)
             print("remote origin host A TLS: passed")
+
+            phase = "doctor on host A through public nginx TLS"
+            local_origin, _ = start([binary, "serve-origin", "--config", config_a], "origin-a")
+            wait_ready(a_origin, local_origin)
+            report = doctor(config_a, "host A with nginx TLS", "--public", "--ca", ca,
+                            "--connect", "127.0.0.1")
+            require("the public directory's keys match" in report
+                    and "the public challenge key matches loopback" in report,
+                    "doctor did not compare both nginx TLS routes with loopback")
+            stop(local_origin)
 
             phase = "origin setup without a route to the Issuer"
             b = tmp / "b"
@@ -269,6 +317,24 @@ def main():
                           f"http://127.0.0.1:{b_origin}"], data=invitation + b"\n").stdout
             require(output == EXPECTED, "cross-host reference client status mismatch")
             print("remote origin redemption: passed")
+
+            phase = "doctor on Origin-only host B with remote Issuer and live metrics"
+            record_refusals(b_origin, genesis_id)
+            report = doctor(config_b, "host B with remote Issuer")
+            require("read the configured remote Issuer directory" in report
+                    and "accepted=1" in report and "replayed=1" in report
+                    and "unknown_key=1, bad_signature=1" in report
+                    and "warn origin metrics:" in report,
+                    "doctor did not report the issued and refused requests")
+
+            phase = "public doctor with the Origin's site managed by the operator"
+            external = b / "external.conf"
+            external.write_text(set_value(config_b.read_text(), "origin_site", "false"))
+            report = doctor(external, "host B with its own site", "--public", "--ca", ca,
+                            "--connect", "127.0.0.1")
+            require("info public: origin_site = false; your own site serves remote-origin.test."
+                    in report and "origin (public)" not in report,
+                    "doctor probed the operator's site instead of skipping it")
 
             phase = "key rotation over HTTPS"
             stop(children_by_name.pop("origin"))

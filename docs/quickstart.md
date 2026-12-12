@@ -88,7 +88,7 @@ The token worked once (`redemption: 200`), the second use was refused
 Each program counts what it did, without recording anything about who did it:
 
 ```sh
-curl -s http://127.0.0.1:8082/freebird/metrics | grep requests_total
+curl -s http://127.0.0.1:8082/freebird/metrics | grep '^freebird_origin_requests_total'
 ```
 
 ```text

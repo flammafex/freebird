@@ -1,5 +1,5 @@
 //! This client tests an application route that nginx protects through `auth_request` to the origin.
-//! It fetches a challenge from `CHALLENGE_URL`, obtains one token, and presents it twice to
+//! It requests a challenge from `CHALLENGE_URL` using `METHOD`, obtains one token, and presents it twice to
 //! `PRESENT_URL` using `METHOD`. If `PRESENT_URL` is omitted, it uses `CHALLENGE_URL`.
 //! It prints the status codes and first presentation's response body and does not print
 //! the invitation, token, or challenge bytes.
@@ -201,21 +201,27 @@ fn read_invitation() -> Result<String> {
     Ok(invitation)
 }
 
+fn read_ca(path: &str) -> Result<rustls::ClientConfig> {
+    // Allow a system CA bundle as well as a single private CA, while bounding the input.
+    const MAX_CA_BYTES: usize = 1024 * 1024;
+    let mut pem = Vec::new();
+    File::open(path)?
+        .take(MAX_CA_BYTES as u64 + 1)
+        .read_to_end(&mut pem)?;
+    ensure!(pem.len() <= MAX_CA_BYTES, "CA file too large");
+    let certificates = tls::certificates(&pem)?;
+    tls::client_config(Some(&certificates))
+}
+
 async fn run() -> Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     let options = options(&args)?;
     let invitation = read_invitation()?;
-    let mut pem = Vec::new();
-    File::open(&options.tls_ca)?
-        .take(65537)
-        .read_to_end(&mut pem)?;
-    ensure!(pem.len() <= 65536, "CA file too large");
-    let certificates = tls::certificates(&pem)?;
     let mut builder = Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(15))
-        .use_preconfigured_tls(tls::client_config(Some(&certificates))?)
+        .use_preconfigured_tls(read_ca(&options.tls_ca)?)
         .https_only(true);
     for url in [&options.issuer, &options.challenge, &options.present] {
         builder = builder.resolve(
@@ -257,9 +263,15 @@ async fn run() -> Result<()> {
 
     // Request the route without credentials and check that the challenge names a usable directory key
     // and the configured issuer and origin.
+    let payload: &'static [u8] = if options.method == Method::POST {
+        b"ping"
+    } else {
+        b""
+    };
     let response = client
-        .get(options.challenge.clone())
+        .request(options.method.clone(), options.challenge.clone())
         .header("Cache-Control", "no-store")
+        .body(payload)
         .send()
         .await?;
     ensure!(response.status().as_u16() == 401, "challenge status");
@@ -313,11 +325,6 @@ async fn run() -> Result<()> {
     public.verify(&token.token_input(), &token.authenticator)?;
     let authorization = build_authorization_header(&token);
 
-    let payload: &'static [u8] = if options.method == Method::POST {
-        b"ping"
-    } else {
-        b""
-    };
     let mut results = Vec::new();
     for _ in 0..2 {
         let mut request = client
@@ -355,6 +362,20 @@ async fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_ca_bundle() {
+        let path = "/etc/ssl/cert.pem";
+        let pem = std::fs::read(path).unwrap();
+        let count = tls::certificates(&pem).unwrap().len();
+        assert!(count > 1);
+        assert!(read_ca(path).is_ok());
+        println!(
+            "Parsed {count} certificates from {path} ({} bytes)",
+            pem.len()
+        );
+    }
 
     #[test]
     fn directory_keys_follow_not_before() {

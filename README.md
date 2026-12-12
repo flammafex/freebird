@@ -56,24 +56,19 @@ Your application never handles cryptography. nginx forwards a request to it only
 
 ## Try it on your machine
 
-The evaluation stack runs the Issuer, the Origin, nginx, and the browser demo in local containers. It needs Docker and takes several minutes to build the first time:
-
-```sh
-compose="docker compose -f deploy/container/compose.yaml"
-$compose up --build -d
-$compose exec -T proxy cat /etc/letsencrypt/freebird-eval-ca.pem > freebird-eval-ca.pem
-```
-
-Import `freebird-eval-ca.pem` into a separate browser profile, then open `https://origin.localhost:8443/`. The page solves a puzzle, obtains a token, and spends it. The [evaluation guide](docs/evaluation.md) also covers app admission, key rotation, and cleanup.
+The [quickstart](docs/quickstart.md) builds Freebird from this checkout and runs an Issuer and an Origin on your machine. It needs only a Rust toolchain and takes about five minutes, most of them compiling. You write a four-line config file, run `setup`, start both services, check them with `doctor`, and then issue, spend, and replay one token. The [evaluation stack](docs/evaluation.md) runs the same pieces, plus nginx and a browser demo, in local containers.
 
 ## Where to go next
 
 | If you want to | Read |
 | --- | --- |
+| See it work in five minutes | [Quickstart](docs/quickstart.md) |
+| Run it on a server with HTTPS | [Deploy on a server](docs/deployment.md) |
+| Put a token check in front of a site you already run | [Protect a service](docs/protect-a-service.md) |
+| Let your application decide who gets tokens | [Integration guide](docs/integration.md), then [app admission](docs/app-admission.md) |
+| Keep it running: rotation, upgrades, monitoring, backups | [Maintain a deployment](docs/maintenance.md) |
+| Find out why something fails | [Troubleshooting](docs/troubleshooting.md) |
 | Learn the vocabulary and the privacy model | [Concepts](docs/concepts.md) |
-| Protect your application's routes | [Integration guide](docs/integration.md), then [app admission](docs/app-admission.md) |
-| Run it on a server | [Single-host deployment](docs/deployment.md), then [backup and recovery](docs/recovery.md) |
-| Run it from source and use the CLI directly | [Local runner](docs/quick-start.md) |
 | Read the exact wire formats and rules | [Protocol contract](docs/protocol/contract.md) |
 | Check the security posture before testing | [SECURITY.md](SECURITY.md) |
 

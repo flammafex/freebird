@@ -129,7 +129,7 @@ Freebird stores no user accounts and receives no end-user identities. Any knowle
 
 ### Operation
 
-- **Config file**: `/etc/freebird/freebird.conf`. It configures both servers and the generated nginx file. `setup` asks seven questions, writes it, and initializes both roles.
+- **Config file**: `/etc/freebird/freebird.conf`. It configures both servers and the generated nginx file. `setup` asks eight questions, writes it, initializes both roles, and takes the first backup. `doctor` checks it and everything that depends on it.
 
 - **State directory**: Each role's private directory of SQLite databases and secrets. The Issuer's directory holds the signing keys and admission records. The Origin's directory holds public keys and the record of spent tokens.
 

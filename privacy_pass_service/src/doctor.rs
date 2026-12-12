@@ -620,15 +620,19 @@ fn check_series<'a>(
     let (current, mut scheduled): (Vec<_>, Vec<_>) = keys.partition(|key| key.start <= now);
     let current = current.into_iter().max_by_key(|key| key.start);
     if let Some(key) = current {
+        let when = if key.start == 0 {
+            "(genesis key from setup)".to_owned()
+        } else {
+            format!(
+                "started {} ({} days ago)",
+                utc(key.start),
+                (now - key.start) / DAY
+            )
+        };
         report.add(
             Pass,
             "keys",
-            format!(
-                "{name} current key {} started {} ({} days ago)",
-                short_id(key.id),
-                utc(key.start),
-                (now - key.start) / DAY
-            ),
+            format!("{name} current key {} {when}", short_id(key.id)),
         );
     } else {
         report.add(Fail, "keys", no_active);
@@ -1114,6 +1118,8 @@ async fn check_local_issuer(
                     format!("the Issuer is not running or not listening on {addr}"),
                     ISSUER_LOG,
                 );
+                // A second request to the same unreachable listener adds no useful finding.
+                return None;
             } else {
                 report.advise(
                     Fail,
@@ -1500,6 +1506,17 @@ async fn check_public(
             None
         }
     };
+    if !config.origin_site {
+        report.add(
+            Info,
+            "public",
+            format!(
+                "origin_site = false; your own site serves {}. Test a protected route with examples/sidecar_client (docs/protect-a-service.md).",
+                config.origin_name
+            ),
+        );
+        return;
+    }
     let url = format!("https://{}{PROTECTED}", config.origin_name);
     let result = async {
         let url = Url::parse(&url)?;

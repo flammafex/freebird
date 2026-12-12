@@ -38,6 +38,8 @@ Set up and check:
   freebird-privacy-pass-service setup <config-file>  — Initialize the roles in the configuration.
   freebird-privacy-pass-service setup-origin <config-file>  — Initialize an Origin for a remote Issuer.
   freebird-privacy-pass-service render-nginx <config-file>  — Print the nginx configuration.
+  freebird-privacy-pass-service render-nginx <config-file> --auth-snippet  — Print the include file that protects routes of an existing nginx site.
+  freebird-privacy-pass-service render-nginx <config-file> --http-only  — Print only the plain-HTTP blocks, for obtaining the first certificates.
   freebird-privacy-pass-service doctor <config-file> [--public] [--ca <pem-file>] [--connect <ip>] [--nginx <file>]  — Check state and test the running services.
 
 Run:
@@ -98,10 +100,11 @@ Other:
 
 const DETAILS: &str = "\
 Details:
-setup asks seven questions and writes <config-file> if it is absent, then
+setup asks eight questions and writes <config-file> if it is absent, then
 initializes BOTH roles from it (Origin from the Issuer's genesis public key)
-and, as root, gives each state directory to its service user. It refuses if
-either state directory exists. setup-origin asks four questions instead and
+and, as root, gives each state directory to its service user. It takes the first
+cold backup if backup_dir is set and refuses if either state directory exists.
+setup-origin asks four questions instead and
 writes an Origin-only config (roles = origin); setup with such a config
 initializes the Origin from the remote Issuer's directory over HTTPS.
 render-nginx prints the nginx file for the config. With --config, `pow`,
@@ -966,7 +969,7 @@ fn yes_no(answer: &str) -> std::result::Result<String, String> {
 /// Collects the answers for a new configuration and validates the whole file before returning it.
 fn guided(path: &Path, input: &mut impl BufRead) -> Result<String> {
     eprintln!(
-        "No configuration at {}. Answer seven questions to create it.\nPress Enter to accept a [default]. You can edit the file later.",
+        "No configuration at {}. Answer eight questions to create it.\nPress Enter to accept a [default]. You can edit the file later.",
         path.display()
     );
     let name = |answer: &str| {
@@ -978,13 +981,13 @@ fn guided(path: &Path, input: &mut impl BufRead) -> Result<String> {
     };
     let issuer_name = ask(
         input,
-        "1/7 Issuer public name (for example issuer.example.org)",
+        "1/8 Issuer public name (for example issuer.example.org)",
         None,
         name,
     )?;
     let origin_name = ask(
         input,
-        "2/7 Origin public name (for example origin.example.org)",
+        "2/8 Origin public name (for example origin.example.org)",
         None,
         |answer: &str| {
             let value = name(answer)?;
@@ -1000,7 +1003,7 @@ fn guided(path: &Path, input: &mut impl BufRead) -> Result<String> {
     );
     let browser_origin = ask(
         input,
-        "3/7 Browser origins (space-separated https://host[:port], empty for none)",
+        "3/8 Browser origins (space-separated https://host[:port], empty for none)",
         Some(""),
         |answer: &str| {
             BrowserOrigins::parse(answer)
@@ -1010,13 +1013,13 @@ fn guided(path: &Path, input: &mut impl BufRead) -> Result<String> {
     )?;
     let pow = ask(
         input,
-        "4/7 Offer the public proof-of-work puzzle to anyone? (y/n)",
+        "4/8 Offer the public proof-of-work puzzle to anyone? (y/n)",
         Some("n"),
         yes_no,
     )? == "true";
     let app_admission = ask(
         input,
-        "5/7 Let application servers request admission codes (app admission)? (y/n)",
+        "5/8 Let application servers request admission codes (app admission)? (y/n)",
         Some("n"),
         yes_no,
     )? == "true";
@@ -1028,15 +1031,30 @@ fn guided(path: &Path, input: &mut impl BufRead) -> Result<String> {
     };
     let issuer_state = ask(
         input,
-        "6/7 Issuer state directory",
+        "6/8 Issuer state directory",
         Some(config::DEFAULT_ISSUER_STATE),
         directory,
     )?;
     let origin_state = ask(
         input,
-        "7/7 Origin state directory",
+        "7/8 Origin state directory",
         Some(config::DEFAULT_ORIGIN_STATE),
         directory,
+    )?;
+    let backup_dir = ask(
+        input,
+        "8/8 Backup directory on storage outside server snapshots (absolute path, empty to set later)",
+        Some(""),
+        |answer| {
+            if answer.is_empty()
+                || (Path::new(answer).is_absolute()
+                    && answer.bytes().all(|b| matches!(b, b' '..=b'~') && !matches!(b, b'"' | b'\\')))
+            {
+                Ok(answer.to_owned())
+            } else {
+                Err("use an absolute printable ASCII path without quotes or backslashes, or leave it empty".into())
+            }
+        },
     )?;
     let mut settings = Settings::new(&issuer_name, &origin_name);
     settings.browser_origin = browser_origin;
@@ -1044,6 +1062,7 @@ fn guided(path: &Path, input: &mut impl BufRead) -> Result<String> {
     settings.app_admission = app_admission;
     settings.issuer_state = issuer_state;
     settings.origin_state = origin_state;
+    settings.backup_dir = backup_dir;
     let text = settings.file_text();
     let base = path
         .parent()
@@ -1694,6 +1713,35 @@ fn setup_both(path: &Path, config: &Config, created: bool) -> Result<()> {
             .map_err(|_| "cannot give Origin state to its service user; partial state retained")?;
     }
 
+    let backup = config
+        .backup_dir
+        .as_deref()
+        .map(|root| {
+            let take = || -> anyhow::Result<_> {
+                match fs::metadata(root) {
+                    Ok(metadata) => anyhow::ensure!(metadata.is_dir(), "backup_dir is not a directory"),
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                        // Create only the final component; a missing mount/parent is a refusal.
+                        DirBuilder::new().mode(0o700).create(root)?;
+                        File::open(root.parent().unwrap_or(Path::new("/")))?.sync_all()?;
+                    }
+                    Err(error) => return Err(error.into()),
+                }
+                let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
+                Ok(rotation::backup_if_changed(config, root, now)?.0)
+            };
+            take().map_err(|error| {
+                leak_with(
+                    &format!(
+                        "state is initialized but not backed up; fix backup_dir or move any incomplete backup aside, then run retire {} with both services stopped",
+                        path.display(),
+                    ),
+                    error,
+                )
+            })
+        })
+        .transpose()?;
+
     let on = |enabled: bool| if enabled { "on" } else { "off" };
     let browser = config
         .browser_origin
@@ -1707,22 +1755,39 @@ fn setup_both(path: &Path, config: &Config, created: bool) -> Result<()> {
         "Initialized Issuer state: {}\n\
          Initialized Origin state: {}\n\
          Genesis key ID: {}\n\
-         Puzzle: {}; app admission: {}; browser origin: {}\n\
-         Next steps:\n\
-         \x20 1. Write the nginx file: freebird-privacy-pass-service render-nginx {} > /etc/nginx/conf.d/freebird.conf\n\
-         \x20 2. Obtain TLS certificates for both names, then run nginx -t.\n\
-         \x20 3. Record the key ID in the external key catalog and take a cold backup (docs/recovery.md).\n\
-         \x20 4. Create /etc/freebird/serving-enabled, then start freebird-issuer and freebird-origin.\n\
-         \x20 5. Create invitations with provision-live as the Issuer's service user.\n\
-         \x20 6. Check everything: freebird-privacy-pass-service doctor {}\n",
+         Puzzle: {}; app admission: {}; browser origin: {}\n",
         issuer.display(),
         origin.display(),
         public_id(&key_id),
         on(config.pow),
         on(config.app_admission),
         browser,
-        path.display(),
-        path.display(),
+    ));
+    if let Some(backup) = &backup {
+        summary.push_str(&format!("First backup: {}\n", backup.display()));
+    }
+    summary.push_str(&format!(
+        "Next steps:\n\
+         \x20 1. Write the nginx file: freebird-privacy-pass-service render-nginx {} > /etc/nginx/conf.d/freebird.conf\n\
+         \x20 2. Obtain TLS certificates for both names, then run nginx -t.\n",
+        path.display()
+    ));
+    let start = if backup.is_none() {
+        summary.push_str(&format!(
+            "  3. Set backup_dir, then run freebird-privacy-pass-service retire {} once with both services stopped to take the first cold backup.\n",
+            path.display()
+        ));
+        4
+    } else {
+        3
+    };
+    summary.push_str(&format!(
+        "  {start}. Create /etc/freebird/serving-enabled, then start freebird-issuer and freebird-origin.\n\
+         \x20 {}. Create invitations with provision-live as the Issuer's service user.\n\
+         \x20 {}. Check everything: freebird-privacy-pass-service doctor {}\n",
+        start + 1,
+        start + 2,
+        path.display()
     ));
     let mut stdout = io::stdout().lock();
     stdout
@@ -2149,9 +2214,15 @@ async fn run(args: &[String]) -> Result<()> {
             )
             .await
         }
-        [command, path] if command == "render-nginx" => {
+        [command, path, options @ ..] if command == "render-nginx" => {
+            let render = match options {
+                [] => config::render_nginx,
+                [flag] if flag == "--auth-snippet" => config::render_auth_snippet,
+                [flag] if flag == "--http-only" => config::render_nginx_http_only,
+                _ => return Err("invalid arguments"),
+            };
             let config = load_config(path)?;
-            let text = config::render_nginx(&config, path).map_err(leak)?;
+            let text = render(&config, path).map_err(leak)?;
             let mut stdout = io::stdout().lock();
             stdout
                 .write_all(text.as_bytes())
@@ -2339,7 +2410,7 @@ mod tests {
     #[test]
     fn guided_setup_accepts_a_browser_origin_list() {
         let mut answers =
-            &b"issuer.test\norigin.test\n https://origin.test   https://b.test:8443 \n\n\n\n\n"[..];
+            &b"issuer.test\norigin.test\n https://origin.test   https://b.test:8443 \n\n\n\n\n\n"[..];
         let text = super::guided(std::path::Path::new("freebird.conf"), &mut answers).unwrap();
         assert!(text.contains("browser_origin = \"https://origin.test https://b.test:8443\"\n"));
     }

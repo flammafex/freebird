@@ -134,7 +134,7 @@ def main():
             config = tmp / "freebird.conf"
             issuer_dir, origin_dir = tmp / "issuer-state", tmp / "origin-state"
             setup = run([binary, "setup", config], data=(
-                b"issuer.test\norigin.test\n\nn\nn\nissuer-state\norigin-state\n"))
+                b"issuer.test\norigin.test\n\nn\nn\nissuer-state\norigin-state\n\n"))
             genesis = re.search(rb"^Genesis key ID: ([0-9a-f]{64})$", setup.stdout, re.MULTILINE)
             require(genesis is not None, "genesis key ID missing from setup summary")
             genesis_id = genesis.group(1).decode()
