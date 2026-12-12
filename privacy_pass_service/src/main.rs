@@ -550,14 +550,30 @@ fn origin_key_status(dir: &Path) -> Result<()> {
     print_status(status.now, status.high_water, &rows)
 }
 
-async fn serve(router: axum::Router, bind: SocketAddr) -> Result<()> {
+async fn serve(
+    router: axum::Router,
+    bind: SocketAddr,
+    metrics: Arc<freebird_privacy_pass_service::metrics::Metrics>,
+) -> Result<()> {
+    use freebird_privacy_pass_service::metrics;
+
     let listener = tokio::net::TcpListener::bind(bind)
         .await
         .map_err(|_| "cannot bind loopback listener")?;
     eprintln!("Experimental loopback HTTP only; no TLS or production-readiness claim.");
-    axum::serve(listener, router)
+    // Use matched route patterns only. Add the scrape route afterward to exclude scrapes.
+    let router = router
+        .route_layer(axum::middleware::from_fn_with_state(
+            metrics.clone(),
+            metrics::count_response,
+        ))
+        .merge(metrics::router(metrics.clone()));
+    let summary = tokio::spawn(metrics::summarize(metrics));
+    let result = axum::serve(listener, router)
         .await
-        .map_err(|_| "HTTP server failed")
+        .map_err(|_| "HTTP server failed");
+    summary.abort();
+    result
 }
 
 /// Keeps a configuration error's text for the exit message. The file holds no secrets, and the
@@ -804,8 +820,9 @@ async fn serve_issuer(run: IssuerRun<'_>) -> Result<()> {
     let control = ControlListener::bind(dir).map_err(|_| "cannot bind issuer control socket")?;
     let exchange_task = live_issuer.start_exchange_followers(run.key_notice);
     let stats_task = pow.map(|pow| tokio::spawn(async move { pow.flush_stats().await }));
+    let metrics = Arc::new(freebird_privacy_pass_service::metrics::Metrics::issuer(now));
     let result = tokio::select! {
-        result = serve(router, run.bind) => result,
+        result = serve(router, run.bind, metrics) => result,
         result = control.serve(store, clients, app_admission::ScopedPolicy::new(
             metadata_on,
             run.max_token_lifetime_hours,
@@ -872,7 +889,11 @@ async fn serve_origin(
     if let Some(follower) = follower {
         tokio::spawn(follower.run(origin.clone()));
     }
-    serve(origin::router(origin), bind).await
+    let metrics = Arc::new(freebird_privacy_pass_service::metrics::Metrics::origin(
+        now,
+        origin.outcomes(),
+    ));
+    serve(origin::router(origin), bind, metrics).await
 }
 
 /// Asks one question on stderr and reads one line from `input`. An empty line takes the default.

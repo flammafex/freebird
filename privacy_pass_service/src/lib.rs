@@ -22,6 +22,7 @@ pub mod issuer;
 pub mod key_history;
 pub mod key_status;
 pub mod key_store;
+pub mod metrics;
 pub mod origin;
 pub mod pow;
 pub mod reverse;
