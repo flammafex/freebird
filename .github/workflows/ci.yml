@@ -75,6 +75,14 @@ jobs:
         run: PYTHONDONTWRITEBYTECODE=1 python3 scripts/test-app-sidecar.py
         env:
           FREEBIRD_NGINX: /usr/sbin/nginx
+      - name: Protect routes of an existing site with the auth snippet (docs/protect-a-service.md)
+        run: PYTHONDONTWRITEBYTECODE=1 python3 scripts/test-existing-site.py
+        env:
+          FREEBIRD_NGINX: /usr/sbin/nginx
+      - name: Run every command in docs/quickstart.md
+        run: PYTHONDONTWRITEBYTECODE=1 python3 scripts/test-quickstart.py
+      - name: Walk a deployment through the operator lifecycle with doctor
+        run: PYTHONDONTWRITEBYTECODE=1 python3 scripts/test-operator-lifecycle.py
 
   browser-demo:
     runs-on: ubuntu-26.04
