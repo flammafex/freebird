@@ -27,7 +27,7 @@ KEYS = {"issuer_name", "origin_name", "browser_origin", "pow", "app_admission", 
         "origin_state", "issuer_listen", "origin_listen", "issuer_user", "origin_user",
         "follow_issuer", "issuer_directory", "key_notice_hours", "backup_dir", "batch_size",
         "public_metadata", "max_token_lifetime_hours", "reverse_max_tokens",
-        "standing_tokens", "credit_amount", "credit_epoch_days"}
+        "standing_tokens", "credit_amount", "credit_epoch_days", "origin_site"}
 
 
 def require(condition, message):
@@ -364,9 +364,9 @@ def main():
                     conf = substitute(conf, f"/etc/letsencrypt/live/{host}.test/privkey.pem",
                                       str(key), 1)
                 conf = substitute(conf, "/var/log/nginx/freebird-access.log",
-                                  str(tmp / "access.log"), 1)
+                                  str(tmp / "access.log"), 4)
                 conf = substitute(conf, "/var/log/nginx/freebird-error.log",
-                                  str(tmp / "error.log"), 1)
+                                  str(tmp / "error.log"), 4)
                 conf = substitute(conf, "/var/lib/letsencrypt", str(tmp / "acme"), 2)
                 conf = re.sub(r"^[ \t]*listen \[::\][^\n]*\n", "", conf, flags=re.MULTILINE)
                 conf = substitute(conf, "listen 80;", f"listen 127.0.0.1:{http};", 2)
