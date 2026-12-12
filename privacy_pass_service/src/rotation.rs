@@ -551,7 +551,13 @@ pub fn backup(config: &Config, root: &Path, now: u64) -> Result<PathBuf> {
             .is_dir(),
         "backup_dir is not a directory"
     );
-    let dir = root.join(format!("{BACKUP_PREFIX}{now}"));
+    // Name each backup after a later second than the newest one, so that two backups in the
+    // same second, or after the clock stepped back, still sort newest last.
+    let stamp = match newest_stamp(root)? {
+        Some(newest) if newest >= now => newest.checked_add(1).context("backup stamp overflow")?,
+        _ => now,
+    };
+    let dir = root.join(format!("{BACKUP_PREFIX}{stamp}"));
     DirBuilder::new()
         .mode(0o700)
         .create(&dir)
@@ -578,8 +584,23 @@ pub fn backup(config: &Config, root: &Path, now: u64) -> Result<PathBuf> {
     Ok(dir)
 }
 
+/// Returns the stamp of the newest backup directory in `root`, if any.
+fn newest_stamp(root: &Path) -> Result<Option<u64>> {
+    Ok(newest_backup(root)?.map(|(stamp, _)| stamp))
+}
+
 /// Returns the newest backup directory in `root` and its catalog, if any.
 pub fn latest_backup(root: &Path) -> Result<Option<(PathBuf, Value)>> {
+    newest_backup(root)?
+        .map(|(_, dir)| -> Result<(PathBuf, Value)> {
+            let text = fs::read_to_string(dir.join(CATALOG))
+                .with_context(|| format!("cannot read the catalog in {}", dir.display()))?;
+            Ok((dir, serde_json::from_str(&text)?))
+        })
+        .transpose()
+}
+
+fn newest_backup(root: &Path) -> Result<Option<(u64, PathBuf)>> {
     let mut newest: Option<(u64, PathBuf)> = None;
     for entry in fs::read_dir(root).context("cannot read backup_dir")? {
         let entry = entry?;
@@ -595,13 +616,7 @@ pub fn latest_backup(root: &Path) -> Result<Option<(PathBuf, Value)>> {
             newest = Some((stamp, entry.path()));
         }
     }
-    newest
-        .map(|(_, dir)| -> Result<(PathBuf, Value)> {
-            let text = fs::read_to_string(dir.join(CATALOG))
-                .with_context(|| format!("cannot read the catalog in {}", dir.display()))?;
-            Ok((dir, serde_json::from_str(&text)?))
-        })
-        .transpose()
+    Ok(newest)
 }
 
 /// Takes a backup only if the live key history or exchange trust state differs from the newest catalog. Returns the
@@ -1195,6 +1210,31 @@ mod tests {
         assert_eq!(activation_for(HOUR - SCHEDULE_MARGIN, HOUR), 2 * HOUR);
         assert_eq!(activation_for(HOUR - SCHEDULE_MARGIN + 1, HOUR), 3 * HOUR);
         assert_eq!(activation_for(T0, 24 * HOUR) % HOUR, 0);
+    }
+
+    #[test]
+    fn backups_in_the_same_second_or_after_a_clock_step_sort_newest_last() {
+        let _spawn_guard = crate::SPAWN_LOCK.blocking_read();
+        let (dir, config) = fixture();
+        let root = dir.path().join("backups");
+        DirBuilder::new().mode(0o700).create(&root).unwrap();
+        let first = backup(&config, &root, T0).unwrap();
+        // `setup` takes a backup, and a `rotate` run in the same second takes the next one.
+        let second = backup(&config, &root, T0).unwrap();
+        let third = backup(&config, &root, T0 - 10).unwrap();
+        assert_eq!(
+            first.file_name().unwrap(),
+            format!("freebird-{T0}").as_str()
+        );
+        assert_eq!(
+            second.file_name().unwrap(),
+            format!("freebird-{}", T0 + 1).as_str()
+        );
+        assert_eq!(
+            third.file_name().unwrap(),
+            format!("freebird-{}", T0 + 2).as_str()
+        );
+        assert_eq!(latest_backup(&root).unwrap().unwrap().0, third);
     }
 
     #[test]
