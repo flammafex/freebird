@@ -135,8 +135,9 @@ def main():
             for host in ("127.0.0.1", "issuer-b.test", "origin-b.test"):
                 conf = substitute(conf, f"/etc/letsencrypt/live/{host}/fullchain.pem", str(cert), 1)
                 conf = substitute(conf, f"/etc/letsencrypt/live/{host}/privkey.pem", str(key), 1)
-            conf = substitute(conf, "/var/log/nginx/freebird-access.log", str(tmp / "access.log"), 4)
-            conf = substitute(conf, "/var/log/nginx/freebird-error.log", str(tmp / "error.log"), 4)
+            # Each of the six server blocks (A's two Issuer blocks and all four of B's) sets its logs.
+            conf = substitute(conf, "/var/log/nginx/freebird-access.log", str(tmp / "access.log"), 6)
+            conf = substitute(conf, "/var/log/nginx/freebird-error.log", str(tmp / "error.log"), 6)
             conf = substitute(conf, "/var/lib/letsencrypt", str(tmp / "acme"), 3)
             conf = re.sub(r"^[ \t]*listen \[::\][^\n]*\n", "", conf, flags=re.MULTILINE)
             conf = substitute(conf, "listen 80;", f"listen 127.0.0.1:{http};", 3)
