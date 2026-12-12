@@ -1076,6 +1076,39 @@ pub fn render_nginx(config: &Config, source: &str) -> Result<String> {
     ))
 }
 
+/// Renders only the plain-HTTP server blocks, which answer ACME HTTP-01 challenges from
+/// `/var/lib/letsencrypt`, so that nginx can start before the first certificates exist.
+/// Replace it with the full rendering once the certificates are in place.
+pub fn render_nginx_http_only(config: &Config, source: &str) -> Result<String> {
+    let full = render_nginx(config, source)?;
+    let mut parts = full.split("\nserver {\n");
+    let mut text = parts.next().unwrap_or_default().to_owned();
+    let mut kept = 0;
+    for block in parts {
+        if block.contains(" ssl;\n") {
+            let end = block
+                .find("\n}\n")
+                .context("nginx rendering changed: unterminated TLS server block")?;
+            text.push_str(&block[end + 3..]);
+        } else {
+            text.push_str("\nserver {\n");
+            text.push_str(block);
+            kept += 1;
+        }
+    }
+    ensure!(
+        kept > 0,
+        "no server block to render: origin_site = false on an Origin-only host needs none"
+    );
+    Ok(text.replacen(
+        "# Edit that file and render again instead of editing this one.\n",
+        "# Edit that file and render again instead of editing this one.\n\
+         # HTTP only, for obtaining the first certificates: render again without --http-only once\n\
+         # they exist, because the services need HTTPS.\n",
+        1,
+    ))
+}
+
 /// Renders the internal auth location that an existing nginx site includes to protect its own
 /// routes with this Origin. Only the Origin's loopback listener changes.
 pub fn render_auth_snippet(config: &Config, source: &str) -> Result<String> {
@@ -1625,6 +1658,28 @@ mod tests {
             assert!(block
                 .contains("    access_log /var/log/nginx/freebird-access.log freebird_minimal;\n"));
         }
+    }
+
+    #[test]
+    fn http_only_rendering_keeps_the_acme_blocks_and_drops_tls() {
+        let config = Config::parse(EXAMPLE, Path::new("/etc/freebird")).unwrap();
+        let text = render_nginx_http_only(&config, "/etc/freebird/freebird.conf").unwrap();
+        assert!(text.contains("# HTTP only, for obtaining the first certificates"));
+        assert_eq!(text.matches("\nserver {\n").count(), 2);
+        assert_eq!(text.matches("    listen 80;\n").count(), 2);
+        assert_eq!(
+            text.matches("location ^~ /.well-known/acme-challenge/ {")
+                .count(),
+            2
+        );
+        assert!(!text.contains(" ssl;") && !text.contains("/etc/letsencrypt/live/"));
+        assert!(text.contains("# BEGIN app-protection example"));
+        let mut settings = Settings::new("issuer.example.org", "app.example.org");
+        settings.origin_site = false;
+        let config = Config::from_settings(&settings, Path::new("/")).unwrap();
+        let text = render_nginx_http_only(&config, "freebird.conf").unwrap();
+        assert_eq!(text.matches("\nserver {\n").count(), 1);
+        assert!(text.contains("server_name issuer.example.org;"));
     }
 
     #[test]
