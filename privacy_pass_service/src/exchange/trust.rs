@@ -1,7 +1,10 @@
 //! Public snapshots of the exchange policy. Snapshots and policy changes commit together;
 //! chain values are derived when serving, using the running Issuer's name.
 use super::*;
-use crate::{fsutil::hex, key_status::parse_key_id};
+use crate::{
+    fsutil::{hex, inspect_sqlite},
+    key_status::parse_key_id,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -236,7 +239,10 @@ pub(crate) fn catalog(dir: &Path) -> Result<Option<Value>> {
     if !enabled(dir)? {
         return Ok(None);
     }
-    let mut db = Connection::open_with_flags(dir.join(DB), OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    inspect_sqlite(&dir.join(DB), |db| catalog_snapshot(db).map(Some))
+}
+
+fn catalog_snapshot(db: &mut Connection) -> Result<Value> {
     let tx = db.transaction()?;
     require_plain_schema(&tx)?;
     validate_schema(&tx)?;
@@ -260,12 +266,12 @@ pub(crate) fn catalog(dir: &Path) -> Result<Option<Value>> {
             ids.push(hex(&id));
         }
     }
-    Ok(Some(json!({
+    Ok(json!({
         "issuer_name": name,
         "version_count": versions.len(),
         "head": values.last().map(|value| hex(value)),
         "sources": keys,
-    })))
+    }))
 }
 
 fn stored_name(db: &Connection) -> Result<Option<String>> {

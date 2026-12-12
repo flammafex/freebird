@@ -8,6 +8,7 @@ use freebird_privacy_pass_service::{
     config::{self, Config, Roles, Settings},
     control::{self, ControlListener},
     credit_spend::{self, CreditDb},
+    doctor,
     exchange::{self, Exchange, Output, SourceSettings},
     follow::{self, Follower},
     issuer::{self, Issuer, LiveSeries},
@@ -32,50 +33,71 @@ use std::{
 
 const USAGE: &str = "\
 Experimental Privacy Pass (one process per role; no failover or multi-instance).
-Usage:
-  freebird-privacy-pass-service init-issuer <issuer-state-dir>
-  freebird-privacy-pass-service init-issuer-public-metadata <issuer-state-dir>
-  freebird-privacy-pass-service init-issuer-pow <issuer-state-dir>
-  freebird-privacy-pass-service init-issuer-app-admission <issuer-state-dir>
-  freebird-privacy-pass-service init-issuer-exchange <issuer-state-dir>
-  freebird-privacy-pass-service provision <issuer-state-dir>
-  freebird-privacy-pass-service provision-live <issuer-state-dir> [--scope <scope> [--expires <unix>]]
-  freebird-privacy-pass-service app-add <issuer-state-dir> <name> <daily-cap>
-  freebird-privacy-pass-service app-revoke <issuer-state-dir> <name>
-  freebird-privacy-pass-service app-cap <issuer-state-dir> <name> <daily-cap>
-  freebird-privacy-pass-service app-list <issuer-state-dir>
-  freebird-privacy-pass-service exchange-add <issuer-state-dir> <name> <source-issuer-name> <directory-url> <daily-cap> [--ca <pem-file>] [--rate <n>] [--notice-hours <n>] [--cutoff <unix>|none] [--output ordinary|scoped:<scope>|credit] [--expires <unix>|none] [--allow-amplification]
-  freebird-privacy-pass-service exchange-set <issuer-state-dir> <name> [--cap <n>] [--rate <n>] [--notice-hours <n>] [--cutoff <unix>|none] [--output ordinary|scoped:<scope>|credit] [--expires <unix>|none] [--allow-amplification]
-  freebird-privacy-pass-service exchange-remove <issuer-state-dir> <name>
-  freebird-privacy-pass-service exchange-list <issuer-state-dir>
-  freebird-privacy-pass-service recover-issuer-admission <issuer-state-dir>
-  freebird-privacy-pass-service stage-issuer-key <issuer-state-dir>
-  freebird-privacy-pass-service export-issuer-spki <issuer-state-dir> <key-id-hex> <new-output-path>
-  freebird-privacy-pass-service issuer-key-status <issuer-state-dir>
-  freebird-privacy-pass-service activate-issuer-key <issuer-state-dir> <key-id-hex> <activation-unix-seconds>
-  freebird-privacy-pass-service retire-issuer-key <issuer-state-dir> <key-id-hex>
-  freebird-privacy-pass-service issuer-key-status-live <issuer-state-dir>
-  freebird-privacy-pass-service stage-issuer-key-live <issuer-state-dir> [--metadata | --credit]
-  freebird-privacy-pass-service activate-issuer-key-live <issuer-state-dir> <key-id-hex> <activation-unix-seconds> [--metadata | --credit]
-  freebird-privacy-pass-service retire-issuer-key-live <issuer-state-dir> <key-id-hex> [--metadata | --credit]
-  freebird-privacy-pass-service rotate-live <config-file>
-  freebird-privacy-pass-service retire-live <config-file>
-  freebird-privacy-pass-service serve-issuer <issuer-state-dir> <issuer-name> <https-request-url> <loopback-bind>
-  freebird-privacy-pass-service serve-issuer <issuer-state-dir> <issuer-name> <https-request-url> <loopback-bind> <browser-origins>
-  freebird-privacy-pass-service init-origin <origin-state-dir> <genesis-spki-der-path> <key-id-hex>
-  freebird-privacy-pass-service install-origin-key <origin-state-dir> <spki-der-path> <key-id-hex> <activation-unix-seconds>
-  freebird-privacy-pass-service origin-key-status <origin-state-dir>
-  freebird-privacy-pass-service recover-origin-context <origin-state-dir>
-  freebird-privacy-pass-service retire-origin-key <origin-state-dir> <key-id-hex>
-  freebird-privacy-pass-service serve-origin <origin-state-dir> <issuer-name> <origin-name> <loopback-bind>
-  freebird-privacy-pass-service setup <config-file>
-  freebird-privacy-pass-service setup-origin <config-file>
-  freebird-privacy-pass-service render-nginx <config-file>
-  freebird-privacy-pass-service rotate <config-file>
-  freebird-privacy-pass-service retire <config-file>
-  freebird-privacy-pass-service rotation-due <config-file>
-  freebird-privacy-pass-service serve-issuer --config <config-file>
-  freebird-privacy-pass-service serve-origin --config <config-file>
+
+Set up and check:
+  freebird-privacy-pass-service setup <config-file>  — Initialize the roles in the configuration.
+  freebird-privacy-pass-service setup-origin <config-file>  — Initialize an Origin for a remote Issuer.
+  freebird-privacy-pass-service render-nginx <config-file>  — Print the nginx configuration.
+  freebird-privacy-pass-service doctor <config-file> [--public] [--ca <pem-file>] [--connect <ip>] [--nginx <file>]  — Check state and test the running services.
+
+Run:
+  freebird-privacy-pass-service serve-issuer --config <config-file>  — Start the Issuer.
+  freebird-privacy-pass-service serve-origin --config <config-file>  — Start the Origin.
+
+Admit users:
+  freebird-privacy-pass-service provision-live <issuer-state-dir> [--scope <scope> [--expires <unix>]]  — Create an invitation without stopping the Issuer.
+  freebird-privacy-pass-service provision <issuer-state-dir>  — Create an unscoped invitation offline.
+  freebird-privacy-pass-service app-add <issuer-state-dir> <name> <daily-cap>  — Add an application client and print its key.
+  freebird-privacy-pass-service app-revoke <issuer-state-dir> <name>  — Revoke an application client.
+  freebird-privacy-pass-service app-cap <issuer-state-dir> <name> <daily-cap>  — Change an application's daily cap.
+  freebird-privacy-pass-service app-list <issuer-state-dir>  — List applications and their usage.
+  freebird-privacy-pass-service exchange-add <issuer-state-dir> <name> <source-issuer-name> <directory-url> <daily-cap> [--ca <pem-file>] [--rate <n>] [--notice-hours <n>] [--cutoff <unix>|none] [--output ordinary|scoped:<scope>|credit] [--expires <unix>|none] [--allow-amplification]  — Add a trusted exchange source.
+  freebird-privacy-pass-service exchange-set <issuer-state-dir> <name> [--cap <n>] [--rate <n>] [--notice-hours <n>] [--cutoff <unix>|none] [--output ordinary|scoped:<scope>|credit] [--expires <unix>|none] [--allow-amplification]  — Change an exchange source's policy.
+  freebird-privacy-pass-service exchange-remove <issuer-state-dir> <name>  — Disable an exchange source.
+  freebird-privacy-pass-service exchange-list <issuer-state-dir>  — List exchange sources.
+
+Keys: routine (the systemd timers run these):
+  freebird-privacy-pass-service rotate <config-file>  — Retire due keys, schedule replacements, and back up offline.
+  freebird-privacy-pass-service retire <config-file>  — Retire due keys and update the cold backup offline.
+  freebird-privacy-pass-service rotation-due <config-file>  — Check whether retire should run.
+  freebird-privacy-pass-service rotate-live <config-file>  — Schedule a rotation without stopping the Issuer.
+  freebird-privacy-pass-service retire-live <config-file>  — Retire due Issuer keys without stopping it.
+
+Keys: manual:
+  freebird-privacy-pass-service stage-issuer-key <issuer-state-dir>  — Generate and stage a new Issuer key.
+  freebird-privacy-pass-service activate-issuer-key <issuer-state-dir> <key-id-hex> <activation-unix-seconds>  — Schedule a staged key to start signing.
+  freebird-privacy-pass-service retire-issuer-key <issuer-state-dir> <key-id-hex>  — Remove a superseded Issuer private key.
+  freebird-privacy-pass-service issuer-key-status <issuer-state-dir>  — Show the Issuer key schedule offline.
+  freebird-privacy-pass-service export-issuer-spki <issuer-state-dir> <key-id-hex> <new-output-path>  — Export one Issuer public key.
+  freebird-privacy-pass-service install-origin-key <origin-state-dir> <spki-der-path> <key-id-hex> <activation-unix-seconds>  — Install an Issuer public key at the Origin.
+  freebird-privacy-pass-service origin-key-status <origin-state-dir>  — Show the Origin key schedule offline.
+  freebird-privacy-pass-service retire-origin-key <origin-state-dir> <key-id-hex>  — Stop accepting tokens from a superseded key.
+  freebird-privacy-pass-service issuer-key-status-live <issuer-state-dir>  — Show the running Issuer's key schedule.
+  freebird-privacy-pass-service stage-issuer-key-live <issuer-state-dir> [--metadata | --credit]  — Stage a key on the running Issuer.
+  freebird-privacy-pass-service activate-issuer-key-live <issuer-state-dir> <key-id-hex> <activation-unix-seconds> [--metadata | --credit]  — Schedule a key on the running Issuer.
+  freebird-privacy-pass-service retire-issuer-key-live <issuer-state-dir> <key-id-hex> [--metadata | --credit]  — Retire a key on the running Issuer.
+
+Recovery:
+  freebird-privacy-pass-service recover-issuer-admission <issuer-state-dir>  — Invalidate old admission credentials after recovery.
+  freebird-privacy-pass-service recover-origin-context <origin-state-dir>  — Replace the context so previously issued tokens are no longer accepted.
+
+Low-level initialization and positional serving:
+  freebird-privacy-pass-service init-issuer <issuer-state-dir>  — Create basic Issuer state in a fresh directory.
+  freebird-privacy-pass-service init-issuer-public-metadata <issuer-state-dir>  — Initialize the public-metadata key series.
+  freebird-privacy-pass-service init-issuer-pow <issuer-state-dir>  — Initialize proof-of-work admission.
+  freebird-privacy-pass-service init-issuer-app-admission <issuer-state-dir>  — Initialize application admission.
+  freebird-privacy-pass-service init-issuer-exchange <issuer-state-dir>  — Initialize exchange admission.
+  freebird-privacy-pass-service init-origin <origin-state-dir> <genesis-spki-der-path> <key-id-hex>  — Initialize an Origin with the first Issuer key.
+  freebird-privacy-pass-service serve-issuer <issuer-state-dir> <issuer-name> <https-request-url> <loopback-bind>  — Start the Issuer without browser CORS.
+  freebird-privacy-pass-service serve-issuer <issuer-state-dir> <issuer-name> <https-request-url> <loopback-bind> <browser-origins>  — Start the Issuer with browser CORS.
+  freebird-privacy-pass-service serve-origin <origin-state-dir> <issuer-name> <origin-name> <loopback-bind>  — Start the Origin without a configuration file.
+
+Other:
+  freebird-privacy-pass-service help | --help | -h  — Show this help.
+  freebird-privacy-pass-service version | --version  — Show the version.";
+
+const DETAILS: &str = "\
+Details:
 setup asks seven questions and writes <config-file> if it is absent, then
 initializes BOTH roles from it (Origin from the Issuer's genesis public key)
 and, as root, gives each state directory to its service user. It refuses if
@@ -143,8 +165,12 @@ is set, and otherwise does not expire. Output: the code on the first line of std
 the expiry in Unix seconds on a second line when the code expires. Unscoped output is one
 line, as before.
 provision works offline, and it has no configuration, so it issues unscoped invitations only.
-Initialization requires a fresh directory;
-partial failures are never reset automatically.";
+Initialization requires a fresh directory; partial failures are never reset automatically.
+doctor can run while services are up. Use --public to check public HTTPS; --ca
+replaces Web PKI roots for those checks, and --connect overrides DNS without
+changing the name checked by TLS. Warnings do not make doctor exit with an error.
+
+See docs/quickstart.md and docs/troubleshooting.md.";
 
 const HOUR: u64 = 3600;
 const KEY_V1: &str = "key schema v1 unsupported; no migration — initialize fresh state";
@@ -1305,7 +1331,7 @@ fn rotation_due(path: &str) -> i32 {
             1
         }
         Err(message) => {
-            eprintln!("{message}");
+            print_error(message, Some("rotation-due"));
             255
         }
     }
@@ -1503,7 +1529,9 @@ async fn setup_origin(path: &Path, config: &Config, created: bool) -> Result<()>
          \x20 1. Write the nginx file: freebird-privacy-pass-service render-nginx {} > /etc/nginx/conf.d/freebird.conf\n\
          \x20 2. Obtain a TLS certificate for the Origin's name, then run nginx -t.\n\
          \x20 3. Let the Origin reach the Issuer: install deploy/systemd/freebird-origin-remote-issuer.conf as a drop-in.\n\
-         \x20 4. Create /etc/freebird/serving-enabled, then start freebird-origin.\n",
+         \x20 4. Create /etc/freebird/serving-enabled, then start freebird-origin.\n\
+         \x20 5. Check everything: freebird-privacy-pass-service doctor {}\n",
+        path.display(),
         path.display(),
     ));
     let mut stdout = io::stdout().lock();
@@ -1664,13 +1692,15 @@ fn setup_both(path: &Path, config: &Config, created: bool) -> Result<()> {
          \x20 2. Obtain TLS certificates for both names, then run nginx -t.\n\
          \x20 3. Record the key ID in the external key catalog and take a cold backup (docs/recovery.md).\n\
          \x20 4. Create /etc/freebird/serving-enabled, then start freebird-issuer and freebird-origin.\n\
-         \x20 5. Create invitations with provision-live as the Issuer's service user.\n",
+         \x20 5. Create invitations with provision-live as the Issuer's service user.\n\
+         \x20 6. Check everything: freebird-privacy-pass-service doctor {}\n",
         issuer.display(),
         origin.display(),
         public_id(&key_id),
         on(config.pow),
         on(config.app_admission),
         browser,
+        path.display(),
         path.display(),
     ));
     let mut stdout = io::stdout().lock();
@@ -1682,6 +1712,17 @@ fn setup_both(path: &Path, config: &Config, created: bool) -> Result<()> {
 
 async fn run(args: &[String]) -> Result<()> {
     match args {
+        [command] if matches!(command.as_str(), "help" | "--help" | "-h") => {
+            println!("{USAGE}\n\n{DETAILS}");
+            Ok(())
+        }
+        [command] if matches!(command.as_str(), "version" | "--version") => {
+            println!(
+                "freebird-privacy-pass-service {} (experimental; not independently reviewed)",
+                env!("CARGO_PKG_VERSION")
+            );
+            Ok(())
+        }
         [command, dir] if command == "init-issuer" => {
             let dir = Path::new(dir);
             reject_legacy(dir)?;
@@ -2142,8 +2183,69 @@ async fn run(args: &[String]) -> Result<()> {
     }
 }
 
+fn doctor_options(mut args: &[String]) -> Result<doctor::Options> {
+    let mut options = doctor::Options::default();
+    while let Some((flag, rest)) = args.split_first() {
+        if flag == "--public" && !options.public {
+            options.public = true;
+            args = rest;
+            continue;
+        }
+        let (value, rest) = rest.split_first().ok_or("invalid arguments")?;
+        if value.starts_with("--") {
+            return Err("invalid arguments");
+        }
+        match flag.as_str() {
+            "--ca" if options.ca.is_none() => options.ca = Some(value.into()),
+            "--connect" if options.connect.is_none() => {
+                options.connect = Some(value.parse().map_err(|_| "invalid arguments")?);
+            }
+            "--nginx" if options.nginx.is_none() => options.nginx = Some(value.into()),
+            _ => return Err("invalid arguments"),
+        }
+        args = rest;
+    }
+    Ok(options)
+}
+
+fn command_synopsis(command: &str) -> impl Iterator<Item = &'static str> + '_ {
+    let command = match command {
+        "-h" | "--help" => "help",
+        "--version" => "version",
+        other => other,
+    };
+    USAGE.lines().filter(move |line| {
+        line.strip_prefix("  freebird-privacy-pass-service ")
+            .and_then(|synopsis| synopsis.split_ascii_whitespace().next())
+            == Some(command)
+    })
+}
+
+fn print_error(message: &str, command: Option<&str>) {
+    // Print only the selected diagnostic, never the underlying request or state contents.
+    eprintln!("error: {message}");
+    if message == "invalid arguments" {
+        let mut lines = command.into_iter().flat_map(command_synopsis).peekable();
+        if lines.peek().is_none() {
+            eprintln!("\n{USAGE}");
+        } else {
+            for line in lines {
+                eprintln!("{line}");
+            }
+        }
+        eprintln!("Run 'freebird-privacy-pass-service help' for details.");
+    }
+    if message.contains("already owned") {
+        eprintln!("hint: another process (usually the running service) holds this state. Stop it first, or use the -live command.");
+    }
+    if message.contains("invalid configuration") {
+        eprintln!("hint: run 'freebird-privacy-pass-service doctor <config>' for a full check.");
+    }
+}
+
 #[tokio::main]
 async fn main() {
+    let first = std::env::args_os().nth(1);
     let args: std::result::Result<Vec<_>, _> = std::env::args_os()
         .skip(1)
         .map(|arg| arg.into_string())
@@ -2153,13 +2255,25 @@ async fn main() {
             std::process::exit(rotation_due(path));
         }
     }
-    let result = match args {
-        Ok(args) => run(&args).await,
+    let result = match args.as_deref() {
+        Ok([command, path, rest @ ..]) if command == "doctor" && !path.starts_with('-') => {
+            match doctor_options(rest) {
+                Ok(options) => {
+                    let report = doctor::run(Path::new(path), options).await;
+                    println!("{report}");
+                    if report.has_failures() {
+                        std::process::exit(1);
+                    }
+                    Ok(())
+                }
+                Err(error) => Err(error),
+            }
+        }
+        Ok(args) => run(args).await,
         Err(_) => Err("invalid arguments"),
     };
     if let Err(message) = result {
-        // Print only the selected message and usage text to keep request and state details out of diagnostics.
-        eprintln!("{message}\n\n{USAGE}");
+        print_error(message, first.as_deref().and_then(|arg| arg.to_str()));
         std::process::exit(1);
     }
 }
