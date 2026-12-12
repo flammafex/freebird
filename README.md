@@ -91,6 +91,7 @@ The core follows published RFCs. The optional features follow IETF Internet-Draf
 | **Standing tokens** *(experimental)* | Let your application vouch for a well-behaved user, who then gets new tokens without a new code. | The reverse flow above |
 | **Anonymous credits** *(experimental)* | Let an admission buy a balance that the user spends route by route. | draft-schlesinger-privacypass-act-01 |
 | **Communities that accept each other's members** *(experimental)* | Someone admitted by a community you trust can get your tokens without a new invitation, and your site never learns which community they came from. It can also accept Apple's Private Access Tokens, which Safari supplies by itself. Freebird calls this *exchange*. | Freebird-specific |
+| **Operator checks** | `doctor` checks the configuration, stored keys, backups, nginx file, and running services, and confirms that the Origin trusts the key the Issuer signs with. Both services count accepted and refused tokens by reason, without recording who sent them. | Freebird-specific |
 | **Quantum-resistant connections** | Connections use encryption meant to resist future quantum computers, and application keys never travel over the network. [Post-quantum readiness](docs/post-quantum.md) explains what a quantum computer could and could not do. | TLS 1.3 with hybrid ML-KEM (FIPS 203) |
 
 The [roadmap](docs/roadmap.md) describes each draft in more detail and lists what is planned next.
@@ -114,7 +115,7 @@ There are no published binaries, packages, or container images, so build from th
 | `privacy_pass_service/` | `freebird-privacy-pass-service`: the Issuer and Origin servers and the command-line tool |
 | `packages/` | JavaScript packages: the browser client, the Node.js server helper, and the WebAssembly credit client |
 | `demo/web/` | The browser demo page |
-| `deploy/` | The nginx template, systemd units, an example config file, and the evaluation containers |
+| `deploy/` | The nginx template and auth snippet, systemd units and timers, an example config file, and the evaluation containers |
 | `interop/` | Tests against independent TypeScript and Go implementations |
 | `fuzz/` | Parser fuzz targets |
 | `scripts/` | End-to-end tests and repository checks |

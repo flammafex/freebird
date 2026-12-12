@@ -36,9 +36,9 @@ test a server before its DNS records point at it.
 | `config` | The file parses and every value is valid. Errors name the line. |
 | `state` | Each state directory exists, has mode 0700, is owned by its service user throughout, and has the files that each enabled feature needs. |
 | `disk` | Free space where the state lives. SQLite cannot record spent tokens on a full disk. |
-| `keys` | The stores are intact and in a format this binary reads, the clock is not behind the Origin's, the Origin's names and settings match the file, and both roles agree on the current and next key. |
+| `keys` | The stores are intact and in a format this binary reads, the system clock is not behind the latest time the Origin recorded, the Origin's names and settings match the file, and both roles agree on the current and next key. |
 | `backup` | `backup_dir` is set and its newest backup matches the current keys. |
-| `systemd` | The serving permission file exists, when the units are installed. |
+| `systemd` | `/etc/freebird/serving-enabled` exists, when the units are installed. Without it, systemd skips starting both services. |
 | `nginx` | The nginx file matches what `render-nginx` writes for the current configuration. |
 | `issuer (loopback)` | The Issuer answers, serves its directory and key history, and serves the key that its state says is current. |
 | `origin (loopback)` | The Origin answers with a valid challenge that names the configured Issuer and Origin and uses the Issuer's current key. This is the check that tokens issued now will be accepted. |
@@ -63,9 +63,9 @@ again.
 | `cannot open issuer state (missing, invalid, or already owned)` with the hint about another process | Another process holds the state's lock: the service itself, or an offline command such as `provision`. | Stop the service before offline commands, or use the `-live` command. Never delete a `.lock` file. |
 | The same message with no other process running | The state is missing, or files in it are owned by another user, often root after an offline command ran as root. | `doctor` names the first file with the wrong owner. Fix with `chown -R freebird-issuer: /var/lib/freebird-issuer/state` (or the Origin's user and directory). |
 | `config enables pow but its state is missing; ...` (or app admission, exchange, scoped tokens, credits, refunds) | A feature was switched on without creating its state. | Run the `init-issuer-*` command in the message as the Issuer's user while the Issuer is stopped, or switch the feature off. |
-| `clock is behind the origin high-water mark` | The system clock moved backwards since the Origin last served. | Fix time synchronization (`timedatectl status`) and wait until the clock passes the recorded time. Do not edit the database. |
+| `clock is behind the origin high-water mark` | The system clock is behind the latest time the Origin recorded (its high-water mark): the clock moved backwards since the Origin last served. | Fix time synchronization (`timedatectl status`) and wait until the clock passes the recorded time. Do not edit the database. |
 | `no advertising origin key at this time` | The Origin holds no key that is valid now, for example after a rotation that it could not follow. | Run `doctor`; its `keys` lines show the schedule. On a host with both roles, `rotate` installs keys on both. |
-| `pinned names` or `max_token_lifetime_hours cannot change after setup` | `issuer_name`, `origin_name`, or a scoped-token setting changed after setup. | Restore the values used at setup. Changing them means a new deployment. |
+| `cannot open origin (invalid configuration/state or already owned)` after a configuration change, or `max_token_lifetime_hours cannot change after setup` | `issuer_name`, `origin_name`, or a scoped-token setting changed after setup. `doctor` reports `pinned names differ from the configuration`. | Restore the values used at setup. Changing them means a new deployment. |
 | `schema vN unsupported; no migration` | The binary and the state are from incompatible versions. | Run the binary that matches the state. Freebird never migrates or resets state silently. |
 | `cannot bind loopback listener` | Another process uses the port, often a second copy of the service. | `ss -ltnp` shows the owner. |
 | systemd says the start was skipped because a condition failed | `/etc/freebird/serving-enabled` is missing. The recovery procedure removes it on purpose. | Create it once both roles are ready: `install -m 0644 /dev/null /etc/freebird/serving-enabled`. |
@@ -85,9 +85,9 @@ journalctl -u freebird-origin -g 'summary'
 | Outcome | Meaning | What to do |
 | --- | --- | --- |
 | `accepted` | The token was valid and is now spent. | Nothing. |
-| `no_token` | The request carried no token and got a challenge. This is the normal first step of every client. | Nothing, unless clients never come back with a token: then they cannot reach the Issuer or have no admission code. |
+| `no_token` | The request carried no token and got a challenge. This is the normal first step of every client. | Nothing, unless clients never come back with a token: then they either cannot reach the Issuer (see [Clients cannot reach the Issuer](#clients-cannot-reach-the-issuer)) or were never admitted. |
 | `replayed` | The token was already spent. | A few are normal: a client retried after a lost response, or a user submitted twice. Many mean a client reuses tokens. |
-| `expired` | The token's challenge has expired, or this Origin never issued it. A token answers a challenge for one hour, plus five minutes. | Clients should get a token right before using it. To hand out tokens ahead of time, use fetch-ahead scoped tokens (`max_token_lifetime_hours`). A context recovery also makes every older token `expired`. |
+| `expired` | The token's challenge has expired, or this Origin never issued it. Each challenge belongs to one UTC clock hour, and a token for it is accepted until five minutes after that hour ends, so a token obtained at 10:58 expires at 11:05. | Clients should get a token right before using it. If clients must get tokens long before they use them, enable longer-lived scoped tokens with `max_token_lifetime_hours` before `setup` (see [integration](integration.md#let-users-obtain-scoped-tokens-ahead-of-time)). Restoring from a backup, as [Backup and recovery](recovery.md) describes, also makes every older token `expired`. |
 | `unknown_key` | The token was signed with a key that this Origin does not hold. | The Origin is not following a rotation, or the token came from another Issuer. Check `doctor`'s `keys` lines and the Origin's `key follower:` log lines. |
 | `bad_signature` | The signature does not verify with the key that the token names. | The token was altered or forged. Investigate the client that sent it. |
 | `wrong_scope` | The token was issued for another scope, or an ordinary token reached a scoped route. | Check the `Freebird-Scope` values that nginx sets for the route and for the challenge. |
@@ -116,8 +116,9 @@ not use its store or clock. At the Issuer, the status of
   [Post-quantum readiness](post-quantum.md) lists the clients that can.
   `doctor --public` reports a handshake failure separately from DNS and
   connection failures.
-- **A browser page gets a CORS error.** Add the page's exact origin, such as
-  `https://app.example.org`, to `browser_origin`, restart the Issuer, and allow
+- **A browser page gets a CORS error.** Add the page's exact web address, scheme
+  and host such as `https://app.example.org` (a web origin, not the Freebird
+  Origin), to `browser_origin`, restart the Issuer, and allow
   the Issuer in the page's Content Security Policy `connect-src`.
 - **`404` from nginx.** The nginx file is older than the configuration. Render it
   again; `doctor` warns when the two differ.

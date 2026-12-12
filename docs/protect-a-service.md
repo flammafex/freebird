@@ -20,8 +20,9 @@ had an independent security review.
 | New service on the host | The Freebird Origin, listening on `127.0.0.1:8082` only. |
 
 The Origin's public name, `origin_name`, must be the host name of your site,
-such as `app.example.org`. Browsers' clients refuse a challenge that names a
-different host from the page they are on.
+such as `app.example.org`. The browser package refuses a challenge that names a
+different host from the page it runs on, so with a mismatch no token is ever
+sent.
 
 ## 1. Point the Origin at your site
 
@@ -32,8 +33,8 @@ questions, as the
 describes. If this host also runs the Issuer, use `setup`.
 
 Then tell Freebird that your own server block serves that name, so that
-`render-nginx` does not write a second one. Add this line to
-`/etc/freebird/freebird.conf`:
+`render-nginx` does not write a second one. In `/etc/freebird/freebird.conf`,
+which `setup` wrote with `origin_site = true`, change that line to:
 
 ```toml
 origin_site = false
@@ -70,7 +71,8 @@ The snippet defines two internal locations:
   same URL.
 
 Both forward only the token to the Origin. Cookies and other request headers
-never reach it.
+never reach it. Including the snippet changes nothing yet; the next step decides
+which routes use it.
 
 ## 3. Protect the routes you choose
 
@@ -87,17 +89,24 @@ location /api/ {
 }
 ```
 
+Clearing `Authorization` keeps the spent token away from your application, and
+clearing `Freebird-Scope` stops a client from sending its own scope header to it.
 nginx drops all of a server's `proxy_set_header` lines in a location that sets
-any of its own. Repeat the ones your application needs, such as `Host` and
+any of its own, so repeat the ones your application needs, such as `Host` and
 `X-Forwarded-For`, in each protected location. Then check and reload:
 
 ```sh
 nginx -t && systemctl reload nginx
 "$bin" doctor /etc/freebird/freebird.conf
+curl -si https://app.example.org/api/ | head -n 1
 ```
 
-A request without a token now gets `401` with a `WWW-Authenticate: PrivateToken`
-challenge and never reaches your application.
+`doctor` should end with `0 failures`, and `curl` should print a `401` status
+line: a request without a token gets a `WWW-Authenticate: PrivateToken`
+challenge and never reaches your application. Use a curl built with OpenSSL 3.5
+or later, such as Ubuntu 26.04's; the curl that ships with macOS cannot connect
+if your site, like Freebird's own, accepts only
+[hybrid post-quantum TLS](post-quantum.md).
 
 ## Recipes
 
@@ -109,13 +118,15 @@ in how users are admitted, which is the policy that decides who can get tokens.
 | Protect a public API from automated abuse | `auth_request /_freebird_auth;` in `location /api/` | The [proof-of-work puzzle](demo.md) (`pow = true`) for open access, or [app admission](app-admission.md) for your own users. |
 | Restrict a registration or submission endpoint | `auth_request /_freebird_auth_writes;` in `location = /register`: the form loads freely and each submission spends one token | Invitations from `provision-live`, or app admission for users your application approves. |
 | Anonymous, rate-limited access | Protect the routes; one token is one request | Your application hands each account a fixed number of codes per day through app admission. Spends cannot be linked to the account. Set `batch_size` so that one code buys several tokens. |
-| No accounts at all | Protect the routes | The puzzle. Anyone can get tokens by spending computation, and nobody is identified. Proof-of-work does not prove that each visitor is a different person. |
+| No accounts at all | Protect the routes | The proof-of-work puzzle. Anyone can get tokens by spending computation, and nobody is identified. Proof-of-work does not prove that each visitor is a different person. |
 | Several sites share one Issuer | Each site runs its own Origin with its own `origin_name` and follows the same Issuer | Tokens are bound to the site that challenged for them and cannot be spent at another. |
 | One site trusts several Issuers | Not supported directly: an Origin trusts exactly one `issuer_name` | Let your Issuer accept tokens from the other Issuers through [exchange](deployment.md#accept-tokens-from-other-issuers), a Freebird-specific extension. |
 
 ### Bind a token to one resource
 
-Without a scope, a token works on any protected route of the site. To make a
+A *scope* is a label, set by nginx, that a token is tied to: a token obtained
+under one scope is refused under any other. Without a scope, a token works on
+any protected route of the site. To make a
 token valid for one resource only, such as one poll, copy `_freebird_auth`
 into your server block under a new name and set a fixed scope instead of the
 empty one:
@@ -132,6 +143,41 @@ users share, because a token is anonymous only among tokens with the same
 scope. The [integration guide](integration.md#set-a-scope-to-bind-a-token-to-one-resource)
 explains scopes for resources chosen by the request, such as ballots.
 
+## Test the protected route
+
+Run [`doctor`](troubleshooting.md#start-with-doctor) after each change. To test
+a real token against your route, you need an invitation and the test client
+from a checkout of this repository. First, on the Issuer's host, create the
+invitation as the Issuer's service user:
+
+```sh
+(umask 077; runuser -u freebird-issuer -- "$bin" provision-live \
+  /var/lib/freebird-issuer/state) > invitation
+```
+
+Copy the `invitation` file privately to the machine with the checkout, then run
+the client there. It requests the route without a token, obtains one token for
+the challenge, spends it, and checks that a second use is refused:
+
+```sh
+cargo build --release --locked -p freebird-privacy-pass-service --example sidecar_client
+target/release/examples/sidecar_client --method POST --tls-ca /etc/ssl/certs/ca-certificates.crt \
+  --connect <your-site-ip> https://issuer.example.org/ \
+  https://app.example.org/register < invitation
+```
+
+It prints the three statuses and then your application's response body:
+
+```text
+challenge: 401; first: 200; replay: 401
+```
+
+The client never prints the invitation or the token.
+
+`scripts/test-existing-site.py` runs this whole guide against real binaries,
+nginx, and a stand-in application, including a form route that loads without a
+token and a submission that needs one.
+
 ## Standards and Freebird-specific parts
 
 Freebird keeps the standard parts standard, so that other Privacy Pass software
@@ -146,27 +192,3 @@ can interoperate with them. The parts that decide who gets tokens are its own.
 | `auth_request` integration, the `Freebird-Scope` header, `origin_site`, the auth snippet | Freebird-specific conveniences between nginx and the Origin on one host. They never leave the host. |
 | Exchange between Issuers, key history, metrics | Freebird-specific |
 | Scoped tokens, batches, refunds, standing tokens, credits | Experimental, following Internet-Drafts that may still change. See the [roadmap](roadmap.md). |
-
-## Test the protected route
-
-Run the [doctor](troubleshooting.md#start-with-doctor) after each change. To
-test a real token against your route, provision an invitation on the Issuer and
-use the test client from a checkout of this repository. It obtains one token
-for the route, spends it, and checks that a second use is refused:
-
-```sh
-cargo build --release --locked -p freebird-privacy-pass-service --example sidecar_client
-# On the Issuer's host, as its service user:
-#   runuser -u freebird-issuer -- "$bin" provision-live /var/lib/freebird-issuer/state > invitation
-target/release/examples/sidecar_client --method POST --tls-ca /etc/ssl/certs/ca-certificates.crt \
-  --connect <your-site-ip> https://issuer.example.org/ \
-  https://app.example.org/register < invitation
-```
-
-Expect a first status of `200` from your application and a second status of
-`401` for the replay. The client prints status codes only, never the
-invitation or the token.
-
-`scripts/test-existing-site.py` runs this whole guide against real binaries,
-nginx, and a stand-in application, including a form route that loads without a
-token and a submission that needs one.

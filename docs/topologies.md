@@ -17,8 +17,8 @@ account anywhere. Each role keeps its state in SQLite files in its own directory
 
 ## A server that only issues
 
-`setup` always creates both roles, because the Issuer's rotation and backup
-commands and `doctor` check the Issuer's keys against an Origin's. On a server
+`setup` always creates both roles. Rotation, backup, and `doctor` all check the
+Issuer's keys against a local Origin, so they need one. On a server
 whose only job is to issue tokens for Origins elsewhere, keep the local Origin
 running anyway and set `origin_site = false`: it publishes nothing, costs almost
 nothing, and gives `doctor` a local Origin on which to check that the Issuer's

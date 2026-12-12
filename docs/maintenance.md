@@ -17,11 +17,11 @@ conf=/etc/freebird/freebird.conf
 | Task | Who does it | If you neglect it |
 | --- | --- | --- |
 | Install keys the Issuer announces, and retire old ones, on each Origin | The Origin, every five minutes, when `follow_issuer = true` (the default) | Nothing to neglect. If it cannot reach the Issuer, it keeps its keys and logs `key follower:` lines. |
-| Remove an old private key after a rotation, and back up after every key change | `freebird-retire.timer`, hourly | Old private keys stay on disk longer than needed, and backups fall behind. Tokens keep working. |
+| Remove an old private key after a rotation, and back up after every key change | `freebird-retire.timer`, hourly | Old private keys stay on disk longer than needed, and backups fall behind. Tokens keep working. Without `backup_dir`, the timer fails every hour. |
 | Certificate renewal | Your ACME client, such as certbot's timer, with a deploy hook that reloads nginx | Browsers and Origins on other hosts refuse the expired certificate, and nothing works. |
 | Health check | `freebird-doctor.timer`, daily, if you enable it, or your own monitoring of `doctor` | You learn about problems from your users. |
 | Key rotation | You, with `systemctl start freebird-rotate`, or `freebird-rotate.timer` if you enable it | Nothing breaks. One key signs every token for longer, so a stolen key would be valid for longer. |
-| Admitting users | Your application (app admission), the puzzle, or you (`provision-live`) | Users cannot get new tokens. |
+| Admitting users | Your application (app admission), the proof-of-work puzzle, or you (`provision-live`) | Users cannot get new tokens. An invitation you created expires unused after 24 hours. |
 | Software updates | You | You miss fixes. See [Upgrade Freebird](#upgrade-freebird). |
 | Restore after losing a disk | You, from the cold backups that the retire timer writes | See [Backup and recovery](recovery.md). |
 
@@ -41,13 +41,11 @@ and checks that the Origin trusts the key the Issuer signs with:
 ```
 
 It exits with status 0 when nothing failed and 1 otherwise, so you can run it
-from cron, a systemd timer, or your monitoring system. The packaged timer runs it
-once a day and leaves a failed unit that `systemctl --failed` shows:
+from cron, a systemd timer, or your monitoring system. The server guide installs
+a timer that runs it once a day; when it finds a failure, `systemctl --failed`
+lists `freebird-doctor.service` and `journalctl -u freebird-doctor` shows why:
 
 ```sh
-install -o root -g root -m 0644 deploy/systemd/freebird-doctor.service \
-  deploy/systemd/freebird-doctor.timer /etc/systemd/system/
-systemctl daemon-reload
 systemctl enable --now freebird-doctor.timer
 ```
 
@@ -65,8 +63,12 @@ journalctl -u freebird-origin -g 'summary'
 ```
 
 ```text
-origin summary (last hour): 41 accepted, 37 challenged without a token; refused 2 replayed, 1 expired, 0 unknown key, 0 bad signature, 0 wrong scope, 0 malformed; HTTP 0x400 0x429 0x503
+origin summary (last hour): 41 accepted, 37 challenged without a token; refused 2 replayed, 1 expired, 0 unknown key, 0 bad signature, 0 wrong scope, 0 malformed; HTTP 3x400 0x429 0x503
 ```
+
+In `HTTP 3x400 0x429 0x503`, the number before each `x` is a count: three responses
+with status 400, none with 429 or 503. [Troubleshooting](troubleshooting.md#why-are-tokens-refused)
+explains each outcome.
 
 The same counters, since the service started, are served in Prometheus text
 format on each service's loopback listener, for a Prometheus or other scraper on
@@ -90,9 +92,10 @@ Rotating limits how long a stolen key stays useful.
 
 A rotation never interrupts tokens. `rotate` announces the new key at least
 `key_notice_hours` (one hour by default) plus 15 minutes ahead. Every Origin that
-follows the Issuer installs it from the directory during that time. At the start
-hour, the Issuer signs with the new key and Origins challenge with it; tokens
-signed just before keep working for five more minutes. The retire timer then
+follows the Issuer installs it from the directory during that time. When the new
+key's start time arrives, the Issuer signs with it and Origins ask for tokens
+under it. Tokens signed with the old key just before keep working until five
+minutes after the switch. The retire timer then
 removes the old private key and takes a backup.
 
 ```sh
@@ -106,11 +109,9 @@ again. To rotate without stopping the Issuer, run
 timer still takes the backup afterwards.
 
 To rotate on a schedule, enable the packaged timer, which starts
-`freebird-rotate` on the first day of each quarter:
+`freebird-rotate` at 04:00 on the first day of each quarter:
 
 ```sh
-install -o root -g root -m 0644 deploy/systemd/freebird-rotate.timer /etc/systemd/system/
-systemctl daemon-reload
 systemctl enable --now freebird-rotate.timer
 ```
 
@@ -147,9 +148,9 @@ systemctl restart freebird-issuer freebird-origin
 
 Keep the previous binary until the new one has served for a while. Rendering the
 nginx file again picks up template changes; `doctor` also warns when the file on
-disk differs from what `render-nginx` would write. A restart interrupts requests
-for about a second; tokens and admission codes in flight are not lost, because
-both are stored on disk.
+disk differs from what `render-nginx` would write. A restart refuses requests for
+about a second. The records of spent tokens and the unspent admission codes are
+on disk, so a restart neither reopens a spent token nor loses a code.
 
 ## Change the configuration
 
@@ -164,9 +165,10 @@ systemctl restart freebird-issuer freebird-origin
 
 Some settings are fixed at `setup` because the Origin's state depends on them:
 `issuer_name`, `origin_name`, `public_metadata`, and `max_token_lifetime_hours`.
-`doctor` reports a change to any of them as a failure, because the Origin would
-refuse to start. Admission methods (`pow`, `app_admission`, `exchange`) need
-their state first; `doctor` names the command that creates it.
+`doctor` reports a changed name or token lifetime as a failure, because the Origin
+would refuse to start. Features that need state, such as `pow`, `app_admission`,
+`exchange`, or `public_metadata`, fail the same way when their state is missing,
+and `doctor` names the command that creates it.
 
 ## Back up
 

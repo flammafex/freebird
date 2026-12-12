@@ -43,8 +43,8 @@ EOF
 ```
 
 `setup` creates the Issuer's signing key and gives the Origin the matching
-public key. It prints the key's ID and some next steps that apply to a server;
-ignore those for now.
+public key. It prints the key's ID, a 64-character hexadecimal string, and some
+next steps that apply to a server; ignore those for now.
 
 ## 3. Start both programs and check them
 
@@ -58,15 +58,25 @@ sleep 2
 `doctor` checks the configuration, the stored keys, and both running programs,
 and confirms that the Origin trusts the key the Issuer signs with. Every line
 should say `ok` or `info`, apart from a `warn` that no backup directory is set,
-which matters only on a server. The last line counts the results; `0 failures`
-means the deployment works.
+which matters only on a server. The end of its output looks like this:
+
+```console
+ok   origin (loopback): the Origin challenges with the Issuer's current key
+info origin metrics: requests since start: accepted=0, no_token=1, malformed=0, replayed=0, expired=0, unknown_key=0, bad_signature=0, wrong_scope=0
+summary: 10 ok, 1 warnings, 0 failures
+```
+
+`0 failures` means the deployment works.
 
 ## 4. Admit a user, issue a token, and spend it
 
-An invitation is the simplest way to admit someone: a one-use code that you
-hand to one user. The test client then plays that user. It gets a challenge
-from the Origin, spends the invitation at the Issuer for a token, spends the
-token at the Origin, and tries to spend the same token again:
+Users must be *admitted* before they get tokens. An invitation is the simplest
+kind of admission code: a one-use code that you hand to one user. The test
+client then plays that user. It asks the Origin for a page and gets back a
+*challenge*, a `401` reply that names the Issuer whose tokens the Origin
+accepts. It spends the invitation at the Issuer for a token, spends the token
+at the Origin (spending is also called *redemption*), and tries to spend the
+same token again:
 
 ```sh
 "$bin" provision-live issuer > invitation
