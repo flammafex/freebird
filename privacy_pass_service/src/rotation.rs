@@ -12,13 +12,13 @@
 use crate::{
     config::Config,
     exchange,
-    fsutil::{hex, sync_dir},
+    fsutil::{hex, inspect_sqlite, require_plain_schema, sync_dir},
     issuer::LiveSeries,
     key_store::{CreditKeyStore, CreditKind, KeyKind, KeyState, KeyStore, MetadataKeyStore, Store},
     origin::{Origin, OriginKeyState},
 };
 use anyhow::{bail, ensure, Context, Result};
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::Connection;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
@@ -401,14 +401,17 @@ fn integer(value: i64) -> Result<u64> {
 /// Reads one role's key history the way `scripts/recovery-catalog.py` does, from a read-only
 /// connection that sees committed WAL changes. It works while the service runs.
 fn history(path: &Path, issuer: bool, expected_version: i64) -> Result<Vec<Value>> {
-    let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
-        .with_context(|| format!("cannot read {}", path.display()))?;
+    inspect_sqlite(path, |db| {
+        let tx = db.transaction()?;
+        history_snapshot(&tx, issuer, expected_version)
+    })
+    .with_context(|| format!("cannot read {}", path.display()))
+}
+
+fn history_snapshot(db: &Connection, issuer: bool, expected_version: i64) -> Result<Vec<Value>> {
+    require_plain_schema(db)?;
     let integrity: String = db.query_row("PRAGMA integrity_check", [], |row| row.get(0))?;
-    ensure!(
-        integrity == "ok",
-        "{} failed its integrity check",
-        path.display()
-    );
+    ensure!(integrity == "ok", "failed its integrity check");
     let version: i64 = db.query_row(
         "SELECT version FROM metadata WHERE singleton=1",
         [],
@@ -457,29 +460,44 @@ fn history(path: &Path, issuer: bool, expected_version: i64) -> Result<Vec<Value
     Ok(entries)
 }
 
+/// Reads just the Origin's key history for an Origin-only host or an unavailable Issuer.
+pub fn origin_history(origin_db: &Path) -> Result<Vec<Value>> {
+    history(origin_db, false, 3)
+}
+
+pub(crate) fn issuer_history(db: &Path, series: LiveSeries) -> Result<Vec<Value>> {
+    let version = match series {
+        LiveSeries::Blind => 2,
+        LiveSeries::Metadata => 55930,
+        LiveSeries::Credit => CREDIT_VERSION,
+    };
+    history(db, true, version)
+}
+
 /// Returns the catalog document for a pair of key stores, in the format of
 /// `scripts/recovery-catalog.py record`.
 pub fn catalog(issuer_db: &Path, origin_db: &Path) -> Result<Value> {
     let mut catalog = json!({
         "format_version": 1,
-        "issuer": history(issuer_db, true, 2)?,
-        "origin": history(origin_db, false, 3)?,
+        "issuer": issuer_history(issuer_db, LiveSeries::Blind)?,
+        "origin": origin_history(origin_db)?,
     });
-    let db = Connection::open_with_flags(origin_db, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-    let lifetime: i64 = db.query_row(
-        "SELECT max_token_lifetime FROM metadata WHERE singleton=1",
-        [],
-        |row| row.get(0),
-    )?;
+    let lifetime: i64 = inspect_sqlite(origin_db, |db| {
+        Ok(db.query_row(
+            "SELECT max_token_lifetime FROM metadata WHERE singleton=1",
+            [],
+            |row| row.get(0),
+        )?)
+    })?;
     catalog["origin_max_token_lifetime"] = json!(integer(lifetime)?);
     let metadata = issuer_db.with_file_name("issuer-metadata-keys.sqlite");
     if metadata.try_exists()? {
-        catalog["issuer_metadata"] = json!(history(&metadata, true, 55930)?);
+        catalog["issuer_metadata"] = json!(issuer_history(&metadata, LiveSeries::Metadata)?);
     }
     // Credit keys are recorded like the metadata keys: present in the catalog exactly when the store exists.
     let credit = issuer_db.with_file_name("issuer-credit-keys.sqlite");
     if credit.try_exists()? {
-        catalog["issuer_credit"] = json!(history(&credit, true, CREDIT_VERSION)?);
+        catalog["issuer_credit"] = json!(issuer_history(&credit, LiveSeries::Credit)?);
     }
     if let Some(exchange) = exchange::trust::catalog(
         issuer_db
