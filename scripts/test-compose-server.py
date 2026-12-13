@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """Run the server Compose stack in deploy/compose/ end to end, following docs/compose.md.
 
-A local Pebble ACME server stands in for Let's Encrypt, with validation switched off, so the
-stack's certbot obtains real ACME certificates for `issuer.test` and `origin.test` and the proxy
-switches itself from plain HTTP to HTTPS. The test then checks what an operator does next:
+A local Pebble ACME server stands in for Let's Encrypt, with a test DNS server that points
+`issuer.test` and `origin.test` at the proxy. Pebble validates each name with a real HTTP-01
+challenge on port 80, as Let's Encrypt does, so the stack's certbot obtains real ACME
+certificates through the proxy's plain-HTTP site, and the proxy switches itself to HTTPS. The test
+then checks what an operator does next:
 
 - `./freebird doctor` reports only the stopped services, and why, before serving is enabled;
 - creating config/serving-enabled starts both roles, and `doctor --public` passes through TLS;
@@ -13,8 +15,9 @@ switches itself from plain HTTP to HTTPS. The test then checks what an operator 
   backup that follows a key change;
 - a restart and a `down` and `up` keep both roles' state, and a spent invitation stays spent.
 
-It needs Docker with Compose v2 and network access to pull the Pebble image, and builds the server
-image from this checkout (several minutes the first time). Without Docker it prints a skip
+It needs Docker with Compose v2 and network access to pull the Pebble images, and builds the
+server image from this checkout (several minutes the first time). The test network uses
+172.31.251.0/24. Without Docker it prints a skip
 message and exits 0, unless FREEBIRD_REQUIRE_DOCKER=1. Invitations are never printed.
 """
 import os
@@ -28,13 +31,45 @@ import time
 
 EXPECTED = b"issuance: 200; redemption: 200; replay: 401; invitation retry: 403\n"
 PEBBLE = "ghcr.io/letsencrypt/pebble:latest"
+CHALLTESTSRV = "ghcr.io/letsencrypt/pebble-challtestsrv:latest"
+# Pebble's own test configuration, except that HTTP-01 uses port 80 as Let's Encrypt does.
+PEBBLE_CONFIG = """{
+  "pebble": {
+    "listenAddress": "0.0.0.0:14000",
+    "managementListenAddress": "0.0.0.0:15000",
+    "certificate": "test/certs/localhost/cert.pem",
+    "privateKey": "test/certs/localhost/key.pem",
+    "httpPort": 80,
+    "tlsPort": 443,
+    "ocspResponderURL": "",
+    "externalAccountBindingRequired": false
+  }
+}
+"""
+# The proxy gets a fixed address that the test DNS server returns for every name.
 OVERRIDE = """\
+networks:
+  default:
+    ipam:
+      config:
+        - subnet: 172.31.251.0/24
 services:
+  challtestsrv:
+    image: {challtestsrv}
+    command: ["-defaultIPv4", "172.31.251.250", "-defaultIPv6", "", "-http01", "",
+              "-https01", "", "-tlsalpn01", "", "-doh", ""]
+    networks:
+      default:
+        ipv4_address: 172.31.251.251
   pebble:
     image: {pebble}
+    command: ["-config", "/etc/pebble/pebble.json", "-dnsserver", "172.31.251.251:8053"]
     environment:
-      PEBBLE_VA_ALWAYS_VALID: "1"
       PEBBLE_WFE_NONCEREJECT: "0"
+    volumes:
+      - {config}:/etc/pebble/pebble.json:ro
+    depends_on:
+      - challtestsrv
   certbot:
     depends_on:
       - proxy
@@ -45,6 +80,9 @@ services:
   proxy:
     environment:
       FREEBIRD_PROXY_CHECK_SECONDS: "3"
+    networks:
+      default:
+        ipv4_address: 172.31.251.250
 """
 ROOT_SCRIPT = ("import ssl, urllib.request; print(urllib.request.urlopen("
                "'https://pebble:15000/roots/0', context=ssl._create_unverified_context())"
@@ -90,7 +128,9 @@ def main():
         text = text.replace('"issuer.example.org"', '"issuer.test"')
         text = text.replace('"origin.example.org"', '"origin.test"')
         (config / "freebird.conf").write_text(text)
-        (tmp / "override.yaml").write_text(OVERRIDE.format(pebble=PEBBLE))
+        (tmp / "pebble.json").write_text(PEBBLE_CONFIG)
+        (tmp / "override.yaml").write_text(OVERRIDE.format(
+            pebble=PEBBLE, challtestsrv=CHALLTESTSRV, config=tmp / "pebble.json"))
         http_port, https_port = port(), port()
         require(http_port != https_port, "port collision")
         environment = {
@@ -144,7 +184,8 @@ def main():
 
         try:
             phase = "build and first start"
-            run(["docker", "pull", "-q", PEBBLE])
+            for image in (PEBBLE, CHALLTESTSRV):
+                run(["docker", "pull", "-q", image])
             compose("build", timeout=3600)
             compose("up", "-d")
             init_log = compose("logs", "--no-color", "init").stdout.decode()

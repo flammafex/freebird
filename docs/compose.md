@@ -194,6 +194,7 @@ To manage certificates outside the stack, set `FREEBIRD_ACME=off` and
 for each name. The proxy serves plain HTTP until both exist and picks up new or
 renewed files within five minutes.
 
-`scripts/test-compose-server.py` runs this guide against a local ACME server in
-place of Let's Encrypt, including rotation, backup, restarts, and recreating the
-containers.
+`scripts/test-compose-server.py` runs this guide against Pebble, a local ACME
+server, in place of Let's Encrypt. Pebble validates each name with a real HTTP-01
+challenge on port 80, as Let's Encrypt does. The test then covers the serving
+gate, a token, rotation, backup, restarts, and recreating the containers.

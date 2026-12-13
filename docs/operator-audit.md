@@ -142,7 +142,9 @@ should cover.
   diagnosis and scraping, not accounting.
 - **Small deployments give small crowds.** Unlinkability among few users is weak,
   whatever the software does.
-- **What was not measured.** No operator outside the project tried these guides,
-  the certbot commands were taken from certbot's documentation rather than run
-  against Let's Encrypt, and the systemd units were verified statically, not
-  under PID 1. The time and command counts are from scripted runs.
+- **What was not measured.** No operator outside the project tried these guides.
+  Neither setup was run against Let's Encrypt itself: the Compose stack's certbot
+  was tested against Pebble with real HTTP-01 validation, and the systemd guide's
+  certbot commands come from certbot's documentation. The systemd units were
+  verified statically, not under PID 1, and the Compose stack ran on Docker
+  Desktop for macOS locally. The time and command counts are from scripted runs.

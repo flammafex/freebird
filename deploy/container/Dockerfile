@@ -65,7 +65,9 @@ FROM runtime AS server
 RUN apt-get update \
  && apt-get install -y --no-install-recommends certbot \
  && rm -rf /var/lib/apt/lists/* \
- && install -d -o root -g root -m 0700 /var/backups/freebird /var/lib/letsencrypt
+ && install -d -o root -g root -m 0700 /var/backups/freebird \
+ # nginx's workers read ACME challenges from here, so it must be traversable, as certbot makes it.
+ && install -d -o root -g root -m 0755 /var/lib/letsencrypt
 # doctor reads this to give Compose commands in its hints instead of systemd ones.
 ENV FREEBIRD_COMPOSE=1
 COPY --chmod=0755 deploy/container/server-init.sh /usr/local/bin/freebird-server-init
