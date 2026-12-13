@@ -1,6 +1,8 @@
 # syntax=docker/dockerfile:1
-# Evaluation image for Freebird. Not a supported deployment; see docs/deployment.md for that.
-# Build with the repository root as context (the compose file does this for you).
+# Freebird images, built from this checkout with the repository root as context. The compose files
+# do this for you and pick a target:
+#   server: the server stack in deploy/compose/ (docs/compose.md)
+#   eval:   the local evaluation stack in deploy/container/compose.yaml (docs/evaluation.md)
 
 # ---- Stage 1: build the Rust service and the loopback test client ----
 FROM rust:1.95-bookworm AS rust-build
@@ -30,7 +32,7 @@ COPY demo/web/public ./public
 COPY demo/web/src ./src
 RUN npm run build
 
-# ---- Stage 3: runtime image (Ubuntu 26.04, the supported host OS) ----
+# ---- Stage 3: shared runtime (Ubuntu 26.04, the supported host OS) ----
 # Its OpenSSL 3.5 provides the hybrid post-quantum TLS groups that the nginx template requires.
 FROM ubuntu:26.04 AS runtime
 ENV DEBIAN_FRONTEND=noninteractive
@@ -57,6 +59,25 @@ RUN groupadd --system --gid 910 freebird-issuer \
 COPY --from=rust-build /src/target/release/freebird-privacy-pass-service /usr/local/bin/freebird-privacy-pass-service
 COPY --from=rust-build /src/target/release/examples/loopback_client /usr/local/bin/freebird-loopback-client
 COPY --from=web-build /src/demo/web/dist /var/www/freebird-demo
+
+# ---- Target `server`: the server stack, with certbot for certificates ----
+FROM runtime AS server
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends certbot \
+ && rm -rf /var/lib/apt/lists/* \
+ && install -d -o root -g root -m 0700 /var/backups/freebird \
+ # nginx's workers read ACME challenges from here, so it must be traversable, as certbot makes it.
+ && install -d -o root -g root -m 0755 /var/lib/letsencrypt
+# doctor reads this to give Compose commands in its hints instead of systemd ones.
+ENV FREEBIRD_COMPOSE=1
+COPY --chmod=0755 deploy/container/server-init.sh /usr/local/bin/freebird-server-init
+COPY --chmod=0755 deploy/container/serve.sh /usr/local/bin/freebird-serve
+COPY --chmod=0755 deploy/container/proxy.sh /usr/local/bin/freebird-proxy
+COPY --chmod=0755 deploy/container/certbot.sh /usr/local/bin/freebird-certbot
+CMD ["freebird-privacy-pass-service", "help"]
+
+# ---- Target `eval` (the default): the local evaluation stack ----
+FROM runtime AS eval
 COPY deploy/container/freebird.conf /etc/freebird/freebird.conf
 COPY --chmod=0755 deploy/container/init.sh /usr/local/bin/freebird-init
 

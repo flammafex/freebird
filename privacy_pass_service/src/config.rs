@@ -30,6 +30,8 @@ pub const DIRECTORY_PATH: &str = "/.well-known/private-token-issuer-directory";
 
 /// The nginx template that `render_nginx` fills in. It stays readable as a hand-edited example.
 const TEMPLATE: &str = include_str!("../../deploy/nginx/freebird.conf");
+/// The internal auth location that an existing site includes to protect its own routes.
+const AUTH_SNIPPET: &str = include_str!("../../deploy/nginx/freebird-auth.conf");
 
 /// Which roles this host runs. An Origin-only host follows an Issuer that runs elsewhere.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -95,6 +97,10 @@ pub struct Settings {
     pub issuer_address: String,
     /// Where `rotate` and `retire` write cold backups and key-history catalogs, or "".
     pub backup_dir: String,
+    /// Whether `render-nginx` writes the Origin's own server blocks (demo page and public
+    /// `/private-token/protected`). `false` leaves `origin_name` to an existing site that
+    /// protects its own routes with the auth snippet.
+    pub origin_site: bool,
 }
 
 impl Settings {
@@ -127,6 +133,7 @@ impl Settings {
             issuer_ca: String::new(),
             issuer_address: String::new(),
             backup_dir: String::new(),
+            origin_site: true,
         }
     }
 
@@ -210,6 +217,11 @@ key_notice_hours = {key_notice_hours}
 # An absolute directory on storage outside every snapshot you might restore. `rotate` and
 # `retire` write a cold backup and a key-history catalog there after each key change.
 backup_dir = "{backup_dir}"
+
+# true: `render-nginx` also writes a site for origin_name with the demo page. false: an existing
+# nginx site already serves origin_name and protects its own routes with the auth snippet
+# (`render-nginx <config> --auth-snippet`); `render-nginx` then writes only the Issuer's site.
+origin_site = {origin_site}
 "#,
             issuer_name = self.issuer_name,
             origin_name = self.origin_name,
@@ -236,6 +248,7 @@ backup_dir = "{backup_dir}"
             issuer_directory = self.issuer_directory,
             key_notice_hours = self.key_notice_hours,
             backup_dir = self.backup_dir,
+            origin_site = self.origin_site,
         )
     }
 
@@ -276,6 +289,11 @@ issuer_address = "{issuer_address}"
 public_metadata = {public_metadata}
 # Fetch-ahead scoped token lifetime cap: 0 disables expiry; otherwise 2..=2160 hours.
 max_token_lifetime_hours = {max_token_lifetime_hours}
+
+# true: `render-nginx` writes a site for origin_name with the demo page. false: an existing
+# nginx site already serves origin_name and protects its own routes with the auth snippet
+# (`render-nginx <config> --auth-snippet`); `render-nginx` then writes nothing else.
+origin_site = {origin_site}
 "#,
             issuer_name = self.issuer_name,
             origin_name = self.origin_name,
@@ -289,6 +307,7 @@ max_token_lifetime_hours = {max_token_lifetime_hours}
             issuer_address = self.issuer_address,
             public_metadata = self.public_metadata,
             max_token_lifetime_hours = self.max_token_lifetime_hours,
+            origin_site = self.origin_site,
         )
     }
 }
@@ -324,6 +343,8 @@ pub struct Config {
     pub issuer_ca: Option<PathBuf>,
     pub issuer_address: Option<IpAddr>,
     pub backup_dir: Option<PathBuf>,
+    /// Whether `render-nginx` writes the Origin's own server blocks.
+    pub origin_site: bool,
 }
 
 enum Value {
@@ -394,6 +415,7 @@ impl Config {
                 ("issuer_ca", Value::Text(v)) => settings.issuer_ca = v,
                 ("issuer_address", Value::Text(v)) => settings.issuer_address = v,
                 ("backup_dir", Value::Text(v)) => settings.backup_dir = v,
+                ("origin_site", Value::Flag(v)) => settings.origin_site = v,
                 (
                     "roles"
                     | "issuer_name"
@@ -420,7 +442,8 @@ impl Config {
                     | "reverse_max_tokens"
                     | "standing_tokens"
                     | "credit_amount"
-                    | "credit_epoch_days",
+                    | "credit_epoch_days"
+                    | "origin_site",
                     _,
                 ) => return Err(wrong()),
                 _ => bail!("line {number}: unknown key `{key}`"),
@@ -580,6 +603,7 @@ impl Config {
             issuer_ca,
             issuer_address,
             backup_dir,
+            origin_site: settings.origin_site,
         })
     }
 
@@ -834,6 +858,32 @@ pub fn render_nginx(config: &Config, source: &str) -> Result<String> {
         text = remove_block(&text, POW_LOCATION, BLOCK_END)?;
         issuer_upstreams -= 1;
     }
+    let origin_site = config.origin_site;
+    if !origin_site {
+        // An existing site serves `origin_name` and includes the auth snippet, so drop both
+        // Origin server blocks: the demo page and the public challenge route. Text after the
+        // last block, such as the commented examples, stays.
+        let mut parts = text.split("\nserver {\n");
+        let mut kept = parts.next().unwrap_or_default().to_owned();
+        let mut removed = 0;
+        for block in parts {
+            if block.contains("server_name origin.example.org;") {
+                let end = block
+                    .find("\n}\n")
+                    .context("nginx template changed: unterminated Origin server block")?;
+                kept.push_str(&block[end + 3..]);
+                removed += 1;
+            } else {
+                kept.push_str("\nserver {\n");
+                kept.push_str(block);
+            }
+        }
+        ensure!(
+            removed == 2,
+            "nginx template changed: expected two Origin server blocks"
+        );
+        text = kept;
+    }
     if !origin_only && !config.app_admission {
         text = replace(&text, APP_ZONE, "", 1)?;
         text = remove_block(&text, APP_LOCATION, BLOCK_END)?;
@@ -866,7 +916,7 @@ pub fn render_nginx(config: &Config, source: &str) -> Result<String> {
     let batch_body = 8 + config.batch_size * freebird_common::privacy_pass::TOKEN_REQUEST_LEN;
     // The demo page reads how many tokens one admission buys. An Origin-only host does not know
     // the Issuer's batch size, so its demo keeps 1.
-    if !origin_only && config.batch_size > 1 {
+    if !origin_only && origin_site && config.batch_size > 1 {
         text = replace(
             &text,
             "<meta name=\"freebird-batch\" content=\"1\">",
@@ -918,12 +968,19 @@ pub fn render_nginx(config: &Config, source: &str) -> Result<String> {
         tls_blocks += 1;
     }
     ensure!(
-        tls_blocks == if origin_only { 1 } else { 2 },
+        tls_blocks == usize::from(!origin_only) + usize::from(origin_site),
         "nginx template changed: unexpected number of TLS server blocks"
     );
     text = blocks.join("\nserver {\n");
-    // Without the Issuer blocks, its name remains only in the demo's CSP and meta tag.
-    let (issuer_blocks, issuer_others) = if origin_only { (0, 2) } else { (1, 5) };
+    // Without the Issuer blocks, its name remains only in the demo's CSP and meta tag, which
+    // the Origin's TLS block holds.
+    let demo = if origin_site { 2 } else { 0 };
+    let (issuer_blocks, issuer_others) = if origin_only {
+        (0, demo)
+    } else {
+        (1, 3 + demo)
+    };
+    let origin_blocks = usize::from(origin_site);
     for (literal, host, host_re, name, port, blocks, others) in [
         (
             "issuer",
@@ -940,8 +997,8 @@ pub fn render_nginx(config: &Config, source: &str) -> Result<String> {
             ORIGIN_HOST_RE,
             ORIGIN_NAME,
             ORIGIN_PORT,
-            1,
-            2,
+            origin_blocks,
+            2 * origin_blocks,
         ),
     ] {
         let dns = format!("{literal}.example.org");
@@ -981,7 +1038,12 @@ pub fn render_nginx(config: &Config, source: &str) -> Result<String> {
         issuer_upstreams,
     )?;
     // The Origin upstream plus the two auth locations in the commented app-protection example.
-    text = replace(&text, DEFAULT_ORIGIN_LISTEN, ORIGIN_LISTEN, 3)?;
+    text = replace(
+        &text,
+        DEFAULT_ORIGIN_LISTEN,
+        ORIGIN_LISTEN,
+        2 + origin_blocks,
+    )?;
     let issuer_listen = config.issuer_listen.to_string();
     let origin_listen = config.origin_listen.to_string();
     let issuer_port = issuer.tls_port().to_string();
@@ -1011,6 +1073,57 @@ pub fn render_nginx(config: &Config, source: &str) -> Result<String> {
     Ok(format!(
         "# Generated by `freebird-privacy-pass-service render-nginx {source}`.\n\
          # Edit that file and render again instead of editing this one.\n{text}"
+    ))
+}
+
+/// Renders only the plain-HTTP server blocks, which answer ACME HTTP-01 challenges from
+/// `/var/lib/letsencrypt`, so that nginx can start before the first certificates exist.
+/// Replace it with the full rendering once the certificates are in place.
+pub fn render_nginx_http_only(config: &Config, source: &str) -> Result<String> {
+    let full = render_nginx(config, source)?;
+    let mut parts = full.split("\nserver {\n");
+    let mut text = parts.next().unwrap_or_default().to_owned();
+    let mut kept = 0;
+    for block in parts {
+        if block.contains(" ssl;\n") {
+            let end = block
+                .find("\n}\n")
+                .context("nginx rendering changed: unterminated TLS server block")?;
+            text.push_str(&block[end + 3..]);
+        } else {
+            text.push_str("\nserver {\n");
+            text.push_str(block);
+            kept += 1;
+        }
+    }
+    ensure!(
+        kept > 0,
+        "no server block to render: origin_site = false on an Origin-only host needs none"
+    );
+    Ok(text.replacen(
+        "# Edit that file and render again instead of editing this one.\n",
+        "# Edit that file and render again instead of editing this one.\n\
+         # HTTP only, for obtaining the first certificates: render again without --http-only once\n\
+         # they exist, because the services need HTTPS.\n",
+        1,
+    ))
+}
+
+/// Renders the internal auth location that an existing nginx site includes to protect its own
+/// routes with this Origin. Only the Origin's loopback listener changes.
+pub fn render_auth_snippet(config: &Config, source: &str) -> Result<String> {
+    ensure!(
+        source.bytes().all(|b| (0x20..0x7f).contains(&b)),
+        "configuration path must be printable ASCII"
+    );
+    let text = replace(
+        AUTH_SNIPPET,
+        DEFAULT_ORIGIN_LISTEN,
+        &config.origin_listen.to_string(),
+        2,
+    )?;
+    Ok(format!(
+        "# Generated by `freebird-privacy-pass-service render-nginx {source} --auth-snippet`.\n{text}"
     ))
 }
 
@@ -1496,6 +1609,97 @@ mod tests {
         ] {
             assert!(text.contains(expected), "{expected}");
         }
+    }
+
+    #[test]
+    fn without_the_origin_site_only_the_issuer_site_and_examples_render() {
+        let base = Path::new("/");
+        let mut settings = Settings::new("issuer.localhost:9443", "app.localhost:9443");
+        settings.origin_site = false;
+        settings.pow = true;
+        settings.batch_size = 4;
+        settings.origin_listen = "127.0.0.1:18082".into();
+        let text = settings.file_text();
+        assert!(text.contains("\norigin_site = false\n"));
+        let config = Config::parse(&text, base).unwrap();
+        assert!(!config.origin_site);
+        let rendered = render_nginx(&config, "freebird.conf").unwrap();
+        assert!(!rendered.contains("server_name app.localhost;"));
+        assert!(!rendered.contains("root /var/www/freebird-demo;"));
+        assert!(!rendered.contains("proxy_pass http://127.0.0.1:18082;"));
+        assert_eq!(rendered.matches("\nserver {\n").count(), 2);
+        assert_eq!(rendered.matches("server_name issuer.localhost;").count(), 2);
+        assert!(rendered.contains("location ^~ /freebird/pow/ {"));
+        // The commented examples after the last server block survive, with this listener.
+        assert!(rendered.contains("# BEGIN app-protection example"));
+        assert!(rendered.contains("# END credit example"));
+        assert_eq!(rendered.matches("127.0.0.1:18082").count(), 2);
+        assert!(!rendered.contains("example.org"));
+
+        // An Origin-only host whose site is its own renders no server block at all.
+        let mut origin = Settings::origin_only("issuer.example.net", "app.example.org");
+        origin.origin_site = false;
+        let text = origin.file_text();
+        assert!(text.contains("\norigin_site = false\n"));
+        let config = Config::parse(&text, base).unwrap();
+        let rendered = render_nginx(&config, "freebird.conf").unwrap();
+        assert!(!rendered.contains("\nserver {\n"));
+        assert!(rendered.contains("# BEGIN app-protection example"));
+    }
+
+    #[test]
+    fn logs_are_set_in_each_freebird_server_block() {
+        let config = Config::parse(EXAMPLE, Path::new("/etc/freebird")).unwrap();
+        let rendered = render_nginx(&config, "freebird.conf").unwrap();
+        let (http, servers) = rendered.split_once("\nserver {\n").unwrap();
+        // Nothing at http level changes the logs of other sites on the same nginx.
+        assert!(!http.contains("\naccess_log") && !http.contains("\nerror_log"));
+        for block in servers.split("\nserver {\n") {
+            assert!(block
+                .contains("    access_log /var/log/nginx/freebird-access.log freebird_minimal;\n"));
+        }
+    }
+
+    #[test]
+    fn http_only_rendering_keeps_the_acme_blocks_and_drops_tls() {
+        let config = Config::parse(EXAMPLE, Path::new("/etc/freebird")).unwrap();
+        let text = render_nginx_http_only(&config, "/etc/freebird/freebird.conf").unwrap();
+        assert!(text.contains("# HTTP only, for obtaining the first certificates"));
+        assert_eq!(text.matches("\nserver {\n").count(), 2);
+        assert_eq!(text.matches("    listen 80;\n").count(), 2);
+        assert_eq!(
+            text.matches("location ^~ /.well-known/acme-challenge/ {")
+                .count(),
+            2
+        );
+        assert!(!text.contains(" ssl;") && !text.contains("/etc/letsencrypt/live/"));
+        assert!(text.contains("# BEGIN app-protection example"));
+        let mut settings = Settings::new("issuer.example.org", "app.example.org");
+        settings.origin_site = false;
+        let config = Config::from_settings(&settings, Path::new("/")).unwrap();
+        let text = render_nginx_http_only(&config, "freebird.conf").unwrap();
+        assert_eq!(text.matches("\nserver {\n").count(), 1);
+        assert!(text.contains("server_name issuer.example.org;"));
+    }
+
+    #[test]
+    fn the_auth_snippet_names_the_configured_origin_listener() {
+        let mut settings = Settings::new("issuer.example.org", "app.example.org");
+        settings.origin_listen = "127.0.0.1:18082".into();
+        let config = Config::from_settings(&settings, Path::new("/")).unwrap();
+        let snippet = render_auth_snippet(&config, "/etc/freebird/freebird.conf").unwrap();
+        assert!(snippet.starts_with("# Generated by `freebird-privacy-pass-service render-nginx /etc/freebird/freebird.conf --auth-snippet`.\n"));
+        assert_eq!(
+            snippet
+                .matches("proxy_pass http://127.0.0.1:18082/private-token/protected;")
+                .count(),
+            2
+        );
+        assert!(snippet.contains("location = /_freebird_auth_writes {"));
+        assert!(!snippet.contains("127.0.0.1:8082"));
+        assert!(snippet.contains("    internal;\n"));
+        assert!(snippet.contains("    proxy_pass_request_headers off;\n"));
+        assert!(snippet.contains("    proxy_set_header Freebird-Scope \"\";\n"));
     }
 
     #[test]

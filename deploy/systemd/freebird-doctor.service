@@ -1,0 +1,21 @@
+# Optional read-only health check. Run once with `systemctl start freebird-doctor.service`,
+# or enable the daily check with `systemctl enable --now freebird-doctor.timer`.
+# Read findings with `journalctl -u freebird-doctor`.
+[Unit]
+Description=Check the Freebird configuration, state, and running services
+After=network.target freebird-issuer.service freebird-origin.service
+
+[Service]
+Type=oneshot
+User=root
+UMask=0077
+ExecStart=/usr/local/bin/freebird-privacy-pass-service doctor /etc/freebird/freebird.conf
+ProtectSystem=strict
+ProtectHome=read-only
+NoNewPrivileges=true
+PrivateDevices=true
+# An Origin-only host may have to connect to a remote Issuer.
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+CapabilityBoundingSet=CAP_DAC_READ_SEARCH
+AmbientCapabilities=
+LimitCORE=0

@@ -3,6 +3,7 @@
 //! After restoring a cold snapshot, run `invalidate_context_for_restore`
 //! before serving requests to invalidate tokens issued with the restored secret.
 use crate::fsutil::{require_plain_schema, sync_parent};
+use crate::metrics::{OriginOutcomes, Outcome};
 use anyhow::{bail, ensure, Context, Result};
 use axum::{
     extract::State,
@@ -68,6 +69,7 @@ const SCHEMA_V3: &str = "CREATE TABLE metadata (
 pub struct Origin {
     db: Mutex<Store>,
     workers: Arc<tokio::sync::Semaphore>,
+    outcomes: Arc<OriginOutcomes>,
     _ownership: File,
     secret: [u8; 32],
     issuer: String,
@@ -1321,6 +1323,7 @@ impl Origin {
                 metadata_keys,
             }),
             workers: Arc::new(tokio::sync::Semaphore::new(ORIGIN_CAPACITY)),
+            outcomes: Arc::default(),
             _ownership: owner,
             secret,
             issuer: issuer_name.into(),
@@ -1328,6 +1331,10 @@ impl Origin {
             public_metadata: false,
             max_token_lifetime,
         })
+    }
+
+    pub fn outcomes(&self) -> Arc<OriginOutcomes> {
+        self.outcomes.clone()
     }
 
     /// Read the key schedule under the ownership lock so that inspection fails
@@ -1589,11 +1596,16 @@ impl Origin {
         scope: Option<&[u8]>,
         now: u64,
     ) -> Result<Option<String>> {
-        self.request_scoped_with_clock(token, scope, || Ok(now))
+        self.request_scoped_with_clock(token, scope, Outcome::NoToken, || Ok(now))
     }
 
-    fn request_now(&self, token: Option<&Token>, scope: Option<&[u8]>) -> Result<Option<String>> {
-        self.request_scoped_with_clock(token, scope, system_now)
+    fn request_now(
+        &self,
+        token: Option<&Token>,
+        scope: Option<&[u8]>,
+        missing_token: Outcome,
+    ) -> Result<Option<String>> {
+        self.request_scoped_with_clock(token, scope, missing_token, system_now)
     }
 
     /// Read the clock after locking the connection and starting the transaction
@@ -1603,16 +1615,17 @@ impl Origin {
         token: Option<&Token>,
         clock: impl FnOnce() -> Result<u64>,
     ) -> Result<Option<String>> {
-        self.request_scoped_with_clock(token, None, clock)
+        self.request_scoped_with_clock(token, None, Outcome::NoToken, clock)
     }
 
     fn request_scoped_with_clock(
         &self,
         token: Option<&Token>,
         scope: Option<&[u8]>,
+        missing_token: Outcome,
         clock: impl FnOnce() -> Result<u64>,
     ) -> Result<Option<String>> {
-        self.request_with_prune_hook(token, scope, clock, |_| Ok(()))
+        self.request_with_prune_hook(token, scope, missing_token, clock, |_| Ok(()))
     }
 
     // Let tests abort the transaction after pruning so that they can check rollback.
@@ -1622,10 +1635,11 @@ impl Origin {
         &self,
         token: Option<&Token>,
         scope: Option<&[u8]>,
+        missing_token: Outcome,
         clock: impl FnOnce() -> Result<u64>,
         after_prune: impl FnOnce(&Connection) -> Result<()>,
     ) -> Result<Option<String>> {
-        self.request_core(token, scope, None, clock, after_prune)
+        self.request_core(token, scope, None, missing_token, clock, after_prune)
     }
 
     /// Process a parsed token, including metadata extensions, with a supplied time.
@@ -1635,13 +1649,14 @@ impl Origin {
         scope: Option<&[u8]>,
         now: u64,
     ) -> Result<Option<String>> {
-        self.request_presented_with_clock(token, scope, || Ok(now))
+        self.request_presented_with_clock(token, scope, Outcome::NoToken, || Ok(now))
     }
 
     fn request_presented_with_clock(
         &self,
         token: Option<&PresentedToken>,
         scope: Option<&[u8]>,
+        missing_token: Outcome,
         clock: impl FnOnce() -> Result<u64>,
     ) -> Result<Option<String>> {
         match token {
@@ -1654,12 +1669,22 @@ impl Origin {
                     token_key_id: token.token_key_id,
                     authenticator: token.authenticator,
                 };
-                self.request_core(Some(&ordinary), scope, Some(extensions), clock, |_| Ok(()))
+                self.request_core(
+                    Some(&ordinary),
+                    scope,
+                    Some(extensions),
+                    missing_token,
+                    clock,
+                    |_| Ok(()),
+                )
             }
             Some(PresentedToken::Blind(token)) => {
-                self.request_core(Some(token), scope, None, clock, |_| Ok(()))
+                self.request_core(Some(token), scope, None, missing_token, clock, |_| Ok(()))
             }
-            _ => self.request_core(None, scope, None, clock, |_| Ok(())),
+            Some(PresentedToken::Metadata(..)) => {
+                self.request_core(None, scope, None, Outcome::WrongScope, clock, |_| Ok(()))
+            }
+            None => self.request_core(None, scope, None, missing_token, clock, |_| Ok(())),
         }
     }
 
@@ -1668,6 +1693,7 @@ impl Origin {
         token: Option<&Token>,
         scope: Option<&[u8]>,
         extensions: Option<&Extensions>,
+        missing_token: Outcome,
         clock: impl FnOnce() -> Result<u64>,
         after_prune: impl FnOnce(&Connection) -> Result<()>,
     ) -> Result<Option<String>> {
@@ -1694,6 +1720,7 @@ impl Origin {
             .and_then(|(token_scope, expiry)| {
                 (Some(token_scope) == scope).then_some(expiry).flatten()
             });
+        let token_present = token.is_some();
         let token = if (fetch_ahead && expiry.is_some())
             || (!fetch_ahead && extensions == expected_extensions.as_ref())
         {
@@ -1712,8 +1739,7 @@ impl Origin {
         advance_high_water(&tx, now_sql, high)?;
         prune_replay(&tx, now_sql)?;
         after_prune(&tx)?;
-        let mut accepted = false;
-        if let Some(token) = token {
+        let outcome = if let Some(token) = token {
             if let Some(live) = keys.iter().find(|k| k.key_id == token.token_key_id) {
                 let deadline: Option<i64> = if fetch_ahead {
                     let expires = expiry.context("missing expiry")?;
@@ -1744,32 +1770,45 @@ impl Origin {
                     )
                     .optional()?
                 };
-                if let Some(deadline) = deadline {
-                    if now_sql < deadline
-                        && (if fetch_ahead {
-                            token.challenge_digest
-                                == self
-                                    .fetch_ahead_challenge(scope.context("missing scope")?)?
-                                    .digest()
-                        } else {
-                            self.issued_for(&token.challenge_digest, deadline, scope)
-                        })
-                        && live.key.verify(token, extensions)
+                if let Some(deadline) = deadline.filter(|&deadline| now_sql < deadline) {
+                    let matches_scope = if fetch_ahead {
+                        token.challenge_digest
+                            == self
+                                .fetch_ahead_challenge(scope.context("missing scope")?)?
+                                .digest()
+                    } else {
+                        self.issued_for(&token.challenge_digest, deadline, scope)
+                    };
+                    if !matches_scope {
+                        Outcome::WrongScope
+                    } else if !live.key.verify(token, extensions) {
+                        Outcome::BadSignature
+                    } else if tx.execute(
+                        "INSERT OR IGNORE INTO spent VALUES(?1,?2,?3,?4)",
+                        params![
+                            live.key_id.as_slice(),
+                            token.challenge_digest.as_slice(),
+                            token.nonce.as_slice(),
+                            deadline
+                        ],
+                    )? == 1
                     {
-                        accepted = tx.execute(
-                            "INSERT OR IGNORE INTO spent VALUES(?1,?2,?3,?4)",
-                            params![
-                                live.key_id.as_slice(),
-                                token.challenge_digest.as_slice(),
-                                token.nonce.as_slice(),
-                                deadline
-                            ],
-                        )? == 1;
+                        Outcome::Accepted
+                    } else {
+                        Outcome::Replayed
                     }
+                } else {
+                    Outcome::Expired
                 }
+            } else {
+                Outcome::UnknownKey
             }
-        }
-        let challenge = if accepted {
+        } else if token_present {
+            Outcome::WrongScope
+        } else {
+            missing_token
+        };
+        let challenge = if outcome == Outcome::Accepted {
             None
         } else {
             let advertising = advertising(keys, now / HOUR).context("no advertising origin key")?;
@@ -1802,6 +1841,7 @@ impl Origin {
             "request did not advance high-water mark"
         );
         tx.commit()?;
+        self.outcomes.record(outcome);
         Ok(challenge)
     }
 }
@@ -1856,16 +1896,13 @@ fn scope_header(headers: &HeaderMap) -> std::result::Result<Option<Vec<u8>>, Sta
 }
 
 async fn protected(State(origin): State<Arc<Origin>>, headers: HeaderMap) -> Response {
-    protected_with_request(origin, headers, |origin, token, scope| {
-        origin.request_now(token, scope)
-    })
-    .await
+    protected_with_request(origin, headers, Origin::request_now).await
 }
 
 async fn protected_with_request(
     origin: Arc<Origin>,
     headers: HeaderMap,
-    request: impl FnOnce(&Origin, Option<&Token>, Option<&[u8]>) -> Result<Option<String>>
+    request: impl FnOnce(&Origin, Option<&Token>, Option<&[u8]>, Outcome) -> Result<Option<String>>
         + Send
         + 'static,
 ) -> Response {
@@ -1901,15 +1938,30 @@ async fn protected_with_request(
     } else {
         None
     };
+    let parsed = if metadata_mode {
+        presented.is_some()
+    } else {
+        token.is_some()
+    };
+    let missing_token = if first.is_some() && !parsed {
+        Outcome::Malformed
+    } else {
+        Outcome::NoToken
+    };
     // Keep the permit with the blocking job so that cancelling the HTTP request
     // does not release it before the job finishes.
     // Do not refund a token after a lost response because its redemption may have committed.
     let result = tokio::task::spawn_blocking(move || {
         let _permit = permit;
         if metadata_mode {
-            origin.request_presented_with_clock(presented.as_ref(), scope.as_deref(), system_now)
+            origin.request_presented_with_clock(
+                presented.as_ref(),
+                scope.as_deref(),
+                missing_token,
+                system_now,
+            )
         } else {
-            request(&origin, token.as_ref(), scope.as_deref())
+            request(&origin, token.as_ref(), scope.as_deref(), missing_token)
         }
     })
     .await;
@@ -2562,9 +2614,13 @@ mod tests {
         headers: HeaderMap,
         clock: impl FnOnce() -> Result<u64> + Send + 'static,
     ) -> Response {
-        protected_with_request(origin, headers, move |origin, token, scope| {
-            origin.request_scoped_with_clock(token, scope, clock)
-        })
+        protected_with_request(
+            origin,
+            headers,
+            move |origin, token, scope, missing_token| {
+                origin.request_scoped_with_clock(token, scope, missing_token, clock)
+            },
+        )
         .await
     }
 
@@ -2654,6 +2710,104 @@ mod tests {
             install(&db, next, S, S - HOUR)?;
         }
         Ok((db, secret))
+    }
+
+    #[test]
+    fn outcomes_count_committed_redemptions_and_refusals() -> Result<()> {
+        let _spawn_guard = crate::SPAWN_LOCK.blocking_read();
+        let dir = tempfile::tempdir()?;
+        let (signer, key) = signer()?;
+        let (db, secret) = fresh(dir.path(), &key, None)?;
+        let origin = Origin::open(&db, &secret, "issuer", "origin")?;
+        let outcomes = origin.outcomes();
+        let now = HOUR + 1;
+        let scope = Some(b"application-a".as_slice());
+        origin.request_scoped_at(None, scope, now)?;
+        let (challenge, deadline) = origin.challenge_scoped(now, scope)?;
+        let valid = token(&signer, &key, challenge.digest(), 1)?;
+
+        assert!(origin
+            .request_scoped_at(Some(&valid), scope, now)?
+            .is_none());
+        assert_eq!(outcomes.snapshot()[&Outcome::Accepted], 1);
+        assert!(origin
+            .request_scoped_at(Some(&valid), scope, now)?
+            .is_some());
+        assert_eq!(outcomes.snapshot()[&Outcome::Replayed], 1);
+
+        assert!(origin
+            .request_scoped_at(Some(&valid), Some(b"application-b"), now)?
+            .is_some());
+        assert_eq!(outcomes.snapshot()[&Outcome::WrongScope], 1);
+
+        let mut bad_signature = valid.clone();
+        bad_signature.authenticator[0] ^= 1;
+        assert!(origin
+            .request_scoped_at(Some(&bad_signature), scope, now)?
+            .is_some());
+        assert_eq!(outcomes.snapshot()[&Outcome::BadSignature], 1);
+
+        let mut unknown_key = valid.clone();
+        unknown_key.token_key_id[0] ^= 1;
+        assert!(origin
+            .request_scoped_at(Some(&unknown_key), scope, now)?
+            .is_some());
+        assert_eq!(outcomes.snapshot()[&Outcome::UnknownKey], 1);
+
+        let unspent = token(&signer, &key, challenge.digest(), 2)?;
+        assert!(origin
+            .request_scoped_at(Some(&unspent), scope, deadline + 1)?
+            .is_some());
+        let snapshot = outcomes.snapshot();
+        assert_eq!(snapshot[&Outcome::Expired], 1);
+        assert_eq!(snapshot[&Outcome::NoToken], 1);
+        assert_eq!(snapshot[&Outcome::Malformed], 0);
+        assert_eq!(snapshot.values().sum::<u64>(), 7);
+
+        // A refused transaction must not add an outcome.
+        assert!(origin.request_scoped_at(None, scope, now).is_err());
+        assert_eq!(outcomes.snapshot(), snapshot);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn http_outcomes_distinguish_absent_invalid_and_repeated_authorization() -> Result<()> {
+        let _spawn_guard = crate::SPAWN_LOCK.read().await;
+        let dir = tempfile::tempdir()?;
+        let (signer, key) = signer()?;
+        let (db, secret) = fresh(dir.path(), &key, None)?;
+        let origin = Arc::new(Origin::open(&db, &secret, "issuer", "origin")?);
+        let outcomes = origin.outcomes();
+        let now = HOUR + 1;
+        let response =
+            protected_with_clock(origin.clone(), HeaderMap::new(), move || Ok(now)).await;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(outcomes.snapshot()[&Outcome::NoToken], 1);
+
+        let mut invalid = HeaderMap::new();
+        invalid.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_static("PrivateToken token=\"bad\""),
+        );
+        let redeem = token(&signer, &key, origin.challenge(now)?.0.digest(), 1)?;
+        let mut repeated = authorization(&redeem)?;
+        repeated.append(
+            header::AUTHORIZATION,
+            repeated[header::AUTHORIZATION].clone(),
+        );
+        for headers in [invalid, repeated] {
+            let challenge = protected_with_clock(origin.clone(), headers, move || Ok(now)).await;
+            assert_eq!(challenge.status(), StatusCode::UNAUTHORIZED);
+            assert_eq!(
+                challenge.headers()[header::WWW_AUTHENTICATE],
+                response.headers()[header::WWW_AUTHENTICATE]
+            );
+        }
+        let snapshot = outcomes.snapshot();
+        assert_eq!(snapshot[&Outcome::NoToken], 1);
+        assert_eq!(snapshot[&Outcome::Malformed], 2);
+        assert_eq!(snapshot.values().sum::<u64>(), 3);
+        Ok(())
     }
 
     #[test]
@@ -4107,10 +4261,11 @@ mod tests {
         let response = protected_with_request(
             origin.clone(),
             authorization(&redeem)?,
-            move |origin, token, scope| {
+            move |origin, token, scope, missing_token| {
                 origin.request_with_prune_hook(
                     token,
                     scope,
+                    missing_token,
                     || Ok(now),
                     |tx| {
                         assert_eq!(expired_counts(tx, old_deadline)?, (0, 0));
@@ -4314,7 +4469,7 @@ mod tests {
         let (signer, key) = signer()?;
         let (db, secret) = fresh(dir.path(), &key, None)?;
         let origin = Arc::new(Origin::open(&db, &secret, "issuer", "origin")?);
-        origin.request_now(None, None)?;
+        origin.request_now(None, None, Outcome::NoToken)?;
         let now = read_metadata(&read_only(&db)?)?.1;
         let redeem = token(&signer, &key, origin.challenge(now)?.0.digest(), 1)?;
         let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();

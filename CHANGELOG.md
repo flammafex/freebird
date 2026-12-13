@@ -4,6 +4,16 @@
 
 Independent cryptographic review blocks release publishing. The unreleased implementation includes these changes and tests:
 
+- **Operator experience.** An audit of deployment and maintenance (`docs/operator-audit.md`) led to these changes:
+  - `doctor <config>` checks the configuration, state ownership and permissions, disk space, key stores and their format, the clock, pinned names, key agreement between the roles, backups, the systemd serving permission, nginx drift, both running services, and that the Origin challenges with the key the Issuer signs with. `--public` repeats the checks through DNS, nginx, and TLS. It exits 1 on any failure, prints a fix for each, and doubles as an upgrade preflight.
+  - Both services count HTTP statuses by route and Origin token checks by outcome (accepted, no token, malformed, replayed, expired, unknown key, bad signature, wrong scope), log one summary per hour, and serve the counters in Prometheus text format at `/freebird/metrics` on loopback.
+  - `origin_site = false` and `render-nginx <config> --auth-snippet` let an existing nginx site protect chosen routes, including a write-only check for forms. `render-nginx --http-only` breaks the circle between nginx and the first certificates.
+  - Rendered nginx files set their logs per server block, so a distribution's http-level `access_log` no longer records Freebird's hosts with client addresses.
+  - `setup` asks for `backup_dir` and takes the first backup. Backups in the same second sort in order. `rotate-live` names the key it scheduled.
+  - Errors print one line and a hint instead of the whole usage text. `help`, `--help`, and `--version` succeed, and the help groups commands by task.
+  - Optional `freebird-doctor.timer` and `freebird-rotate.timer` units; `sidecar_client` requests its challenge with the presentation method.
+  - **A supported Docker Compose setup** in `deploy/compose/` (`docs/compose.md`): a locally built image, one-time initialization with a first backup, nginx that serves ACME challenges until certificates exist and then switches to HTTPS and reloads on renewal, a certbot container, each role in its own container with a read-only root file system and no capabilities, a `config/serving-enabled` gate, and a `./freebird` maintenance script for cron. `SECURITY.md` lists it as the second supported setup, and `test-compose-server.py` runs it against a local ACME server. The evaluation stack is unchanged apart from its image target.
+  - New guides: quickstart, protect a service, choose where each role runs, maintain a deployment, and troubleshooting. `scripts/test-quickstart.py` runs the quickstart verbatim; `test-existing-site.py` and `test-operator-lifecycle.py` exercise the new paths.
 - **Publicly verifiable Privacy Pass tokens** use the experimental RFC 9578 profile with one-use admission and durable redemption on a single instance.
 - **Independent RFC vectors** check protocol values, and round-trip tests exercise the routers and loopback HTTP.
 - **Offline key staging** prepares Issuer candidates and exports public SPKI without overwriting files.

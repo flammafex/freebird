@@ -1,0 +1,149 @@
+# Freebird on one server with Docker Compose. docs/compose.md walks through it.
+#
+# Files next to this one, which you create:
+#   .env                     settings for this stack (copy env.example)
+#   config/freebird.conf     Freebird's configuration (copy freebird.conf.example)
+#   config/serving-enabled   create it to let the Issuer and Origin serve; remove it before a restore
+#
+# Usage, from this directory:
+#   docker compose up -d --build    build from this checkout, initialize once, and start
+#   ./freebird doctor --public      check everything
+#   ./freebird help                 maintenance commands
+name: freebird
+
+# One image for every service, built from this checkout. No image is published.
+x-image: &image freebird-server:local
+
+services:
+  # Runs once: initializes both roles from config/freebird.conf and takes the first backup.
+  # It never resets existing state, and it refuses if only one role's state exists.
+  init:
+    image: *image
+    build:
+      context: ../..
+      dockerfile: deploy/container/Dockerfile
+      target: server
+    command: ["freebird-server-init"]
+    volumes:
+      - ${FREEBIRD_CONFIG_DIR:-./config}:/etc/freebird:ro
+      - issuer-state:/var/lib/freebird-issuer
+      - origin-state:/var/lib/freebird-origin
+      - ${FREEBIRD_BACKUP_DIR:?set FREEBIRD_BACKUP_DIR in .env to a directory on storage outside server snapshots}:/var/backups/freebird
+    restart: "no"
+
+  # nginx: the only service that publishes ports. It serves plain HTTP for ACME challenges until
+  # the certificates exist, then the rendered HTTPS site, and reloads when certificates renew.
+  # It owns the network namespace that the Issuer and Origin share, so they listen on loopback.
+  proxy:
+    image: *image
+    pull_policy: never
+    init: true
+    depends_on:
+      init:
+        condition: service_completed_successfully
+    command: ["freebird-proxy"]
+    ports:
+      - "${FREEBIRD_HTTP_PUBLISH:-80}:80"
+      - "${FREEBIRD_HTTPS_PUBLISH:-443}:443"
+    volumes:
+      - ${FREEBIRD_CONFIG_DIR:-./config}:/etc/freebird:ro
+      - ${FREEBIRD_LETSENCRYPT:-letsencrypt}:/etc/letsencrypt:ro
+      - acme-webroot:/var/lib/letsencrypt:ro
+    security_opt:
+      - no-new-privileges:true
+    restart: unless-stopped
+
+  # certbot: obtains a certificate for each name and renews them. FREEBIRD_ACME=off disables it.
+  certbot:
+    image: *image
+    pull_policy: never
+    init: true
+    depends_on:
+      - proxy
+    command: ["freebird-certbot"]
+    environment:
+      FREEBIRD_ACME: ${FREEBIRD_ACME:-on}
+      FREEBIRD_ACME_EMAIL: ${FREEBIRD_ACME_EMAIL:-}
+      FREEBIRD_ACME_SERVER: ${FREEBIRD_ACME_SERVER:-}
+    volumes:
+      - ${FREEBIRD_CONFIG_DIR:-./config}:/etc/freebird:ro
+      - ${FREEBIRD_LETSENCRYPT:-letsencrypt}:/etc/letsencrypt
+      - acme-webroot:/var/lib/letsencrypt
+    security_opt:
+      - no-new-privileges:true
+    restart: unless-stopped
+
+  # The Issuer: its own user and volume, a read-only root filesystem, and no capabilities.
+  # It waits for config/serving-enabled before it serves.
+  issuer:
+    image: *image
+    pull_policy: never
+    init: true
+    user: freebird-issuer
+    network_mode: "service:proxy"
+    depends_on:
+      init:
+        condition: service_completed_successfully
+      proxy:
+        condition: service_started
+    command: ["freebird-serve", "issuer"]
+    volumes:
+      - ${FREEBIRD_CONFIG_DIR:-./config}:/etc/freebird:ro
+      - issuer-state:/var/lib/freebird-issuer
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    restart: unless-stopped
+
+  # The Origin: the same restrictions. It never mounts the Issuer's state.
+  origin:
+    image: *image
+    pull_policy: never
+    init: true
+    user: freebird-origin
+    network_mode: "service:proxy"
+    depends_on:
+      init:
+        condition: service_completed_successfully
+      proxy:
+        condition: service_started
+    command: ["freebird-serve", "origin"]
+    volumes:
+      - ${FREEBIRD_CONFIG_DIR:-./config}:/etc/freebird:ro
+      - origin-state:/var/lib/freebird-origin
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    restart: unless-stopped
+
+  # Maintenance commands run here as root, with both roles' state and the backups:
+  # `./freebird doctor`, `./freebird retire`, `./freebird run <command>`. Never started by `up`.
+  tools:
+    image: *image
+    pull_policy: never
+    profiles: ["tools"]
+    user: root
+    network_mode: "service:proxy"
+    entrypoint: ["/usr/local/bin/freebird-privacy-pass-service"]
+    command: ["help"]
+    volumes:
+      - ${FREEBIRD_CONFIG_DIR:-./config}:/etc/freebird:ro
+      - issuer-state:/var/lib/freebird-issuer
+      - origin-state:/var/lib/freebird-origin
+      - ${FREEBIRD_BACKUP_DIR:?set FREEBIRD_BACKUP_DIR in .env to a directory on storage outside server snapshots}:/var/backups/freebird
+    security_opt:
+      - no-new-privileges:true
+
+volumes:
+  issuer-state:
+  origin-state:
+  letsencrypt:
+  acme-webroot:

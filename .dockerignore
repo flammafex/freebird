@@ -10,9 +10,13 @@
 !privacy_pass_service
 # The service embeds deploy/nginx/freebird.conf with include_str!.
 !deploy/nginx
-# Eval-stack config and init script copied into the runtime image.
+# Eval-stack config and init script, and the server stack's scripts, copied into the images.
 !deploy/container/freebird.conf
 !deploy/container/init.sh
+!deploy/container/server-init.sh
+!deploy/container/serve.sh
+!deploy/container/proxy.sh
+!deploy/container/certbot.sh
 
 # Browser demo: its build reads only these inputs plus the shared client package.
 !packages/freebird-client

@@ -56,24 +56,19 @@ Your application never handles cryptography. nginx forwards a request to it only
 
 ## Try it on your machine
 
-The evaluation stack runs the Issuer, the Origin, nginx, and the browser demo in local containers. It needs Docker and takes several minutes to build the first time:
-
-```sh
-compose="docker compose -f deploy/container/compose.yaml"
-$compose up --build -d
-$compose exec -T proxy cat /etc/letsencrypt/freebird-eval-ca.pem > freebird-eval-ca.pem
-```
-
-Import `freebird-eval-ca.pem` into a separate browser profile, then open `https://origin.localhost:8443/`. The page solves a puzzle, obtains a token, and spends it. The [evaluation guide](docs/evaluation.md) also covers app admission, key rotation, and cleanup.
+The [quickstart](docs/quickstart.md) builds Freebird from this checkout and runs an Issuer and an Origin on your machine. It needs only a Rust toolchain and takes about five minutes, most of them compiling. You write a four-line config file, run `setup`, start both services, check them with `doctor`, and then issue, spend, and replay one token. The [evaluation stack](docs/evaluation.md) runs the same pieces, plus nginx and a browser demo, in local containers.
 
 ## Where to go next
 
 | If you want to | Read |
 | --- | --- |
+| See it work in five minutes | [Quickstart](docs/quickstart.md) |
+| Run it on a server with HTTPS | [Deploy with Docker Compose](docs/compose.md) or [with systemd](docs/deployment.md) |
+| Put a token check in front of a site you already run | [Protect a service](docs/protect-a-service.md) |
+| Let your application decide who gets tokens | [Integration guide](docs/integration.md), then [app admission](docs/app-admission.md) |
+| Keep it running: rotation, upgrades, monitoring, backups | [Maintain a deployment](docs/maintenance.md) |
+| Find out why something fails | [Troubleshooting](docs/troubleshooting.md) |
 | Learn the vocabulary and the privacy model | [Concepts](docs/concepts.md) |
-| Protect your application's routes | [Integration guide](docs/integration.md), then [app admission](docs/app-admission.md) |
-| Run it on a server | [Single-host deployment](docs/deployment.md), then [backup and recovery](docs/recovery.md) |
-| Run it from source and use the CLI directly | [Local runner](docs/quick-start.md) |
 | Read the exact wire formats and rules | [Protocol contract](docs/protocol/contract.md) |
 | Check the security posture before testing | [SECURITY.md](SECURITY.md) |
 
@@ -96,6 +91,7 @@ The core follows published RFCs. The optional features follow IETF Internet-Draf
 | **Standing tokens** *(experimental)* | Let your application vouch for a well-behaved user, who then gets new tokens without a new code. | The reverse flow above |
 | **Anonymous credits** *(experimental)* | Let an admission buy a balance that the user spends route by route. | draft-schlesinger-privacypass-act-01 |
 | **Communities that accept each other's members** *(experimental)* | Someone admitted by a community you trust can get your tokens without a new invitation, and your site never learns which community they came from. It can also accept Apple's Private Access Tokens, which Safari supplies by itself. Freebird calls this *exchange*. | Freebird-specific |
+| **Operator checks** | `doctor` checks the configuration, stored keys, backups, nginx file, and running services, and confirms that the Origin trusts the key the Issuer signs with. Both services count accepted and refused tokens by reason, without recording who sent them. | Freebird-specific |
 | **Quantum-resistant connections** | Connections use encryption meant to resist future quantum computers, and application keys never travel over the network. [Post-quantum readiness](docs/post-quantum.md) explains what a quantum computer could and could not do. | TLS 1.3 with hybrid ML-KEM (FIPS 203) |
 
 The [roadmap](docs/roadmap.md) describes each draft in more detail and lists what is planned next.
@@ -119,7 +115,7 @@ There are no published binaries, packages, or container images, so build from th
 | `privacy_pass_service/` | `freebird-privacy-pass-service`: the Issuer and Origin servers and the command-line tool |
 | `packages/` | JavaScript packages: the browser client, the Node.js server helper, and the WebAssembly credit client |
 | `demo/web/` | The browser demo page |
-| `deploy/` | The nginx template, systemd units, an example config file, and the evaluation containers |
+| `deploy/` | The nginx template and auth snippet, systemd units and timers, an example config file, the server Docker Compose stack (`deploy/compose/`), and the evaluation containers |
 | `interop/` | Tests against independent TypeScript and Go implementations |
 | `fuzz/` | Parser fuzz targets |
 | `scripts/` | End-to-end tests and repository checks |

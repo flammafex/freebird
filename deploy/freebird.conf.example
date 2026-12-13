@@ -63,3 +63,8 @@ key_notice_hours = 1
 # An absolute directory on storage outside every snapshot you might restore. `rotate` and
 # `retire` write a cold backup and a key-history catalog there after each key change.
 backup_dir = ""
+
+# true: `render-nginx` also writes a site for origin_name with the demo page. false: an existing
+# nginx site already serves origin_name and protects its own routes with the auth snippet
+# (`render-nginx <config> --auth-snippet`); `render-nginx` then writes only the Issuer's site.
+origin_site = true

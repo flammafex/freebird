@@ -27,7 +27,7 @@ KEYS = {"issuer_name", "origin_name", "browser_origin", "pow", "app_admission", 
         "origin_state", "issuer_listen", "origin_listen", "issuer_user", "origin_user",
         "follow_issuer", "issuer_directory", "key_notice_hours", "backup_dir", "batch_size",
         "public_metadata", "max_token_lifetime_hours", "reverse_max_tokens",
-        "standing_tokens", "credit_amount", "credit_epoch_days"}
+        "standing_tokens", "credit_amount", "credit_epoch_days", "origin_site"}
 
 
 def require(condition, message):
@@ -170,7 +170,9 @@ def main():
                        b"\n"  # no browser origin
                        b"maybe\ny\n"  # an invalid puzzle answer is re-asked
                        b"n\n"  # app admission off
-                       b"issuer-state\norigin-state\n")
+                       b"issuer-state\norigin-state\n"
+                       b"relative-backups\n"  # a relative backup directory is re-asked
+                       + f"{tmp}/backups\n".encode())
             stdout = run([binary, "setup", config], data=answers)
             genesis = re.search(rb"^Genesis key ID: ([0-9a-f]{64})$", stdout, re.MULTILINE)
             require(genesis is not None, "genesis key ID missing from setup summary")
@@ -184,12 +186,17 @@ def main():
                          "batch_size": 1,
                         "issuer_state": "issuer-state", "origin_state": "origin-state",
                         "follow_issuer": True, "issuer_directory": "", "key_notice_hours": 1,
-                        "backup_dir": ""}
+                        "backup_dir": f"{tmp}/backups"}
             settings = {**DEFAULTS, **parsed}
             for key, value in expected.items():
                 require(settings.get(key) == value, f"config value mismatch: {key}")
             require(issuer_dir.is_dir() and origin_dir.is_dir(),
                     "setup did not create both state directories")
+            first = re.search(rb"^First backup: (.+)$", stdout, re.MULTILINE)
+            require(first is not None and (Path(first.group(1).decode()) / "key-history.json").is_file(),
+                    "setup did not take the first backup")
+            require(stat.S_IMODE((tmp / "backups").stat().st_mode) == 0o700,
+                    "setup must create the backup directory with mode 0700")
             secrets.append((issuer_dir / "pow-key").read_bytes())
             require(not any(secret in stdout for secret in secrets),
                     "setup summary contains key material")
@@ -297,7 +304,7 @@ def main():
             flags = tmp / "flags"
             flags.mkdir()
             run([binary, "setup", flags / "freebird.toml"], data=(
-                b"issuer.test\norigin.test\n\ny\ny\nissuer-state\norigin-state\n"))
+                b"issuer.test\norigin.test\n\ny\ny\nissuer-state\norigin-state\n\n"))
             flag_settings = tomllib.loads((flags / "freebird.toml").read_text())
             for label, flag in (("off", False), ("on", True)):
                 number = port()
@@ -332,7 +339,7 @@ def main():
                 tls_config = tls_dir / "freebird.toml"
                 run([binary, "setup", tls_config], data=(
                     f"issuer.test:{tls}\norigin.test:{tls}\n\nn\nn\n"
-                    "issuer-state\norigin-state\n".encode()))
+                    "issuer-state\norigin-state\n\n".encode()))
                 tls_text = set_key(tls_config.read_text(), "issuer_listen",
                                    f"127.0.0.1:{nginx_issuer}")
                 tls_text = set_key(tls_text, "origin_listen", f"127.0.0.1:{nginx_origin}")
@@ -364,9 +371,9 @@ def main():
                     conf = substitute(conf, f"/etc/letsencrypt/live/{host}.test/privkey.pem",
                                       str(key), 1)
                 conf = substitute(conf, "/var/log/nginx/freebird-access.log",
-                                  str(tmp / "access.log"), 1)
+                                  str(tmp / "access.log"), 4)
                 conf = substitute(conf, "/var/log/nginx/freebird-error.log",
-                                  str(tmp / "error.log"), 1)
+                                  str(tmp / "error.log"), 4)
                 conf = substitute(conf, "/var/lib/letsencrypt", str(tmp / "acme"), 2)
                 conf = re.sub(r"^[ \t]*listen \[::\][^\n]*\n", "", conf, flags=re.MULTILINE)
                 conf = substitute(conf, "listen 80;", f"listen 127.0.0.1:{http};", 2)

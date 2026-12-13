@@ -1,0 +1,11 @@
+# Optional quarterly rotation; freebird-rotate briefly stops both services and requires backup_dir.
+# Enable with `systemctl enable --now freebird-rotate.timer`.
+[Unit]
+Description=Schedule Freebird key rotation quarterly
+
+[Timer]
+OnCalendar=*-01,04,07,10-01 04:00:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target

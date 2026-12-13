@@ -15,6 +15,7 @@ services:
     build:
       context: ../..
       dockerfile: deploy/container/Dockerfile
+      target: eval
     command: ["/usr/local/bin/freebird-init"]
     volumes:
       - issuer-state:/var/lib/freebird-issuer

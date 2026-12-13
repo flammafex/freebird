@@ -1,0 +1,12 @@
+# Optional daily health check; inspect the findings with `journalctl -u freebird-doctor`.
+# Enable with `systemctl enable --now freebird-doctor.timer`.
+[Unit]
+Description=Check Freebird health daily
+
+[Timer]
+OnCalendar=daily
+Persistent=true
+RandomizedDelaySec=1h
+
+[Install]
+WantedBy=timers.target

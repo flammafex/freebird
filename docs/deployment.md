@@ -1,64 +1,72 @@
-# One Ubuntu host runs both experimental services.
+# Deploy on a server
 
-Run Freebird for testing only. This guide sets up the supported topology on
-one Ubuntu 26.04 host: nginx terminates HTTPS, and systemd runs one Issuer and
-one Origin that listen only on loopback. An Origin can also run on its own host and
-[follow a remote Issuer](#run-an-origin-for-a-remote-issuer). Use a single-tenant host because
-other local accounts can connect directly to the loopback HTTP ports.
+This guide runs an Issuer and an Origin on one Ubuntu 26.04 server behind nginx
+and HTTPS, managed by systemd. It takes about half an hour, most of it waiting
+for the build and for DNS. If you have not tried Freebird yet, the
+[quickstart](quickstart.md) shows the same pieces on your own machine first. If
+you would rather install only Docker, [Deploy with Docker Compose](compose.md)
+runs the same pieces in containers and obtains its own certificates.
 
-Do not use this deployment for production authorization. It does not support
-replicas, failover, production containers, a CDN, or a load balancer. The
-[release gates](https://github.com/flammafex/freebird/blob/main/SECURITY.md)
-apply, including independent cryptographic review.
+Freebird is experimental and has had no independent security review. Do not use
+it to protect anything real yet. It runs one process per role, with no replicas
+or failover.
 
 ```text
 client ── HTTPS ── nginx ── 127.0.0.1:8081 ── Issuer (private key, invitations)
                     └───── 127.0.0.1:8082 ── Origin (public key, spent tokens)
 ```
 
-Set public identities in the config file. The services do not read
-`Host`, forwarding headers, or client addresses. Restrict hostnames and
-routes in nginx, and pass admission and authorization headers unchanged.
-Disable request caching and retries. Keep those headers and request bodies
-out of logs, although warnings and errors can contain client IP addresses.
+The steps at a glance:
 
-An operator who runs both roles can correlate issuance and redemption by using
-network metadata. Blind signing does not prevent that correlation.
+1. Prepare the server: two DNS names, nginx, certbot, and Rust.
+2. Build Freebird and install the binary, the service users, and the units.
+3. Run `setup`, which writes the config file, initializes both roles, and takes
+   the first backup.
+4. Get certificates and install the nginx site.
+5. Start the services and check them with `doctor --public`.
+6. Admit a user and spend a token through HTTPS.
 
-## Prepare the host for local state and HTTPS.
+## 1. Prepare the server
 
-Put `/var/lib` on local storage to support exclusive process locks and durable
-SQLite writes. Do not use NFS. Synchronize the system clock and check it
-with `timedatectl status` before starting either service. Startup is refused
-if the clock is behind the time recorded in durable state.
+You need:
 
-Install nginx, systemd, and a stable Rust toolchain that can build the
-checked-out source. Do not build with nightly Rust, which compiles a
-`curve25519-dalek` backend with a known arithmetic bug, as the
+- **Two DNS names that point to the server**, one for the Issuer and one for the
+  Origin, such as `issuer.example.org` and `origin.example.org`. They must be
+  different hosts. If you will protect a site that you already run, the Origin's
+  name is that site's name; see [Protect a service](protect-a-service.md).
+- **Ubuntu 26.04**, for the OpenSSL 3.5 that nginx needs for
+  [hybrid post-quantum TLS](post-quantum.md), the only TLS that Freebird's nginx
+  site accepts. Clients without it, such as Safari before version 26, cannot
+  connect.
+- **A single-tenant server.** Other local accounts could connect to the services'
+  loopback ports directly.
+- **Local storage** for `/var/lib`, not NFS, and a synchronized clock
+  (`timedatectl status`). The services refuse to start if the clock is behind the
+  time that their state records.
+- **Separate storage for backups**, such as a second volume, that a snapshot of
+  the server does not include. [Backup and recovery](recovery.md) explains why.
+
+Install the packages and a stable Rust toolchain. Never build with nightly Rust,
+which compiles a dependency with a known arithmetic bug, as the
 [security policy](https://github.com/flammafex/freebird/blob/main/SECURITY.md)
-explains. Configure two distinct lowercase DNS names that point to this host.
-Names cannot include a trailing dot. They can include a port if clients use
-one. The [evaluation stack](evaluation.md) runs the same pieces in containers
-on your workstation if you want to try Freebird before preparing a host.
-
-nginx accepts only TLS 1.3 with a hybrid post-quantum key exchange, which
-needs the OpenSSL 3.5 in Ubuntu 26.04; on an older OpenSSL, `nginx -t`
-rejects the rendered file. Clients without hybrid key exchange, such as Safari
-before version 26, cannot connect. [Post-quantum readiness](post-quantum.md)
-lists the clients that can.
-
-Obtain certificates for both names from your ACME provider before enabling
-the TLS server blocks. You may need a temporary HTTP-only configuration for
-ACME. The rendered nginx file uses `/etc/letsencrypt/live/<name>/fullchain.pem`
-and `privkey.pem`. Install a renewal hook that runs
-`nginx -t && systemctl reload nginx`. Keep invitation and token headers out of
-your nginx logs, and leave debug logging disabled.
-
-Build and install the binary from a reviewed checkout as root. Freebird has no
-prebuilt binaries or packages until independent review allows publishing.
-Create separate service accounts for the two roles and install the two units:
+explains:
 
 ```sh
+apt install nginx certbot git build-essential
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh   # or your preferred Rust installer
+```
+
+An operator who runs both roles can correlate issuance and redemption through
+network metadata such as IP addresses and timing. Blind signing does not prevent
+that. Running the Origin on another host, operated by someone else, reduces it.
+
+## 2. Build and install
+
+Freebird has no prebuilt packages until an independent review allows releases,
+so build from a checkout that you have reviewed. As root:
+
+```sh
+git clone https://github.com/flammafex/freebird.git && cd freebird
 cargo build --release --locked -p freebird-privacy-pass-service \
   --bin freebird-privacy-pass-service --example loopback_client
 install -o root -g root -m 0755 target/release/freebird-privacy-pass-service \
@@ -67,26 +75,28 @@ useradd --system --user-group --no-create-home --home-dir /nonexistent \
   --shell /usr/sbin/nologin freebird-issuer
 useradd --system --user-group --no-create-home --home-dir /nonexistent \
   --shell /usr/sbin/nologin freebird-origin
-install -o root -g root -m 0644 deploy/systemd/freebird-issuer.service \
-  deploy/systemd/freebird-origin.service deploy/systemd/freebird-rotate.service \
-  deploy/systemd/freebird-retire.service deploy/systemd/freebird-retire.timer \
-  /etc/systemd/system/
+install -o root -g root -m 0644 deploy/systemd/freebird-*.service \
+  deploy/systemd/freebird-*.timer /etc/systemd/system/
+systemctl daemon-reload
 ```
 
-## Run setup to write the config file and initialize both roles.
+The units run each role as its own user, with write access only to its own state
+directory under `/var/lib`, and only on loopback.
+
+## 3. Run setup
 
 One file, `/etc/freebird/freebird.conf`, configures both services, the nginx
-file, and the demo page. It holds public names, paths, and switches, never
-invitations or keys. Run `setup` as root to create it and initialize both
-roles:
+site, and the maintenance commands. It holds names, paths, and switches, never
+keys or invitations. Create a private backup directory on your backup storage,
+then run `setup` as root:
 
 ```sh
+install -d -o root -g root -m 0700 /mnt/backup/freebird    # on separate storage
 bin=/usr/local/bin/freebird-privacy-pass-service
 "$bin" setup /etc/freebird/freebird.conf
 ```
 
-If the file is absent, `setup` asks seven questions and writes it with mode
-`0644`. Press Enter to accept a default:
+`setup` asks eight questions. Press Enter to accept a default:
 
 | Question | Default | Effect |
 | --- | --- | --- |
@@ -97,130 +107,104 @@ If the file is absent, `setup` asks seven questions and writes it with mode
 | App admission | no | Creates the application store and serves `/freebird/app/admission`. |
 | Issuer state directory | `/var/lib/freebird-issuer/state` | Holds the private key, invitations, and optional admission state. |
 | Origin state directory | `/var/lib/freebird-origin/state` | Holds the public keys and spent tokens. |
+| Backup directory | none | Sets `backup_dir`, where `setup`, `rotate`, and `retire` write cold backups and a catalog of every key. |
 
-To skip the questions, copy
+Keep the default state directories with the packaged units. To skip the
+questions, copy
 [`deploy/freebird.conf.example`](https://github.com/flammafex/freebird/blob/main/deploy/freebird.conf.example)
-to `/etc/freebird/freebird.conf`, edit it, and run the same command. The file
-also sets each loopback listener and service user. Keep the default state
-directories and listeners with the packaged units and nginx file. The units
-allow writes only below `/var/lib/freebird-issuer` and
-`/var/lib/freebird-origin`.
+to `/etc/freebird/freebird.conf`, edit it, and run the same command. The example
+explains every option; most deployments change only the names and `backup_dir`.
 
-`setup` then performs every initialization step in one process:
+`setup` refuses before changing anything if a state directory exists, a service
+user is missing, or the file is invalid. Then it initializes the Issuer and any
+admission methods you chose, initializes the Origin from the Issuer's public key,
+gives each state directory to its service user, and writes the first backup. It
+never resets a failed or partial initialization: inspect what it left instead.
 
-1. It refuses before changing anything if either state directory exists, a
-   service user is missing, or the file is invalid.
-2. It initializes the Issuer, plus the puzzle and app store if the file
-   enables them.
-3. It initializes the Origin from the Issuer's genesis public key, so no key
-   file is exported or copied by hand, and pins both names in the Origin's
-   state. A later name change is refused at startup.
-4. It gives each state directory to its service user and prints the genesis
-   key ID and the remaining steps.
+## 4. Get certificates and install the nginx site
 
-`setup` does not reset a failed or partial initialization. Inspect what it
-left, and preserve it rather than overwriting it.
-
-Confirm that both roles report the same key, using each role's user:
+The nginx site needs a certificate for each name, and certbot needs nginx to
+answer its HTTP challenge. Break the circle with the plain-HTTP part of the site
+first:
 
 ```sh
-issuer=/var/lib/freebird-issuer/state
-origin=/var/lib/freebird-origin/state
-runuser -u freebird-issuer -- "$bin" issuer-key-status "$issuer"
-runuser -u freebird-origin -- "$bin" origin-key-status "$origin"
-```
-
-The Issuer's `active` row and the Origin's `advertising` row show the key ID
-that `setup` printed. Run later offline maintenance commands, including status
-and provisioning, as the role user with its unit stopped. Each command takes
-an exclusive lock. Running one as root can leave root-owned SQLite or lock
-files that prevent startup. Do not delete `.lock` files.
-
-Write the nginx file from the same configuration:
-
-```sh
+"$bin" render-nginx /etc/freebird/freebird.conf --http-only > /etc/nginx/conf.d/freebird.conf
+nginx -t && systemctl reload nginx
+for name in issuer.example.org origin.example.org; do
+  certbot certonly --webroot -w /var/lib/letsencrypt -d "$name" \
+    --deploy-hook "systemctl reload nginx"
+done
 "$bin" render-nginx /etc/freebird/freebird.conf > /etc/nginx/conf.d/freebird.conf
+nginx -t && systemctl reload nginx
 ```
 
-The rendered file sets both server names, TLS ports and protocol, upstreams,
-the demo's Content Security Policy, and the demo page's Issuer. It omits the puzzle and
-app-admission routes unless the configuration enables them. Render it again
-after changing names, listeners, `pow`, or `app_admission`. The
+certbot's timer renews both certificates through the same plain-HTTP blocks and
+reloads nginx after each renewal. The rendered site also sets the server names,
+TLS settings, upstreams, rate limits, and minimal logs that record only the host
+name, method, status, and size of each request. It includes the puzzle and
+app-admission routes only when the configuration enables them, so render it
+again after changing names, listeners, or admission methods. The
 [template](https://github.com/flammafex/freebird/blob/main/deploy/nginx/freebird.conf)
-shows the full result with both routes enabled.
+shows the full result.
 
-Create one invitation and capture it in a private file so that it does not
-appear in the journal or in shell arguments:
+nginx includes `/etc/nginx/conf.d/` in its `http` context. Keep an existing
+default virtual host, because the Freebird blocks are not default servers.
 
-```sh
-(umask 077; runuser -u freebird-issuer -- "$bin" provision "$issuer") \
-  > /root/freebird-invitation
-```
+## 5. Start the services and check them
 
-Protect the output file as a bearer secret. An invitation expires in 24 hours
-and can be used once. If output fails after provisioning, the invitation may
-be irretrievable. Do not assume that it is safe to retry.
-
-## Start both services and verify access through nginx.
-
-The two units from
-[`deploy/systemd/`](https://github.com/flammafex/freebird/tree/main/deploy/systemd)
-run `serve-issuer --config` and `serve-origin --config` with the same file, so
-they need no edits. nginx includes `/etc/nginx/conf.d/` in its `http` context.
-Keep an existing default virtual host because the Freebird blocks are not
-default servers.
-
-Take the first cold backup and record the
-[external key catalog](recovery.md#the-catalog-checks-both-key-histories)
-before enabling serving. Set `backup_dir` in `/etc/freebird/freebird.conf` to an
-absolute directory on storage outside every snapshot that you might restore,
-such as a separate volume, then run `retire` once. With nothing to retire, it
-only writes the backup and catalog. Check the certificate paths, names, and
-ports before activation:
+The units start only while `/etc/freebird/serving-enabled` exists. The recovery
+procedure removes it so that nothing restarts a half-restored server. Create it,
+start both services and the hourly retire timer, and check everything:
 
 ```sh
-install -d -o root -g root -m 0700 /mnt/freebird-backups   # your backup_dir
-"$bin" retire /etc/freebird/freebird.conf
-systemctl daemon-reload
-systemd-analyze verify /etc/systemd/system/freebird-*.service /etc/systemd/system/freebird-retire.timer
-nginx -t
-# Only after both roles are initialized, names/keys agree, and checks pass:
 install -o root -g root -m 0644 /dev/null /etc/freebird/serving-enabled
-sync -f /etc/freebird
-systemctl enable --now freebird-issuer.service freebird-origin.service
-systemctl enable --now freebird-retire.timer
-systemctl is-active freebird-issuer.service freebird-origin.service
-systemctl reload nginx
-curl --fail --silent --show-error \
-  https://issuer.example.org/.well-known/private-token-issuer-directory
-curl -i https://origin.example.org/private-token/protected
-curl --fail --silent --show-error https://issuer.example.org/freebird/key-history
+systemctl enable --now freebird-issuer freebird-origin freebird-retire.timer
+"$bin" doctor /etc/freebird/freebird.conf --public
 ```
 
-The key history lists the genesis key with `not-before` 0, and its `head`
-equals that entry's `chain` value. Verify that the directory's
-`issuer-request-uri` is
-`https://issuer.example.org/private-token/issue`. The protected route returns
-401 with one `WWW-Authenticate` header. nginx returns 404 for unknown paths.
-Port 80 redirects normal requests to HTTPS and does not proxy them to Freebird.
+`doctor --public` checks the configuration, both state directories, the keys
+that both roles hold, the backup, the nginx file, both running services, and the
+public names through DNS, nginx, and TLS as clients reach them. Every line should
+read `ok` or `info`, and the last line should report `0 failures`.
+[Troubleshooting](troubleshooting.md) explains any other result.
 
-Keep `/etc/freebird/serving-enabled` present to allow systemd starts for both
-roles. If the file is absent, even a manual start is skipped. Check `is-active`
-and the listener because a skipped start can exit successfully. Removing the
-file does not stop running processes.
-
-Run the end-to-end test with one fresh invitation. The test consumes it:
+Optionally, let systemd run `doctor` daily and rotate keys every quarter, as
+[Maintain a deployment](maintenance.md) describes:
 
 ```sh
-target/release/examples/loopback_client --tls-ca /path/to/trusted-ca.pem \
-  --connect 127.0.0.1 https://issuer.example.org/ \
-  https://origin.example.org/ < /root/freebird-invitation
+systemctl enable --now freebird-doctor.timer freebird-rotate.timer
 ```
 
-Use a pinned CA that can validate both DNS names. The client prints only status
-codes: `issuance: 200; redemption: 200; replay: 401; invitation retry: 403`.
-For local tests, the client also accepts numeric loopback HTTP addresses. It
-cannot connect to a remote host and is not a general-purpose SDK.
+## 6. Admit a user and spend a token
+
+Create one invitation, as the Issuer's user so that the code never appears in the
+journal or in a command line, and spend it with the test client from the build:
+
+```sh
+(umask 077; runuser -u freebird-issuer -- "$bin" provision-live \
+  /var/lib/freebird-issuer/state) > /root/freebird-invitation
+target/release/examples/loopback_client --tls-ca /etc/ssl/certs/ca-certificates.crt \
+  --connect 127.0.0.1 https://issuer.example.org/ https://origin.example.org/ \
+  < /root/freebird-invitation
+```
+
+Expect `issuance: 200; redemption: 200; replay: 401; invitation retry: 403`: the
+token worked once, its second use was refused, and the spent invitation could
+not buy another. The test client prints only status codes. It connects to the
+given address but checks the certificates against the public names.
+
+An invitation is a bearer secret: anyone who has it can get a token. It expires
+after 24 hours and works once. If output fails after provisioning, the invitation
+may be lost; provision another.
+
+Your server now issues and accepts tokens. Next:
+
+- [Protect a service](protect-a-service.md) to put the token check in front of
+  your own routes, or [integrate an application](integration.md).
+- Choose how users are admitted: invitations (below), your application
+  ([app admission](app-admission.md)), or the [puzzle](demo.md).
+- Read [Maintain a deployment](maintenance.md) for what runs by itself and what
+  needs you.
 
 ## Provision invitations without stopping the Issuer.
 
@@ -228,6 +212,7 @@ Run `provision-live` as the Issuer's service user to create invitations while
 the Issuer serves. The command uses the local control socket:
 
 ```sh
+issuer=/var/lib/freebird-issuer/state      # used by the commands in the rest of this guide
 (umask 077; runuser -u freebird-issuer -- "$bin" provision-live "$issuer") \
   > /root/freebird-invitation
 ```
@@ -381,6 +366,9 @@ a fresh backup after them.
 
 ## Rotate keys with one command.
 
+[Maintain a deployment](maintenance.md#rotate-keys) explains when and why to
+rotate. This section explains what the commands do.
+
 Start a rotation with `systemctl start freebird-rotate`. The unit stops both
 services for a few seconds and runs `rotate`, which takes these steps:
 
@@ -481,6 +469,14 @@ initializes the Origin with the Issuer's current key, and prints that key ID.
 Confirm the key ID with the Issuer's operator, because setup trusts the
 directory as served. If the directory is unreachable, setup creates no state.
 
+Run `"$bin" doctor /etc/freebird/freebird.conf` after starting the Origin. On an
+Origin-only host it reads the remote Issuer's directory with the configured CA
+and checks that the Origin challenges with the Issuer's current key.
+
+If this Origin protects a site that you already run on the same name, set
+`origin_site = false` and follow [Protect a service](protect-a-service.md)
+instead of publishing the rendered Origin site.
+
 The packaged Origin unit allows only loopback addresses. Install
 [`deploy/systemd/freebird-origin-remote-issuer.conf`](https://github.com/flammafex/freebird/blob/main/deploy/systemd/freebird-origin-remote-issuer.conf)
 as `/etc/systemd/system/freebird-origin.service.d/remote-issuer.conf` so that
@@ -494,7 +490,8 @@ Issuer moved to a key that the restored Origin lacks, install that key with
 `install-origin-key` at a future hour; the follower reports the missing key.
 
 Check `journalctl -u freebird-issuer -u freebird-origin` if a unit refuses to
-start. A state or configuration refusal exits with status 1 and does not
+start, and see [Troubleshooting](troubleshooting.md#a-service-does-not-start).
+A state or configuration refusal exits with status 1 and does not
 trigger an automatic restart. Correct the cause, then run
 `systemctl reset-failed` and start the unit. Do not edit SQLite files or roll
 back the clock.
@@ -503,5 +500,6 @@ Use [stopped recovery](recovery.md) because a provider snapshot, disk image, or
 database copy can reopen spent tokens and invitations if you restart without
 invalidating them. The procedure checks key history for compatibility and
 invalidates old credentials before you restart. It is not automatic failover.
-Retain the state and the old binary until you validate an upgrade. Startup
+Retain the state and the old binary until you validate an upgrade, as
+[Maintain a deployment](maintenance.md#upgrade-freebird) describes. Startup
 rejects older experimental schemas and does not migrate them.

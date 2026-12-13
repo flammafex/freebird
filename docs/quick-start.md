@@ -1,4 +1,10 @@
-# Run one Issuer and one Origin on loopback.
+# Manual key procedures and the local runner
+
+This reference runs each initialization and key step by hand. Most operators do
+not need it: the [quickstart](quickstart.md) gets a working pair running, and
+`setup`, `rotate`, and the Origin's directory following do these steps for you.
+Use this page for an Origin with `follow_issuer = false`, to finish a rotation
+that was interrupted, or to understand what the automated commands do.
 
 Use the experimental runner for local development with one process per role
 and fresh, private state directories. It supports offline key staging,
@@ -8,7 +14,7 @@ experimental [single-host deployment](deployment.md) uses nginx for TLS.
 
 ## Create both roles from one config file.
 
-Run `setup` to answer seven questions, write a config file, and initialize
+Run `setup` to answer eight questions, write a config file, and initialize
 both roles in one step. Relative state paths resolve against the config
 file's directory:
 
@@ -18,8 +24,8 @@ bin="$PWD/target/debug/freebird-privacy-pass-service"
 umask 077
 trial="$(mktemp -d)"
 # Answers: Issuer name, Origin name, no browser origin, no puzzle,
-# no app admission, and two relative state directories.
-printf 'issuer.example\norigin.example\n\nn\nn\nissuer\norigin\n' |
+# no app admission, two relative state directories, and no backup directory yet.
+printf 'issuer.example\norigin.example\n\nn\nn\nissuer\norigin\n\n' |
   "$bin" setup "$trial/freebird.conf"
 "$bin" provision "$trial/issuer" > "$trial/invitation"
 "$bin" serve-issuer --config "$trial/freebird.conf" &

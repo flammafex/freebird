@@ -3,9 +3,10 @@
 Use the Docker Compose stack in
 [`deploy/container/`](https://github.com/flammafex/freebird/tree/main/deploy/container)
 to try the Issuer, Origin, nginx, and browser demo on your workstation with
-one command. The stack is for evaluation only. It is not a supported
-deployment, and no image is published. Use the
-[single-host deployment](deployment.md) for anything longer-lived.
+one command. The stack is for evaluation only: it uses a throwaway certificate
+authority and publishes only on `127.0.0.1`. For a server, use the
+[Docker Compose stack](compose.md) in `deploy/compose/` or the
+[systemd setup](deployment.md).
 
 The stack builds one image from this checkout and runs four services:
 
@@ -27,16 +28,17 @@ Run these commands from the repository root. The first build compiles the
 Rust service and the demo and takes several minutes:
 
 ```sh
-compose="docker compose -f deploy/container/compose.yaml"
-$compose up --build -d
-$compose logs init
+# A shell function, so that it works in bash and zsh alike.
+compose() { docker compose -f deploy/container/compose.yaml "$@"; }
+compose up --build -d
+compose logs init
 ```
 
 The `init` log shows the genesis key ID and the next steps. Fetch the CA and
 check the Issuer directory through TLS:
 
 ```sh
-$compose exec -T proxy cat /etc/letsencrypt/freebird-eval-ca.pem > freebird-eval-ca.pem
+compose exec -T proxy cat /etc/letsencrypt/freebird-eval-ca.pem > freebird-eval-ca.pem
 curl --cacert freebird-eval-ca.pem \
   https://issuer.localhost:8443/.well-known/private-token-issuer-directory
 ```
@@ -52,9 +54,9 @@ Create one invitation and spend it with the client inside the stack. The
 invitation file is a bearer secret, and the client consumes it:
 
 ```sh
-(umask 077; $compose exec -T issuer freebird-privacy-pass-service \
+(umask 077; compose exec -T issuer freebird-privacy-pass-service \
   provision-live /var/lib/freebird-issuer/state) > invitation.txt
-$compose exec -T proxy freebird-loopback-client \
+compose exec -T proxy freebird-loopback-client \
   --tls-ca /etc/letsencrypt/freebird-eval-ca.pem --connect 127.0.0.1 \
   https://issuer.localhost:8443/ https://origin.localhost:8443/ < invitation.txt
 rm invitation.txt
@@ -74,7 +76,7 @@ To try app admission, register an application inside the Issuer container.
 The command prints the application's key once:
 
 ```sh
-$compose exec -T issuer freebird-privacy-pass-service \
+compose exec -T issuer freebird-privacy-pass-service \
   app-add /var/lib/freebird-issuer/state my-app 100
 ```
 
@@ -85,15 +87,15 @@ itself. To try a rotation, stop the Issuer, schedule a new key two hours
 ahead, and start the Issuer again:
 
 ```sh
-run="$compose run --rm --no-deps --entrypoint freebird-privacy-pass-service issuer"
+run() { compose run --rm --no-deps --entrypoint freebird-privacy-pass-service issuer "$@"; }
 state=/var/lib/freebird-issuer/state
-$compose stop issuer
-$run stage-issuer-key "$state"
-new="$($run issuer-key-status "$state" | awk '$1=="staged"{print $2}')"
-$run activate-issuer-key "$state" "$new" $(( ($(date +%s) / 3600 + 2) * 3600 ))
-$compose start issuer
-$compose restart origin
-$compose logs origin | grep 'key follower'
+compose stop issuer
+run stage-issuer-key "$state"
+new="$(run issuer-key-status "$state" | awk '$1=="staged"{print $2}')"
+run activate-issuer-key "$state" "$new" $(( ($(date +%s) / 3600 + 2) * 3600 ))
+compose start issuer
+compose restart origin
+compose logs origin | grep 'key follower'
 ```
 
 The log shows `key follower: installed key <new> announced by the Issuer to
@@ -101,17 +103,17 @@ start at <time>`. The directory now lists the new key first with its
 `not-before` time, and tokens keep working with the current key until then.
 Restarting the Origin only makes it check at once; otherwise it checks every
 five minutes, and after a failed check it retries after 15 seconds, then
-less often. Without stopping the Issuer, `$compose exec -T issuer
+less often. Without stopping the Issuer, `compose exec -T issuer
 freebird-privacy-pass-service rotate-live /etc/freebird/freebird.conf`
 schedules the new key over the Issuer's control socket. The Origin installs
 it at its next check, within five minutes, or at once after
-`$compose restart origin`. Starting the Issuer also reruns `init`, which keeps the
+`compose restart origin`. Starting the Issuer also reruns `init`, which keeps the
 existing state and exits.
 
 ## Stop or reset the stack.
 
-`$compose down` stops the services and keeps both state volumes and the CA.
-The next `up` skips `setup` and serves the same keys. `$compose down -v`
+`compose down` stops the services and keeps both state volumes and the CA.
+The next `up` skips `setup` and serves the same keys. `compose down -v`
 deletes the state and the CA so that the next `up` starts fresh. If only one
 role's state exists, `init` refuses to continue rather than resetting it.
 

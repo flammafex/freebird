@@ -87,8 +87,8 @@ def main():
             replace("127.0.0.1:8081", f"127.0.0.1:{issuer_port}", 14)
             # Replace one Origin address in active rules and two in the app-protection example.
             replace("127.0.0.1:8082", f"127.0.0.1:{origin_port}", 3)
-            replace("/var/log/nginx/freebird-access.log", str(tmp / "access.log"), 1)
-            replace("/var/log/nginx/freebird-error.log", str(tmp / "error.log"), 1)
+            replace("/var/log/nginx/freebird-access.log", str(tmp / "access.log"), 4)
+            replace("/var/log/nginx/freebird-error.log", str(tmp / "error.log"), 4)
             replace("/var/lib/letsencrypt", str(tmp / "acme"), 2)
             save(tmp / "nginx.conf", f"daemon off;\nmaster_process off;\n"
                  f"pid {tmp}/nginx.pid;\nerror_log {tmp}/error.log warn;\n"

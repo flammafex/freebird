@@ -1,0 +1,12 @@
+# Freebird configuration for the Compose stack. Copy this file to config/freebird.conf.
+# Paths are paths inside the containers; the defaults match the stack's volumes, so most
+# deployments set only the two names. Every other option, with an explanation, is in
+# deploy/freebird.conf.example; add any you need here.
+
+# Two DNS names that point to this server, without a port. They must differ, and they cannot
+# change after the first start, because the Origin's state records them.
+issuer_name = "issuer.example.org"
+origin_name = "origin.example.org"
+
+# Where backups go inside the containers. FREEBIRD_BACKUP_DIR in .env says where that is on the host.
+backup_dir = "/var/backups/freebird"

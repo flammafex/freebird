@@ -21,6 +21,7 @@ The independent review must cover these parts, including their timing and fault 
 - **Anonymous credits:** the unaudited `anonymous-credit-tokens` crate, Freebird's wrapper in `crypto/src/credit.rs`, and the WebAssembly build in `packages/freebird-credit-wasm`.
 - **The HTTPS client** (`reqwest` with `rustls`, the `aws-lc-rs` provider for hybrid ML-KEM key exchange, and Web PKI roots), configured in `privacy_pass_service/src/tls.rs`, which an Origin uses to follow a remote Issuer and an Issuer uses to follow its exchange sources.
 - **The protocol integration:** how the Issuer and Origin parse requests, store one-use state, and use these primitives.
+- **Read-only store inspection:** the SQLite virtual file system in `privacy_pass_service/src/fsutil.rs` (`inspect_sqlite`), which `doctor`, `rotation-due`, and backups use to read the stores without creating their WAL or shared-memory files. It is `unsafe` FFI.
 
 Every other gate is met. CI repeats the automated checks on every change, and [recorded evidence](#recorded-evidence-supports-the-met-gates) covers the campaigns and drills:
 
@@ -31,7 +32,7 @@ Every other gate is met. CI repeats the automated checks on every change, and [r
 | One-use state | Invitations and tokens cannot be reused under concurrency, after a restart, after a crash, or after a same-hour clock rollback. |
 | Public-key Origin and key rotation | The Origin has no path to a private key. Offline, live, and followed key changes keep both roles in agreement, and a rotation drill completes two full rotations. |
 | Backup and recovery | Stopped restores invalidate old credentials, and fault injection leaves no partial state. |
-| Deployment topology | The single-host template passes an automated round trip through nginx TLS with the real binaries, and negotiates only TLS 1.3 with hybrid post-quantum key exchange. |
+| Deployment topology | The single-host template passes an automated round trip through nginx TLS with the real binaries, and negotiates only TLS 1.3 with hybrid post-quantum key exchange. The Docker Compose stack passes the same round trip with certificates from an ACME server. |
 | Interoperability | Independently written clients and verifiers agree with Freebird on the wire formats. |
 | Parser fuzzing | Every fuzz target ran without failures. |
 | Release materials | Before any tag, maintainers verify that the packages, CLI, CI, deployment files, and public documentation describe and exercise only the protocol in the [protocol contract](docs/protocol/contract.md). Intermediate commits are not deployed. |
@@ -86,15 +87,20 @@ Cancelling a request does not stop an admitted job or release its permit early. 
 Offline installation and rescheduling at the Origin preserve all replay rows. Retirement preserves rows for other keys.
 Streamed canonical SHA-256 digests check preservation. The check depends on SHA-256 collision resistance and does not compare rows for literal equality.
 
-## The supported setup runs behind nginx with one process per role
+## Two supported setups run behind nginx with one process per role
 
-The supported setup runs both roles on one Ubuntu 26.04 host. nginx terminates TLS for distinct Issuer and Origin names and proxies only the exact routes. Every HTTPS connection, through nginx and from Freebird's own clients, uses TLS 1.3 with a hybrid post-quantum key exchange only, as [post-quantum readiness](docs/post-quantum.md) describes. An Origin can also run on its own host and follow a remote Issuer over HTTPS.
-Each role runs one loopback HTTP process under a separate systemd user. The [deployment guide](docs/deployment.md) describes the setup, which CI tests with nginx, TLS, and the real binaries.
+Both supported setups run both roles on one host. nginx terminates TLS for distinct Issuer and Origin names and proxies only the exact routes. Every HTTPS connection, through nginx and from Freebird's own clients, uses TLS 1.3 with a hybrid post-quantum key exchange only, as [post-quantum readiness](docs/post-quantum.md) describes. An Origin can also run on its own host and follow a remote Issuer over HTTPS.
+
+- **systemd on Ubuntu 26.04.** Each role runs one loopback HTTP process under a separate systemd user in a systemd sandbox. The [deployment guide](docs/deployment.md) describes the setup, which CI tests with nginx, TLS, and the real binaries.
+- **Docker Compose.** The stack in `deploy/compose/`, described in [Deploy with Docker Compose](docs/compose.md), runs each role in its own container as its own user, with its own volume, a read-only root file system, no capabilities, and `no-new-privileges`. The roles share the nginx container's network namespace, so they listen only on loopback, and only nginx publishes ports. The image is built locally from the checkout on Ubuntu 26.04 with its OpenSSL 3.5. A certbot container obtains certificates over ACME HTTP-01 and writes them to a volume that nginx reads. `config/serving-enabled` plays the role of the systemd serving permission. Maintenance that stops the roles runs from host cron through `docker compose`, so no container receives the Docker socket. Whoever controls the Docker daemon controls every container, volume, and key, so access to it is root access. CI runs the stack end to end against a local ACME server.
 
 The admission, Issuer key, and Origin stores use SQLite WAL/FULL and separate lifetime OS locks.
 Configure nginx not to cache or retry these requests and not to log token or invitation headers or bodies. Its error log can record client IP addresses.
-An operator who runs both roles can correlate network metadata. The setup does not support replicas, shared hosts, production containers, alternative proxies, CDNs, or load balancers.
-The Docker Compose stack in `deploy/container/` exists only for local evaluation. It keeps each role in its own container and volume but generates a throwaway CA and lacks the systemd hardening, serving permission, and backup procedure.
+Each rendered Freebird server block sets its own `access_log` with a format of host name, method, status, and size. Before this, the file set its log at the `http` level, where it did not replace a distribution's http-level `access_log`, so Freebird's hosts were also logged with client addresses and full request lines.
+The services log no per-request lines. They keep in-memory counters of HTTP statuses by route pattern and of Origin token-check outcomes, log one summary line per UTC hour when the counts changed, and serve the counters at `/freebird/metrics` on their loopback listeners, which the rendered nginx file does not proxy. The counters carry no token, code, key material, address, scope, or header value. A local user who can reach the loopback listeners can read them, which the single-tenant host requirement already covers.
+`doctor` reads the stores through read-only SQLite connections that never create WAL or shared-memory files, makes one unauthenticated request to each service, and never takes the stores' locks or prints secrets. Its Origin probe records at most one challenge row per hour, like any visitor. Running `doctor` is not a security review.
+An operator who runs both roles can correlate network metadata. Neither setup supports replicas, shared hosts, alternative proxies, CDNs, or load balancers.
+The separate evaluation stack in `deploy/container/compose.yaml` exists only for local testing. It generates a throwaway CA, publishes only on loopback, and has no serving permission or backups.
 
 ## Stopped recovery invalidates restored credentials
 
