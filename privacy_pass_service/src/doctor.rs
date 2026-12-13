@@ -34,8 +34,26 @@ const DAY: u64 = 24 * HOUR;
 const METADATA: u16 = 55930;
 const PROTECTED: &str = "/private-token/protected";
 const NOT_READABLE: &str = "run as root to inspect state files";
-const ISSUER_LOG: &str = "systemctl status freebird-issuer; journalctl -u freebird-issuer -n 50";
-const ORIGIN_LOG: &str = "systemctl status freebird-origin; journalctl -u freebird-origin -n 50";
+/// The server Compose image sets `FREEBIRD_COMPOSE`, so that hints name Compose commands.
+fn compose() -> bool {
+    std::env::var_os("FREEBIRD_COMPOSE").is_some()
+}
+
+fn issuer_log() -> &'static str {
+    if compose() {
+        "on the host: docker compose ps issuer; docker compose logs --tail 50 issuer"
+    } else {
+        "systemctl status freebird-issuer; journalctl -u freebird-issuer -n 50"
+    }
+}
+
+fn origin_log() -> &'static str {
+    if compose() {
+        "on the host: docker compose ps origin; docker compose logs --tail 50 origin"
+    } else {
+        "systemctl status freebird-origin; journalctl -u freebird-origin -n 50"
+    }
+}
 
 #[derive(Clone, Debug, Default)]
 pub struct Options {
@@ -971,6 +989,17 @@ fn check_backup(report: &mut Report, config: &Config, path: &Path, live: Option<
 }
 
 fn check_systemd(report: &mut Report) {
+    if compose() {
+        if !Path::new("/etc/freebird/serving-enabled").exists() {
+            report.advise(
+                Warn,
+                "compose",
+                "serving-enabled is absent from the config directory; the issuer and origin containers wait until it exists",
+                "on the host, create config/serving-enabled when ready to start serving",
+            );
+        }
+        return;
+    }
     if [
         "/etc/systemd/system/freebird-issuer.service",
         "/etc/systemd/system/freebird-origin.service",
@@ -1116,7 +1145,7 @@ async fn check_local_issuer(
                     Fail,
                     AREA,
                     format!("the Issuer is not running or not listening on {addr}"),
-                    ISSUER_LOG,
+                    issuer_log(),
                 );
                 // A second request to the same unreachable listener adds no useful finding.
                 return None;
@@ -1125,7 +1154,7 @@ async fn check_local_issuer(
                     Fail,
                     AREA,
                     format!("the Issuer directory is not usable: {error}"),
-                    ISSUER_LOG,
+                    issuer_log(),
                 );
             }
             None
@@ -1147,13 +1176,13 @@ async fn check_local_issuer(
                 "/freebird/key-history returned HTTP {}",
                 response.status().as_u16()
             ),
-            ISSUER_LOG,
+            issuer_log(),
         ),
         Err(_) => report.advise(
             Warn,
             AREA,
             "/freebird/key-history is unavailable",
-            ISSUER_LOG,
+            issuer_log(),
         ),
     }
     keys
@@ -1207,7 +1236,7 @@ async fn check_local_origin(
                 Fail,
                 AREA,
                 format!("the Origin is not running or not listening on {addr}"),
-                ORIGIN_LOG,
+                origin_log(),
             );
             None
         }
@@ -1245,7 +1274,7 @@ fn origin_response(
                 Fail,
                 area,
                 "HTTP 503: the Origin cannot serve a challenge",
-                format!("check the Origin's clock and keys; {ORIGIN_LOG}"),
+                format!("check the Origin's clock and keys; {}", origin_log()),
             );
             return None;
         }
@@ -1254,7 +1283,7 @@ fn origin_response(
                 Fail,
                 area,
                 format!("HTTP {}: expected 401 on {PROTECTED}", status.as_u16()),
-                ORIGIN_LOG,
+                origin_log(),
             );
             return None;
         }

@@ -5,7 +5,10 @@ attention as a reverse proxy: renewing certificates, installing updates, and
 checking now and then that it still works. This page lists every recurring task,
 says which ones run by themselves, and says what happens if you neglect them.
 
-Commands assume the paths from the server guide:
+Commands assume the paths from the [systemd setup](deployment.md). With the
+[Docker Compose stack](compose.md#maintain-it), run the same tasks with
+`./freebird doctor`, `./freebird rotate`, and `./freebird retire` from cron
+instead of the systemd timers.
 
 ```sh
 bin=/usr/local/bin/freebird-privacy-pass-service

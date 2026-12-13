@@ -9,7 +9,8 @@ nav:
   - Quickstart: quickstart.md
   - Concepts and vocabulary: concepts.md
   - Deploy and operate:
-      - Deploy on a server: deployment.md
+      - Deploy with Docker Compose: compose.md
+      - Deploy with systemd: deployment.md
       - Choose where each role runs: topologies.md
       - Maintain a deployment: maintenance.md
       - Backup and recovery: recovery.md

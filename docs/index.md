@@ -13,7 +13,7 @@ Freebird implements Privacy Pass, the IETF standard published as RFC 9576, 9577,
 | Goal | Start with |
 | --- | --- |
 | **See it work** on your own machine in five minutes | [Quickstart](quickstart.md) |
-| **Deploy an Issuer and Origin** on a server with HTTPS | [Deploy on a server](deployment.md) |
+| **Deploy an Issuer and Origin** on a server with HTTPS | [Deploy with Docker Compose](compose.md) or [deploy with systemd](deployment.md) |
 | **Protect a service you already run** with a token check in nginx | [Protect a service](protect-a-service.md) |
 | **Decide where each role runs**, on one server or several, and what that reveals | [Choose where each role runs](topologies.md) |
 | **Integrate an application** that hands out admission codes or spends tokens in code | [Integrating an application](integration.md) and [app admission](app-admission.md) |

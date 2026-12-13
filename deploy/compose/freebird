@@ -1,0 +1,78 @@
+#!/bin/sh
+# Maintenance commands for the Freebird Compose stack in this directory. Each one is a short
+# `docker compose` command; read this file to see exactly what runs. Run it from anywhere.
+set -eu
+
+cd "$(dirname "$0")"
+# Keep progress lines out of the output, so that cron mails only what matters.
+dc() { docker compose --progress quiet "$@"; }
+conf=/etc/freebird/freebird.conf
+issuer_state=/var/lib/freebird-issuer/state
+bin=freebird-privacy-pass-service
+
+usage() {
+  cat <<'EOF'
+Usage: ./freebird <command> [arguments]
+
+  doctor [--public]       Check the configuration, state, keys, backups, and running services.
+                          --public also checks the public names through DNS, nginx, and TLS.
+  provision [--scope S]   Print one invitation (a one-use admission code) from the running Issuer.
+  rotate                  Schedule a new signing key without stopping anything.
+  retire                  If a key retirement or backup is due, stop the Issuer and Origin for a
+                          few seconds, retire old keys, write a backup, and start them again.
+                          Run it hourly from cron; it prints nothing when nothing is due.
+  issuer <command> ...    Run a command as the Issuer's user in the running Issuer, such as
+                          app-add, app-list, or exchange-list (see 'run help').
+  run <command> ...       Run any command as root with both roles' state and the backups.
+  logs [service]          Show recent logs: init, proxy, certbot, issuer, or origin.
+EOF
+}
+
+case "${1:-help}" in
+  doctor)
+    shift
+    dc run --rm -T tools doctor "$conf" "$@"
+    ;;
+  provision)
+    shift
+    dc exec -T -u freebird-issuer issuer "$bin" provision-live "$issuer_state" "$@"
+    ;;
+  rotate)
+    dc exec -T -u freebird-issuer issuer "$bin" rotate-live "$conf"
+    ;;
+  retire)
+    # rotation-due exits 0 when retire should run, 1 when nothing is due, and 255 on error.
+    status=0
+    due=$(dc run --rm -T tools rotation-due "$conf" 2>&1) || status=$?
+    case "$status" in
+      0) ;;
+      1) exit 0 ;;
+      *) printf '%s\n' "$due" >&2; exit "$status" ;;
+    esac
+    dc stop issuer origin
+    status=0
+    dc run --rm -T tools retire "$conf" || status=$?
+    # Start both again even if retire refused, as freebird-retire.service does.
+    dc start issuer origin
+    exit "$status"
+    ;;
+  issuer)
+    shift
+    dc exec -T -u freebird-issuer issuer "$bin" "$@"
+    ;;
+  run)
+    shift
+    dc run --rm -T tools "$@"
+    ;;
+  logs)
+    shift
+    exec docker compose logs --tail 100 "$@"
+    ;;
+  help | --help | -h)
+    usage
+    ;;
+  *)
+    usage >&2
+    exit 2
+    ;;
+esac

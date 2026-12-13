@@ -55,7 +55,10 @@ journalctl -u freebird-issuer -n 50     # or freebird-origin
 ```
 
 After fixing the cause, run `systemctl reset-failed freebird-issuer` and start it
-again.
+again. In the [Docker Compose stack](compose.md), read `docker compose logs issuer`
+instead. Docker restarts a refused container repeatedly, with growing delays, until
+the cause is fixed, and a container that waits for `config/serving-enabled` says so in its
+log. Run `doctor` there as `./freebird doctor`.
 
 | Message | Cause | Fix |
 | --- | --- | --- |

@@ -6,7 +6,7 @@ from moving the Origin, or adding more Origins, later.
 
 | Topology | How to set it up | When it fits |
 | --- | --- | --- |
-| **One server, both roles** | `setup` on that server ([server guide](deployment.md)) | A single site or community. The simplest choice: one config file, one nginx site, automatic rotation and backups. |
+| **One server, both roles** | The [Docker Compose stack](compose.md), or `setup` with [systemd](deployment.md) | A single site or community. The simplest choice: one config file, one nginx site, automatic certificates, retirement, and backups. |
 | **One Issuer, Origins on other servers** | `setup` on the Issuer's server, `setup-origin` on each Origin's server ([remote Origin](deployment.md#run-an-origin-for-a-remote-issuer)) | Several sites share one admission policy, or a site runs on a machine that should not hold the signing key. Each Origin follows the Issuer's public directory over HTTPS and needs no secret from it. |
 | **Independently run Issuer and Origins** | As above, with each operator running their own part | You accept tokens from an Issuer that someone else runs, or you run an Issuer for other people's sites. The Origin's operator confirms the Issuer's key ID with the Issuer's operator once, at setup. |
 | **An existing site as the Origin** | `origin_site = false` and the nginx auth snippet ([Protect a service](protect-a-service.md)) | The routes to protect already live in an nginx site that you run. |

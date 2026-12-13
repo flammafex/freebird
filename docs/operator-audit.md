@@ -57,7 +57,7 @@ Each finding below cites what was observed.
 | F12 | Low | Two backups in the same second collided, which `setup` followed by `rotate` triggers. | `test-key-follow.py` failed after F7 | Fixed: backup names always increase |
 | F13 | — | No binaries, packages, or images; building needs a Rust toolchain. | Project policy until review | Remains (release gate) |
 | F14 | — | nginx is the only supported proxy. | Template | Remains |
-| F15 | — | The Docker Compose stack is for evaluation only. | `deploy/container/` | Remains |
+| F15 | High | Docker Compose, the most common way to self-host, was for evaluation only: a throwaway CA, loopback-only ports, no certificate handling, no serving permission, and no backups or scheduled maintenance. | `deploy/container/`, `SECURITY.md` | Fixed: a server-grade stack in `deploy/compose/`, now a supported setup |
 | F16 | — | Two DNS names and two certificates are required, and there is no Issuer-only role. | `config.rs` | Remains; workaround documented |
 | F17 | — | The binary name, `freebird-privacy-pass-service`, is long to type. | — | Remains |
 
@@ -75,6 +75,7 @@ Each finding below cites what was observed.
 | Quickstart, deploy, protect, topologies, maintain, troubleshoot guides; reorganized index and navigation | F8, F9 | `test-quickstart.py` runs the quickstart verbatim |
 | `freebird-doctor.timer`, `freebird-rotate.timer` | F9 | `systemd-analyze verify` in Ubuntu 26.04 |
 | `rotate-live` prints `New blind key: <id>` | F11 | `test-operator-lifecycle.py` |
+| A server Compose stack (`deploy/compose/`): one locally built image; `init` sets up once and takes the first backup; nginx serves plain HTTP for ACME until certificates exist, then HTTPS, and reloads on renewal; a certbot container; each role in its own container, user, and volume with a read-only root file system and no capabilities; a `config/serving-enabled` gate; a `./freebird` script for doctor, invitations, rotation, and retirement from host cron | F15 | `test-compose-server.py`, against a local ACME server |
 
 No crates, services, databases, or accounts were added. One piece of new code
 needed care (F18): `doctor` and the existing catalog checks now read SQLite
@@ -88,10 +89,10 @@ should cover.
 | Measure | Before | After |
 | --- | --- | --- |
 | Local quickstart | 10 commands with 7 positional piped answers; no health check | 6 steps: a 4-line config, `setup`, start, `doctor`, token, counters. Run verbatim in CI. A clean build plus the whole quickstart took 61 seconds on an 8-core Apple M2 with crate sources already downloaded. |
-| Server deployment, from build to a verified token | 25 commands and 1 config edit, plus certificate steps that were not documented | 19 commands and no edits, certificate steps included |
+| Server deployment, from build to a verified token | 25 commands and 1 config edit, plus certificate steps that were not documented | systemd: 19 commands and no edits, certificate steps included. Docker Compose: 10 commands and 3 values to edit (two names and the backup directory), with certificates obtained automatically |
 | Verification after deploying | 7 commands; key IDs and URIs compared by eye | 1 command (`doctor --public`) plus the token test |
 | Configuration decisions | 7 questions, plus `backup_dir` discovered later | 8 questions in one place; the quickstart needs 2 names |
-| Mandatory dependencies, server | Rust, nginx with OpenSSL 3.5 or later, systemd, an ACME client, 2 DNS names | Unchanged; the ACME client is now named and scripted |
+| Mandatory dependencies, server | Rust, nginx with OpenSSL 3.5 or later, systemd, an ACME client, 2 DNS names | systemd: unchanged, with the ACME client named and scripted. Docker Compose: Docker and 2 DNS names |
 | Mandatory dependencies, quickstart | Rust | Rust |
 | Recurring manual tasks | Rotation (no guidance), health checks (7 commands, services stopped for status), upgrades (no preflight), certificate renewal hook | Upgrades only; rotation and health checks have optional timers; the renewal hook is set when the certificate is issued |
 | Failure messages | Every error followed by 115 lines of usage; generic state errors; token refusals indistinguishable | One line and a hint; `doctor` names the cause and the fix; refusals counted by reason |
@@ -102,6 +103,7 @@ should cover.
 | Exercise | Automated by |
 | --- | --- |
 | A completely fresh installation | `test-quickstart.py` (the guide verbatim), `test-setup.py`, `test-operator-lifecycle.py` |
+| A Docker Compose deployment | `test-compose-server.py`: ACME certificates, the serving gate, `doctor --public`, a token, rotation, backup, restart, and recreating the containers |
 | Issuer and Origin on separate hosts | `test-remote-origin.py`, now with `doctor` on both hosts and `--public` through nginx TLS |
 | Integration with an existing web service | `test-existing-site.py`, `test-app-sidecar.py` |
 | Issuance and redemption; refusal of invalid and replayed tokens | All of the above; `test-remote-origin.py` sends tokens with an unknown key and a bad signature and checks the counters |
@@ -120,9 +122,11 @@ should cover.
 - **nginx only.** Caddy, Traefik, and HAProxy were not tested. Caddy's
   `forward_auth` could play the role of `auth_request`, but Caddy has no built-in
   rate limiting for the puzzle and admission routes.
-- **No production containers.** The Compose stack stays an evaluation tool: it
-  has no systemd sandbox, serving permission, or scheduled retirement and backup.
-  A server-grade Compose variant is the most requested missing path.
+- **Containers need host cron.** The Compose stack's retirement and backups stop
+  containers, which only the host can do without giving a container the Docker
+  socket, so they run from three cron lines. A restore in the stack follows the
+  same manual procedure inside a tools container, which the test does not cover.
+  Docker images are built locally, never pulled, until releases exist.
 - **Hybrid post-quantum TLS only.** Older distributions and clients, such as
   Safari before version 26, cannot connect. This is deliberate.
 - **Two names, two certificates, both roles on an Issuer's server.** A server

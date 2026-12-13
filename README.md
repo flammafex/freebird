@@ -63,7 +63,7 @@ The [quickstart](docs/quickstart.md) builds Freebird from this checkout and runs
 | If you want to | Read |
 | --- | --- |
 | See it work in five minutes | [Quickstart](docs/quickstart.md) |
-| Run it on a server with HTTPS | [Deploy on a server](docs/deployment.md) |
+| Run it on a server with HTTPS | [Deploy with Docker Compose](docs/compose.md) or [with systemd](docs/deployment.md) |
 | Put a token check in front of a site you already run | [Protect a service](docs/protect-a-service.md) |
 | Let your application decide who gets tokens | [Integration guide](docs/integration.md), then [app admission](docs/app-admission.md) |
 | Keep it running: rotation, upgrades, monitoring, backups | [Maintain a deployment](docs/maintenance.md) |
@@ -115,7 +115,7 @@ There are no published binaries, packages, or container images, so build from th
 | `privacy_pass_service/` | `freebird-privacy-pass-service`: the Issuer and Origin servers and the command-line tool |
 | `packages/` | JavaScript packages: the browser client, the Node.js server helper, and the WebAssembly credit client |
 | `demo/web/` | The browser demo page |
-| `deploy/` | The nginx template and auth snippet, systemd units and timers, an example config file, and the evaluation containers |
+| `deploy/` | The nginx template and auth snippet, systemd units and timers, an example config file, the server Docker Compose stack (`deploy/compose/`), and the evaluation containers |
 | `interop/` | Tests against independent TypeScript and Go implementations |
 | `fuzz/` | Parser fuzz targets |
 | `scripts/` | End-to-end tests and repository checks |

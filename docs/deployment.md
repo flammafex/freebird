@@ -3,7 +3,9 @@
 This guide runs an Issuer and an Origin on one Ubuntu 26.04 server behind nginx
 and HTTPS, managed by systemd. It takes about half an hour, most of it waiting
 for the build and for DNS. If you have not tried Freebird yet, the
-[quickstart](quickstart.md) shows the same pieces on your own machine first.
+[quickstart](quickstart.md) shows the same pieces on your own machine first. If
+you would rather install only Docker, [Deploy with Docker Compose](compose.md)
+runs the same pieces in containers and obtains its own certificates.
 
 Freebird is experimental and has had no independent security review. Do not use
 it to protect anything real yet. It runs one process per role, with no replicas
